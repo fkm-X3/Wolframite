@@ -1,0 +1,40 @@
+fn choose(flag: bool) -> i32 {
+    let value: i32
+    if flag {
+        value = 10
+    } else {
+        value = 20
+    }
+    return value
+}
+
+fn chooseOrDefault(flag: bool) -> i32 {
+    let value: i32
+    if flag {
+        value = 10
+    } else {
+        return 0
+    }
+    return value
+}
+
+fn captureAfterInit() -> i32 {
+    let base: i32
+    base = 10
+    let addBase = |x| x + base
+    return addBase(5)
+}
+
+fn main() -> i32 {
+    if choose(true) != 10 || choose(false) != 20 {
+        return 1
+    }
+    if chooseOrDefault(true) != 10 || chooseOrDefault(false) != 0 {
+        return 2
+    }
+    if captureAfterInit() != 15 {
+        return 3
+    }
+    print("definite initialization ok")
+    return 0
+}
