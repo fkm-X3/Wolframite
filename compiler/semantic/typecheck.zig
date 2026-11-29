@@ -2055,6 +2055,7 @@ pub const TypeChecker = struct {
             .field_access => |fa| {
                 const obj_ty = self.inferExprType(fa.object);
                 const obj_sem_type = self.type_pool.get(obj_ty);
+                if (self.isBuiltinLenField(fa)) return self.i32_ty;
                 switch (obj_sem_type) {
                     .struct_type => |decl_node| {
                         if (self.structFieldType(decl_node, self.nameSlice(fa.field))) |ft| {
@@ -2105,6 +2106,10 @@ pub const TypeChecker = struct {
                 }
             },
             .index_access => |ia| {
+                // A range in brackets produces a view rather than one element.
+                if (self.arena.get(ia.index).* == .range_expr) {
+                    return self.inferSliceType(expr_idx, ia);
+                }
                 // A one-argument application of a generic type name
                 // (`Option[i32]`) is not an index: it denotes the type
                 // itself (R19c).
@@ -2146,8 +2151,8 @@ pub const TypeChecker = struct {
                 return self.inferStructInit(expr_idx, si);
             },
             .range_expr => |r| {
-                _ = self.inferExprType(r.start);
-                _ = self.inferExprType(r.end);
+                if (r.start != .none) _ = self.inferExprType(r.start);
+                if (r.end != .none) _ = self.inferExprType(r.end);
                 return self.i32_ty;
             },
             .closure => |cl| {
@@ -2261,6 +2266,9 @@ pub const TypeChecker = struct {
     }
 
     fn arrayTypeFromParts(self: *TypeChecker, expr_idx: NodeIdx, size_node: NodeIdx, elem: TypeIdx) TypeIdx {
+        if (size_node == .none) {
+            return self.type_pool.add(.{ .slice = elem }) catch @panic("OOM");
+        }
         var size: u64 = 0;
         switch (self.evalComptime(size_node)) {
             .int => |value| {
@@ -2431,10 +2439,25 @@ pub const TypeChecker = struct {
         return .{ .left = left_ty, .right = right_ty };
     }
 
-    /// Reject a write through a shared reference. Other assignment-target
-    /// rules are owned by their respective lvalue forms.
+    fn isBuiltinLenField(self: *TypeChecker, fa: anytype) bool {
+        if (!std.mem.eql(u8, self.nameSlice(fa.field), "len")) return false;
+        var sem = self.type_pool.get(self.getNodeType(fa.object));
+        if (sem == .pointer) sem = self.type_pool.get(sem.pointer.elem);
+        return sem == .slice or sem == .string_type;
+    }
+
+    /// Reject writes to slice expressions and read-only builtin fields, plus
+    /// writes through shared references. Other target rules belong to lvalues.
     fn checkAssignmentTarget(self: *TypeChecker, target: NodeIdx) void {
         const node = self.arena.get(target);
+        if (node.* == .index_access and self.arena.get(node.index_access.index).* == .range_expr) {
+            self.errorAt(target, "cannot assign to a slice expression", .{});
+            return;
+        }
+        if (node.* == .field_access and self.isBuiltinLenField(node.field_access)) {
+            self.errorAt(target, "cannot assign to read-only '.len'", .{});
+            return;
+        }
         if (node.* != .deref) return;
         const reference_ty = self.inferExprType(node.deref);
         const sem = self.type_pool.get(reference_ty);
@@ -2630,10 +2653,10 @@ pub const TypeChecker = struct {
                     break :blk false;
                 break :blk sym.kind == .local or sym.kind == .param;
             },
-            .field_access => |fa| self.type_pool.get(self.getNodeType(fa.object)) == .pointer or
-                self.isLvalue(fa.object),
-            .index_access => |ia| self.type_pool.get(self.getNodeType(ia.object)) == .pointer or
-                self.isLvalue(ia.object),
+            .field_access => |fa| !self.isBuiltinLenField(fa) and
+                (self.type_pool.get(self.getNodeType(fa.object)) == .pointer or self.isLvalue(fa.object)),
+            .index_access => |ia| self.arena.get(ia.index).* != .range_expr and
+                (self.type_pool.get(self.getNodeType(ia.object)) == .pointer or self.isLvalue(ia.object)),
             .deref => |operand| self.type_pool.get(self.getNodeType(operand)) == .pointer,
             .paren_expr => |inner| self.isLvalue(inner),
             else => false,
@@ -2756,9 +2779,16 @@ pub const TypeChecker = struct {
                 break :blk self.binding_origins.get(base.storage);
             },
             .index_access => |ia| blk: {
-                if (self.type_pool.get(self.getNodeType(ia.object)) != .pointer) {
-                    break :blk self.localOrigin(ia.object);
+                const object_sem = self.type_pool.get(self.getNodeType(ia.object));
+                if (self.arena.get(ia.index).* == .range_expr) {
+                    // A view of array storage carries the array's origin. A
+                    // subslice keeps the origin already carried by its slice.
+                    if (object_sem == .array) break :blk self.addressOrigin(ia.object);
+                    if (object_sem == .pointer and self.type_pool.get(object_sem.pointer.elem) == .array) {
+                        break :blk self.localOrigin(ia.object);
+                    }
                 }
+                if (object_sem != .pointer) break :blk self.localOrigin(ia.object);
                 const base = self.localOrigin(ia.object) orelse break :blk null;
                 break :blk self.binding_origins.get(base.storage);
             },
@@ -3193,7 +3223,7 @@ pub const TypeChecker = struct {
                 for (elements.indices) |element| self.walkCaptures(element, cs);
             },
             .array_type => |at| {
-                self.walkCaptures(at.size, cs);
+                if (at.size != .none) self.walkCaptures(at.size, cs);
                 self.walkCaptures(at.elem, cs);
             },
             .generic_app => |ga| {
@@ -3208,8 +3238,8 @@ pub const TypeChecker = struct {
                 }
             },
             .range_expr => |r| {
-                self.walkCaptures(r.start, cs);
-                self.walkCaptures(r.end, cs);
+                if (r.start != .none) self.walkCaptures(r.start, cs);
+                if (r.end != .none) self.walkCaptures(r.end, cs);
             },
             .fn_type => |ft| {
                 for (ft.params.indices) |p| self.walkCaptures(p, cs);
@@ -4231,16 +4261,58 @@ pub const TypeChecker = struct {
     // Indexing and iteration
     // ========================================================================
 
+    fn inferSliceType(self: *TypeChecker, node_idx: NodeIdx, ia: anytype) TypeIdx {
+        const obj_ty = self.inferExprType(ia.object);
+        _ = self.inferExprType(ia.index);
+        var sem = self.type_pool.get(obj_ty);
+        const through_pointer = sem == .pointer;
+        if (through_pointer) sem = self.type_pool.get(sem.pointer.elem);
+
+        const elem_ty = switch (sem) {
+            .array => |a| blk: {
+                // A slice borrows array storage. Requiring an lvalue prevents a
+                // view of a temporary array from bypassing the R44 escape rule.
+                if (!through_pointer and !self.isLvalue(ia.object)) {
+                    self.errorAt(node_idx, "slicing an array requires an lvalue with storage", .{});
+                }
+                break :blk a.elem;
+            },
+            .slice => |elem| elem,
+            else => {
+                self.errorAt(node_idx, "cannot slice a value of type '{s}'", .{self.typeName(obj_ty)});
+                return self.void_ty;
+            },
+        };
+
+        const range = self.arena.get(ia.index).range_expr;
+        if (range.start != .none) self.checkSliceBound(node_idx, range.start);
+        if (range.end != .none) self.checkSliceBound(node_idx, range.end);
+        return self.type_pool.add(.{ .slice = elem_ty }) catch @panic("OOM");
+    }
+
+    fn checkSliceBound(self: *TypeChecker, node_idx: NodeIdx, bound: NodeIdx) void {
+        const bound_ty = self.getNodeType(bound);
+        if (self.type_pool.get(bound_ty) != .int) {
+            self.errorAt(node_idx, "slice bounds must be integers, got '{s}'", .{self.typeName(bound_ty)});
+        }
+    }
+
     fn checkArrayIndex(self: *TypeChecker, node_idx: NodeIdx, obj_ty: TypeIdx, index: NodeIdx) void {
         var sem = self.type_pool.get(obj_ty);
         if (sem == .pointer) sem = self.type_pool.get(sem.pointer.elem);
-        if (sem != .array) return;
+        const kind: []const u8 = switch (sem) {
+            .array => "array",
+            .slice => "slice",
+            .string_type => "String",
+            else => return,
+        };
 
         const index_ty = self.getNodeType(index);
         if (self.type_pool.get(index_ty) != .int) {
-            self.errorAt(node_idx, "array index must be an integer, got '{s}'", .{self.typeName(index_ty)});
+            self.errorAt(node_idx, "{s} index must be an integer, got '{s}'", .{ kind, self.typeName(index_ty) });
             return;
         }
+        if (sem != .array) return;
         const len = sem.array.size orelse return;
         switch (self.evalComptime(index)) {
             .int => |value| {
@@ -5033,6 +5105,105 @@ test "typecheck: empty arrays require an ascription" {
     );
     defer deinitCheck(&invalid);
     try std.testing.expect(hasMessage(&invalid.diagnostics, "cannot infer the element type of an empty array literal"));
+}
+
+test "typecheck: slice views len indexing mutation iteration and generics" {
+    var res = try runCheck(std.testing.allocator,
+        \\fn first[T](values: []T) -> T {
+        \\    return values[0]
+        \\}
+        \\fn middle(values: []i32) -> []i32 {
+        \\    return values[1..3]
+        \\}
+        \\fn main() -> i32 {
+        \\    mut values = [2, 4, 6, 8]
+        \\    let all: []i32 = values[..]
+        \\    let view = middle(all)
+        \\    view[0] = 10
+        \\    mut total = 0
+        \\    for value in view {
+        \\        total += value
+        \\    }
+        \\    let text = "abc"
+        \\    return first(view) + total + all.len + text.len + text[1]
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(!res.diagnostics.hasErrors());
+}
+
+test "typecheck: slice indices and range bounds must be integers" {
+    var index = try runCheck(std.testing.allocator,
+        \\fn main() -> i32 {
+        \\    let values = [1, 2, 3]
+        \\    let slice = values[..]
+        \\    return slice[true]
+        \\}
+    );
+    defer deinitCheck(&index);
+    try std.testing.expect(hasMessage(&index.diagnostics, "slice index must be an integer, got 'bool'"));
+
+    var bound = try runCheck(std.testing.allocator,
+        \\fn main() {
+        \\    let values = [1, 2, 3]
+        \\    let slice = values[0..false]
+        \\}
+    );
+    defer deinitCheck(&bound);
+    try std.testing.expect(hasMessage(&bound.diagnostics, "slice bounds must be integers, got 'bool'"));
+}
+
+test "typecheck: slice views require array storage and reject temporary arrays" {
+    var res = try runCheck(std.testing.allocator,
+        \\fn main() {
+        \\    let slice = [1, 2, 3][..]
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(hasMessage(&res.diagnostics, "slicing an array requires an lvalue with storage"));
+}
+
+test "typecheck: builtin len is read-only and not an addressable lvalue" {
+    var assignment = try runCheck(std.testing.allocator,
+        \\fn main() {
+        \\    let values = [1, 2, 3]
+        \\    let slice = values[..]
+        \\    slice.len = 4
+        \\}
+    );
+    defer deinitCheck(&assignment);
+    try std.testing.expect(hasMessage(&assignment.diagnostics, "cannot assign to read-only '.len'"));
+
+    var address = try runCheck(std.testing.allocator,
+        \\fn main() {
+        \\    let values = [1, 2, 3]
+        \\    let slice = values[..]
+        \\    let len = &slice.len
+        \\}
+    );
+    defer deinitCheck(&address);
+    try std.testing.expect(hasMessage(&address.diagnostics, "address-of requires an lvalue"));
+}
+
+test "typecheck: a slice of local array storage cannot escape" {
+    var direct = try runCheck(std.testing.allocator,
+        \\fn dangling() -> []i32 {
+        \\    let values = [1, 2, 3]
+        \\    return values[..]
+        \\}
+    );
+    defer deinitCheck(&direct);
+    try std.testing.expect(hasMessage(&direct.diagnostics, "reference to local 'values' escapes its block through return"));
+
+    var binding = try runCheck(std.testing.allocator,
+        \\fn dangling() -> []i32 {
+        \\    let values = [1, 2, 3]
+        \\    let slice = values[0..2]
+        \\    return slice
+        \\}
+    );
+    defer deinitCheck(&binding);
+    try std.testing.expect(hasMessage(&binding.diagnostics, "reference to local 'values' escapes its block through return"));
 }
 
 test "typecheck: definite initialization rejects a straight-line read" {

@@ -6,9 +6,9 @@
 //!
 //! Value convention: every W value occupies one 8-byte slot (matching the
 //! backend's slot-based codegen). A `String` value is a pointer to a
-//! 16-byte `[len][ptr]` block (see `string.zig`); a struct value is a
-//! pointer to its stack-allocated block; an enum value is a pointer to its
-//! tag-plus-payload block.
+//! 16-byte `[len][ptr]` block (see `string.zig`); a slice is a pointer to a
+//! 16-byte `[ptr][len]` block; a struct value is a pointer to its stack-
+//! allocated block; an enum value is a pointer to its tag-plus-payload block.
 //!
 //! Known simplifications:
 //! - All integer math runs in 64-bit slots; narrow types are not truncated.
@@ -27,6 +27,10 @@ const generics_mod = @import("../semantic/generics.zig");
 const scope_mod = @import("../semantic/scope.zig");
 const prelude = @import("../prelude.zig");
 const string_mod = @import("string.zig");
+
+const slice_data_offset: u64 = 0;
+const slice_len_offset: u64 = 8;
+const slice_size: u32 = 16;
 
 const Allocator = std.mem.Allocator;
 const AstArena = ast.AstArena;
@@ -963,17 +967,17 @@ pub const Lowerer = struct {
     /// than a scalar loaded into one SSA slot.
     fn isAggregateValue(self: *Lowerer, ty: TypeIdx) bool {
         return switch (self.type_pool.get(ty)) {
-            .struct_type, .applied_struct, .enum_type, .applied_enum, .string_type, .function, .array => true,
+            .struct_type, .applied_struct, .enum_type, .applied_enum, .string_type, .function, .array, .slice => true,
             else => false,
         };
     }
 
-    /// Byte size of an aggregate type (struct/enum/string/array), or 8 for scalars.
+    /// Byte size of an aggregate type (struct/enum/string/array/slice), or 8 for scalars.
     fn aggregateByteSize(self: *Lowerer, ty: TypeIdx) u64 {
         return switch (self.type_pool.get(ty)) {
             .struct_type => |decl_node| @as(u64, @intCast(structSize(self.arena, decl_node))),
             .applied_struct => |a| @as(u64, @intCast(structSize(self.arena, a.decl))),
-            .string_type => 16,
+            .string_type, .slice => 16,
             .function => api.fn_value_size,
             .enum_type, .applied_enum => 16,
             .array => |a| (a.size orelse 0) * self.aggregateByteSize(a.elem),
@@ -985,7 +989,7 @@ pub const Lowerer = struct {
     /// rather than in `rax` (docs/semantics.md §6.3 R17).
     fn needsSret(self: *Lowerer, ty: TypeIdx) bool {
         return switch (self.type_pool.get(ty)) {
-            .struct_type, .applied_struct, .enum_type, .applied_enum, .string_type, .function, .array => true,
+            .struct_type, .applied_struct, .enum_type, .applied_enum, .string_type, .function, .array, .slice => true,
             else => false,
         };
     }
@@ -996,7 +1000,7 @@ pub const Lowerer = struct {
             // An applied struct has the layout of its declaration (R20c).
             .applied_struct => |a| structSize(self.arena, a.decl),
             .enum_type, .applied_enum => 16,
-            .string_type => 16,
+            .string_type, .slice => 16,
             .function => api.fn_value_size,
             .array => @max(8, @as(u32, @intCast(self.aggregateByteSize(ty)))),
             .applied_fn => |a| blk: {
@@ -1208,24 +1212,45 @@ pub const Lowerer = struct {
         try self.popLocalScope(self.shadows.items.len - if (self.locals.get(self.nameSlice(fr.var_name)) != null) @as(usize, 1) else 0);
     }
 
-    /// `for x in iterable` — currently lowers to String iteration: walk the
-    /// `[len][data]` block and expose each byte as an i32 char.
+    /// `for x in iterable` walks Strings by byte and arrays/slices by their
+    /// element stride. The loop bound and data pointer are evaluated once.
     fn lowerForEach(self: *Lowerer, node_idx: NodeIdx, fe: anytype) !void {
         const iterable = try self.lowerExpr(fe.iterable);
-        const sem = self.type_pool.get(self.exprType(fe.iterable));
+        var sem = self.type_pool.get(self.exprType(fe.iterable));
+        if (sem == .pointer) sem = self.type_pool.get(sem.pointer.elem);
         switch (sem) {
-            .string_type => try self.lowerForEachString(fe, iterable),
-            else => self.codegenError(node_idx, "only String iteration is lowered for 'for ... in'", .{}),
+            .string_type => {
+                const len_addr = try self.ctx.buildPtrAdd(self.ptr_ty, iterable, try self.ctx.buildIntConst(self.i64_ty, @intCast(string_mod.len_offset)));
+                const len = try self.ctx.buildLoad(self.i64_ty, len_addr);
+                const data_addr = try self.ctx.buildPtrAdd(self.ptr_ty, iterable, try self.ctx.buildIntConst(self.i64_ty, @intCast(string_mod.data_offset)));
+                const data = try self.ctx.buildLoad(self.ptr_ty, data_addr);
+                try self.lowerForEachSequence(fe, data, len, self.checker.i32_ty, 1);
+            },
+            .array => |a| {
+                const len = try self.ctx.buildIntConst(self.i64_ty, @intCast(a.size orelse 0));
+                try self.lowerForEachSequence(fe, iterable, len, a.elem, self.aggregateByteSize(a.elem));
+            },
+            .slice => |elem_ty| {
+                const data = try self.loadSliceData(iterable);
+                const len = try self.loadSliceLen(iterable);
+                try self.lowerForEachSequence(fe, data, len, elem_ty, self.aggregateByteSize(elem_ty));
+            },
+            else => self.codegenError(node_idx, "'for ... in' requires a String, array or slice", .{}),
         }
     }
 
-    fn lowerForEachString(self: *Lowerer, fe: anytype, iterable: api.Value) !void {
-        const len_addr = try self.ctx.buildPtrAdd(self.ptr_ty, iterable, try self.ctx.buildIntConst(self.i64_ty, @intCast(string_mod.len_offset)));
-        const len = try self.ctx.buildLoad(self.i64_ty, len_addr);
-        const data_addr = try self.ctx.buildPtrAdd(self.ptr_ty, iterable, try self.ctx.buildIntConst(self.i64_ty, @intCast(string_mod.data_offset)));
-        const data = try self.ctx.buildLoad(self.ptr_ty, data_addr);
+    fn loadSliceData(self: *Lowerer, slice: api.Value) !api.Value {
+        const addr = try self.ctx.buildPtrAdd(self.ptr_ty, slice, try self.ctx.buildIntConst(self.i64_ty, @intCast(slice_data_offset)));
+        return self.ctx.buildLoad(self.ptr_ty, addr);
+    }
 
-        const var_slot = try self.ctx.buildAllocaBytes(self.ptr_ty, 8);
+    fn loadSliceLen(self: *Lowerer, slice: api.Value) !api.Value {
+        const addr = try self.ctx.buildPtrAdd(self.ptr_ty, slice, try self.ctx.buildIntConst(self.i64_ty, @intCast(slice_len_offset)));
+        return self.ctx.buildLoad(self.i64_ty, addr);
+    }
+
+    fn lowerForEachSequence(self: *Lowerer, fe: anytype, data: api.Value, len: api.Value, elem_ty: TypeIdx, elem_size: u64) !void {
+        const var_slot = try self.allocVarSlot(elem_ty);
         const i_slot = try self.ctx.buildAllocaBytes(self.ptr_ty, 8);
         _ = try self.ctx.buildStore(self.i64_ty, i_slot, try self.ctx.buildIntConst(self.i64_ty, 0));
 
@@ -1242,10 +1267,16 @@ pub const Lowerer = struct {
 
         self.setBlock(body);
         const cur_i = try self.ctx.buildLoad(self.i64_ty, i_slot);
-        const elem_ptr = try self.ctx.buildPtrAdd(self.ptr_ty, data, cur_i);
-        const ch = try self.ctx.buildLoad(self.i32_ty, elem_ptr);
-        _ = try self.ctx.buildStore(self.i64_ty, var_slot, ch);
-        try self.bindLocal(self.nameSlice(fe.var_name), var_slot, self.checker.i32_ty);
+        const stride = try self.ctx.buildIntConst(self.i64_ty, @intCast(elem_size));
+        const offset = try self.ctx.buildMul(self.i64_ty, cur_i, stride);
+        const elem_ptr = try self.ctx.buildPtrAdd(self.ptr_ty, data, offset);
+        if (self.isAggregateValue(elem_ty)) {
+            try self.copyAggregate(var_slot, elem_ptr, elem_ty);
+        } else {
+            const elem = try self.ctx.buildLoad(self.irTypeFor(elem_ty), elem_ptr);
+            _ = try self.ctx.buildStore(self.i64_ty, var_slot, elem);
+        }
+        try self.bindLocal(self.nameSlice(fe.var_name), var_slot, elem_ty);
         const defer_marker = self.pending_defers.items.len;
         try self.loop_targets.append(self.gpa, .{
             .label = fe.label,
@@ -1267,12 +1298,24 @@ pub const Lowerer = struct {
         try self.popLocalScope(self.shadows.items.len - if (self.locals.get(self.nameSlice(fe.var_name)) != null) @as(usize, 1) else 0);
     }
 
-    /// `obj[index]` — Strings index by byte (char), arrays by element slot.
+    /// `obj[index]` reads one element; `obj[a..b]` creates a slice view.
     fn lowerIndexAccess(self: *Lowerer, node_idx: NodeIdx, ia: anytype) !api.Value {
+        if (self.arena.get(ia.index).* == .range_expr) return self.lowerSlice(node_idx, ia);
         const elem_ptr = try self.lowerIndexAddr(node_idx, ia) orelse
             return self.ctx.buildIntConst(self.i64_ty, 0);
         if (self.isAggregateValue(self.exprType(node_idx))) return elem_ptr;
         return self.ctx.buildLoad(self.irTypeFor(self.exprType(node_idx)), elem_ptr);
+    }
+
+    fn emitTrapUnless(self: *Lowerer, condition: api.Value) !void {
+        const valid_block = try self.ctx.appendBlock();
+        const trap_block = try self.ctx.appendBlock();
+        _ = try self.ctx.buildCondBr(condition, valid_block, trap_block);
+
+        self.setBlock(trap_block);
+        _ = try self.ctx.buildTrap();
+        self.terminated();
+        self.setBlock(valid_block);
     }
 
     fn lowerIndexAddr(self: *Lowerer, node_idx: NodeIdx, ia: anytype) !?api.Value {
@@ -1282,6 +1325,10 @@ pub const Lowerer = struct {
         if (sem == .pointer) sem = self.type_pool.get(sem.pointer.elem);
         switch (sem) {
             .string_type => {
+                const len_addr = try self.ctx.buildPtrAdd(self.ptr_ty, obj, try self.ctx.buildIntConst(self.i64_ty, @intCast(string_mod.len_offset)));
+                const len = try self.ctx.buildLoad(self.i64_ty, len_addr);
+                const in_bounds = try self.ctx.buildIcmp(.icmp_ult, self.bool_ty, index, len);
+                try self.emitTrapUnless(in_bounds);
                 const data_addr = try self.ctx.buildPtrAdd(self.ptr_ty, obj, try self.ctx.buildIntConst(self.i64_ty, @intCast(string_mod.data_offset)));
                 const data = try self.ctx.buildLoad(self.ptr_ty, data_addr);
                 return try self.ctx.buildPtrAdd(self.ptr_ty, data, index);
@@ -1293,25 +1340,76 @@ pub const Lowerer = struct {
                 };
                 const len_value = try self.ctx.buildIntConst(self.i64_ty, @intCast(len));
                 const in_bounds = try self.ctx.buildIcmp(.icmp_ult, self.bool_ty, index, len_value);
-                const valid_block = try self.ctx.appendBlock();
-                const trap_block = try self.ctx.appendBlock();
-                _ = try self.ctx.buildCondBr(in_bounds, valid_block, trap_block);
-
-                self.setBlock(trap_block);
-                _ = try self.ctx.buildTrap();
-                self.terminated();
-
-                self.setBlock(valid_block);
+                try self.emitTrapUnless(in_bounds);
                 const elem_size = self.aggregateByteSize(a.elem);
                 const stride = try self.ctx.buildIntConst(self.i64_ty, @intCast(elem_size));
                 const offset = try self.ctx.buildMul(self.i64_ty, index, stride);
                 return try self.ctx.buildPtrAdd(self.ptr_ty, obj, offset);
             },
+            .slice => |elem_ty| {
+                const len = try self.loadSliceLen(obj);
+                const in_bounds = try self.ctx.buildIcmp(.icmp_ult, self.bool_ty, index, len);
+                try self.emitTrapUnless(in_bounds);
+                const data = try self.loadSliceData(obj);
+                const stride = try self.ctx.buildIntConst(self.i64_ty, @intCast(self.aggregateByteSize(elem_ty)));
+                const offset = try self.ctx.buildMul(self.i64_ty, index, stride);
+                return try self.ctx.buildPtrAdd(self.ptr_ty, data, offset);
+            },
             else => {
-                self.codegenError(node_idx, "index access is only lowered for String and array values", .{});
+                self.codegenError(node_idx, "index access is only lowered for String, array and slice values", .{});
                 return null;
             },
         }
+    }
+
+    fn lowerSlice(self: *Lowerer, node_idx: NodeIdx, ia: anytype) !api.Value {
+        const range = self.arena.get(ia.index).range_expr;
+        const obj = try self.lowerExpr(ia.object);
+        const start = if (range.start == .none)
+            try self.ctx.buildIntConst(self.i64_ty, 0)
+        else
+            try self.lowerExpr(range.start);
+
+        var sem = self.type_pool.get(self.exprType(ia.object));
+        if (sem == .pointer) sem = self.type_pool.get(sem.pointer.elem);
+        var data: api.Value = undefined;
+        var len: api.Value = undefined;
+        var elem_ty: TypeIdx = undefined;
+        switch (sem) {
+            .array => |a| {
+                data = obj;
+                len = try self.ctx.buildIntConst(self.i64_ty, @intCast(a.size orelse 0));
+                elem_ty = a.elem;
+            },
+            .slice => |elem| {
+                data = try self.loadSliceData(obj);
+                len = try self.loadSliceLen(obj);
+                elem_ty = elem;
+            },
+            else => {
+                self.codegenError(node_idx, "slicing requires an array or slice", .{});
+                return self.ctx.buildIntConst(self.i64_ty, 0);
+            },
+        }
+        const end = if (range.end == .none) len else try self.lowerExpr(range.end);
+
+        // Unsigned checks reject negative bounds as well as start > end and
+        // end > len, before either the data pointer or new length is computed.
+        const ordered = try self.ctx.buildIcmp(.icmp_ule, self.bool_ty, start, end);
+        const in_bounds = try self.ctx.buildIcmp(.icmp_ule, self.bool_ty, end, len);
+        const valid = try self.ctx.buildAnd(self.bool_ty, ordered, in_bounds);
+        try self.emitTrapUnless(valid);
+
+        const stride = try self.ctx.buildIntConst(self.i64_ty, @intCast(self.aggregateByteSize(elem_ty)));
+        const offset = try self.ctx.buildMul(self.i64_ty, start, stride);
+        const sliced_data = try self.ctx.buildPtrAdd(self.ptr_ty, data, offset);
+        const sliced_len = try self.ctx.buildSub(self.i64_ty, end, start);
+        const repr = try self.ctx.buildAllocaBytes(self.ptr_ty, slice_size);
+        const data_addr = try self.ctx.buildPtrAdd(self.ptr_ty, repr, try self.ctx.buildIntConst(self.i64_ty, @intCast(slice_data_offset)));
+        _ = try self.ctx.buildStore(self.ptr_ty, data_addr, sliced_data);
+        const len_addr = try self.ctx.buildPtrAdd(self.ptr_ty, repr, try self.ctx.buildIntConst(self.i64_ty, @intCast(slice_len_offset)));
+        _ = try self.ctx.buildStore(self.i64_ty, len_addr, sliced_len);
+        return repr;
     }
 
     fn lowerMatch(self: *Lowerer, node_idx: NodeIdx) !void {
@@ -1800,6 +1898,11 @@ pub const Lowerer = struct {
         {
             return self.lowerAssign(node_idx, b);
         }
+        // Short-circuit operators own their operand lowering. Lowering both
+        // operands here would evaluate the right side eagerly (and twice), and
+        // any bounds-check blocks in it would break the control-flow shape.
+        if (b.op == .and_op) return self.lowerLogicalAnd(b);
+        if (b.op == .or_op) return self.lowerLogicalOr(b);
 
         const lhs = try self.lowerExpr(b.left);
         const rhs = try self.lowerExpr(b.right);
@@ -3248,6 +3351,19 @@ pub const Lowerer = struct {
         const sem = self.type_pool.get(obj_ty);
         const field_name = self.nameSlice(fa.field);
 
+        if (std.mem.eql(u8, field_name, "len")) {
+            var len_sem = sem;
+            if (len_sem == .pointer) len_sem = self.type_pool.get(len_sem.pointer.elem);
+            const offset: ?u64 = switch (len_sem) {
+                .slice => slice_len_offset,
+                .string_type => string_mod.len_offset,
+                else => null,
+            };
+            if (offset) |off| {
+                return try self.ctx.buildPtrAdd(self.ptr_ty, obj, try self.ctx.buildIntConst(self.i64_ty, @intCast(off)));
+            }
+        }
+
         var decl_node: ?NodeIdx = null;
         switch (sem) {
             .struct_type => |n| decl_node = n,
@@ -4285,6 +4401,42 @@ test "lower: array values copy and indexing traps out of bounds" {
     try std.testing.expect(std.mem.indexOf(u8, text, "ptr_add") != null);
 }
 
+test "lower: slice views check indices and ranges and iterate by element" {
+    var res = try checkLower(std.testing.allocator,
+        \\fn middle(values: []i32) -> []i32 {
+        \\    return values[1..3]
+        \\}
+        \\fn sum(values: []i32) -> i32 {
+        \\    mut total = 0
+        \\    for value in values {
+        \\        total += value
+        \\    }
+        \\    return total
+        \\}
+        \\fn main() -> i32 {
+        \\    mut values = [2, 4, 6, 8]
+        \\    let all: []i32 = values[..]
+        \\    let view = middle(all)
+        \\    view[0] = 10
+        \\    mut index = 1
+        \\    if view[0] != 10 || view[index] != 6 {
+        \\        return 1
+        \\    }
+        \\    return sum(view) + view.len
+        \\}
+    );
+    defer res.deinit();
+
+    var buf: [65536]u8 = undefined;
+    const text = res.text(&buf);
+    try std.testing.expect(std.mem.indexOf(u8, text, "alloca 16") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "icmp ult") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "icmp ule") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "trap") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "mul") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "ptr_add") != null);
+}
+
 test "lower: string index access loads a byte" {
     var res = try checkLower(std.testing.allocator,
         \\fn main() -> i32 {
@@ -4297,6 +4449,8 @@ test "lower: string index access loads a byte" {
     const text = res.text(&buf);
     try std.testing.expect(std.mem.indexOf(u8, text, "ptr_add") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "load") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "icmp ult") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "trap") != null);
 }
 
 test "lower: interface method call no longer parses" {

@@ -30,7 +30,7 @@ Implementation targets, per layer:
 | `compiler/semantic/scope.zig` | `SymbolKind` (no `class_type`/`interface_type`), fn-name-as-value symbols |
 | `compiler/semantic/resolve.zig` | capture-env inference, generic instance registration, fn-value resolution |
 | `compiler/semantic/definite_init.zig` | flow-sensitive delayed-binding checks and closure-capture initialization (R46) |
-| `compiler/semantic/typecheck.zig` | typing rules R4–R47, `?` rules R26–R29, constraint eval ordering |
+| `compiler/semantic/typecheck.zig` | typing rules R4–R48, `?` rules R26–R29, constraint eval ordering |
 | `libs/backend/src/ir.zig` + `api.zig` | `function_value` IR type, env-placed direct calls, call-through-ptr with env |
 | `compiler/codegen/lower.zig` | closure lifting + env record construction, hidden-env-param ABI, `?` branch-to-return, monomorphized function emission |
 
@@ -773,6 +773,28 @@ runtime-only fn writing `x` + newline to stdout:
   unsigned `index < N` guard before element address arithmetic, so a negative index also
   fails, and executes `trap` when the guard fails. No array load, store, or address-of may
   bypass this check.
+- **R48 (slice values and views).** `[]T` is a two-word fat pointer containing an element-data
+  pointer followed by a length. It uses the existing 16-byte aggregate argument, return, and
+  sret path; copying a slice copies only this descriptor and preserves its element-storage
+  alias. `array[..]` creates a view of the whole array, and `array[start..end]` creates a view
+  of the half-open range. Creating a view directly from an array requires an lvalue with
+  storage, while an existing slice may be subsliced. R44 storage-escape checks apply to the
+  view as they do to an address of the original array. Slice and String `.len` fields produce
+  integers, are read-only, and are not addressable lvalues.
+- **R48a (slice indexing and iteration).** Slice subscripts must be integers and produce the
+  element type. A subscript is an lvalue for element reads and writes, but a range-slice
+  expression itself cannot be assigned. Every slice access evaluates an unsigned `index < len`
+  guard before element address arithmetic, rejecting negative indices as well, and executes
+  `trap` on failure. `for value in slice` evaluates the descriptor once and visits exactly
+  `len` elements in storage order. No slice load, store, iteration, or address-of may bypass
+  these checks. String subscripts use the same unsigned runtime guard and yield one byte as an
+  `i32` character.
+- **R48b (slice range validation).** Range bounds must be integers; omitted bounds in `xs[..]`
+  denote zero and the source length. Before constructing a view, lowering evaluates unsigned
+  `start <= end` and `end <= source_len` guards and executes `trap` if either fails. These
+  checks also reject negative bounds and `start > end`. A valid view has data pointer
+  `source_data + start * element_size` and length `end - start`; range validation precedes both
+  computations on every executable path.
 
 ## 11. Conformance checklist
 
@@ -797,6 +819,7 @@ Each `docs/syntax.md` surface construct and its binding rule:
 | scope-based shared/exclusive borrows and call-argument aliasing | R45 |
 | delayed local declarations and definite initialization | R46 |
 | fixed-length array types, literals, value copies, checked indexing | R47–R47a |
+| slice views, read-only `.len`, checked indexing/ranges, iteration | R48–R48b |
 | `?` on `Result`/`Option` | R26–R29 |
 | `match` exhaustiveness with `?` | R28b |
 | comptime generics `first[T]` | R19–R25 |
@@ -808,8 +831,8 @@ Each `docs/syntax.md` surface construct and its binding rule:
 
 A semantic pass or lowering change is complete when:
 1. every rule in the sections that layer owns is implemented and mirrored by a test
-   (compiler tests for R4–R29 and R40–R47; backend tests for R3/R16/R42; lowerer tests for R13–R18,
-   R28, R31, R40–R47); and
+   (compiler tests for R4–R29 and R40–R48; backend tests for R3/R16/R42; lowerer tests for R13–R18,
+   R28, R31, R40–R48); and
 2. `examples/closures.wfr`, `composition.wfr`, `result_errors.wfr`, `pipeline.wfr`,
    and the generic examples all type-check and lower to IR with **zero**
    vtable/`fn_array`/hidden-`this` artifacts.

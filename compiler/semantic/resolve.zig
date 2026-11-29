@@ -582,7 +582,7 @@ pub const Resolver = struct {
                 for (elements.indices) |element| try self.resolveAt(.value, element);
             },
             .array_type => |at| {
-                try self.resolveAt(.value, at.size);
+                if (at.size != .none) try self.resolveAt(.value, at.size);
                 try self.resolveTypeRef(at.elem);
             },
             .generic_app => |ga| {
@@ -602,8 +602,8 @@ pub const Resolver = struct {
                 }
             },
             .range_expr => |r| {
-                try self.resolveAt(.value, r.start);
-                try self.resolveAt(.value, r.end);
+                if (r.start != .none) try self.resolveAt(.value, r.start);
+                if (r.end != .none) try self.resolveAt(.value, r.end);
             },
             .int_literal, .float_literal, .string_literal, .char_literal, .bool_literal, .null_literal => {},
             .block => |b| {

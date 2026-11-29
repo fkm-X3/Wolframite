@@ -1,0 +1,7 @@
+fn main() -> i32 {
+    let values = [10, 20, 30]
+    let slice = values[..]
+    mut index = 1
+    index += 2
+    return slice[index]
+}

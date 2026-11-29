@@ -508,11 +508,13 @@ Explicit move of a value into the target binding (linear/affine ownership):
                 | <ref_type>
                 | <fn_type>
                 | <array_type>
+                | <slice_type>
 <named_type>  ::= <identifier> ( '[' <type_args> ']' )?      -- incl. generic app
 <ref_type>    ::= '&' <type_repr>                             -- shared reference
                 | '&mut' <type_repr>                          -- exclusive reference
 <fn_type>     ::= 'fn' '(' <type_list> ')' '->' <type_repr>   -- first-class fn type
 <array_type>  ::= '[' <expr> ']' <type_repr>                  -- non-negative comptime integer
+<slice_type>  ::= '[' ']' <type_repr>
 ```
 
 No lifetime annotations anywhere. References `&T` carry no lifetime
@@ -546,6 +548,50 @@ integers. A compile-time index outside `0..N` is a semantic error. Every other
 array access checks `0 <= i < N` before computing the element address and traps
 on violation; this includes negative runtime indices. There is no unchecked
 array subscript form.
+
+### 4.19 Slices
+
+```
+<slice_expr> ::= <expr> '[' '..' ']'
+               | <expr> '[' <expr> '..' <expr> ']'
+```
+
+`[]T` is a slice of `T`: a fat-pointer value containing an element-data pointer
+and a length. `values[..]` views an entire array, and `values[a..b]` views the
+half-open range from `a` up to but not including `b`. An array used to create a
+view must be an lvalue with storage; a slice can be subsliced with the same
+syntax. Copying or passing a slice copies its descriptor, not its elements, so
+all such views continue to address the same element storage.
+
+```wfr
+fn sum(values: []i32) -> i32 {
+    mut total = 0
+    for value in values {
+        total += value
+    }
+    return total
+}
+
+mut values = [2, 4, 6, 8]
+let all: []i32 = values[..]
+let middle = all[1..3]
+middle[0] = 10
+let length = middle.len  // 2
+let total = sum(middle)  // 16
+```
+
+The builtin `.len` field is a read-only integer and cannot be assigned or have
+its address taken. Slice indices and range bounds must be integers. Every
+slice access checks `0 <= i < len` before computing the element address and
+traps on violation. Range slicing checks `0 <= start <= end <= len` and traps
+before forming an invalid view; negative values therefore fail as well. A slice
+subscript is an lvalue for element reads and writes, but the slice expression
+itself is not assignable. There is no unchecked slice subscript form. `for
+value in values` iterates exactly `len` elements in order. A view of local array
+storage is subject to the same escape rules as an address of that storage.
+
+`String.len` is likewise read-only, and `text[i]` uses the same checked-index
+rule while producing one byte as an `i32` character.
 
 ## 5. Removed constructs → replacements
 

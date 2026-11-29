@@ -1022,7 +1022,7 @@ pub const Parser = struct {
         _ = self.expect(.lbracket) orelse return null;
 
         if (self.in_type_ref) {
-            const size = self.parseExpr(Precedence.none.toInt()) orelse return null;
+            const size = if (self.check(.rbracket)) NodeIdx.none else self.parseExpr(Precedence.none.toInt()) orelse return null;
             _ = self.expect(.rbracket) orelse return null;
             const elem = self.parseExpr(Precedence.prefix.toInt()) orelse return null;
             return self.appendNode(.{ .array_type = .{ .size = size, .elem = elem } });
@@ -1101,6 +1101,17 @@ pub const Parser = struct {
                 } });
             },
             .lbracket => {
+                // `xs[..]` views an entire array as a slice. Bounded slices use
+                // the ordinary range expression as their sole index: `xs[a..b]`.
+                if (self.check(.dot) and self.peekNext().tag == .dot) {
+                    _ = self.advance();
+                    _ = self.advance();
+                    self.skipNewlinesAndSemicolons();
+                    _ = self.expect(.rbracket) orelse return left;
+                    const range = self.appendNode(.{ .range_expr = .{ .start = NodeIdx.none, .end = NodeIdx.none } });
+                    return self.appendNode(.{ .index_access = .{ .object = left, .index = range } });
+                }
+
                 // `T[A, B]` — a generic application — shares this syntax with
                 // indexing `xs[0]`. A single argument is an `index_access`; the
                 // semantic passes read a type name on the left as a generic
@@ -1859,6 +1870,35 @@ test "parser: array type and literal" {
     const literal = res.arena.get(stmt.init_expr orelse return error.TestUnexpectedNull);
     try std.testing.expectEqual(@as(std.meta.Tag(Node), .array_literal), tagOf(literal));
     try std.testing.expectEqual(@as(usize, 3), literal.array_literal.indices.len);
+}
+
+test "parser: slice type and full and bounded slice expressions" {
+    var res = try runTest(std.testing.allocator,
+        \\fn main() {
+        \\    let values = [1, 2, 3]
+        \\    let all: []i32 = values[..]
+        \\    let middle = values[0..2]
+        \\}
+    );
+    defer res.arena.deinit();
+
+    const body = res.arena.get(declAt(&res, 0).fn_decl.body);
+    const all = res.arena.get(body.block.stmts.indices[1]).let_stmt;
+    const ty = res.arena.get(all.ty orelse return error.TestUnexpectedNull);
+    try std.testing.expectEqual(@as(std.meta.Tag(Node), .array_type), tagOf(ty));
+    try std.testing.expectEqual(NodeIdx.none, ty.array_type.size);
+
+    const full = res.arena.get(all.init_expr orelse return error.TestUnexpectedNull);
+    try std.testing.expectEqual(@as(std.meta.Tag(Node), .index_access), tagOf(full));
+    const full_range = res.arena.get(full.index_access.index).range_expr;
+    try std.testing.expectEqual(NodeIdx.none, full_range.start);
+    try std.testing.expectEqual(NodeIdx.none, full_range.end);
+
+    const bounded_stmt = res.arena.get(body.block.stmts.indices[2]).let_stmt;
+    const bounded = res.arena.get(bounded_stmt.init_expr orelse return error.TestUnexpectedNull);
+    const bounded_range = res.arena.get(bounded.index_access.index).range_expr;
+    try std.testing.expectEqual(@as(i64, 0), res.arena.get(bounded_range.start).int_literal);
+    try std.testing.expectEqual(@as(i64, 2), res.arena.get(bounded_range.end).int_literal);
 }
 
 test "parser: module with multiple declarations" {

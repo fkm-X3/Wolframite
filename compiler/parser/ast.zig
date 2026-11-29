@@ -86,7 +86,7 @@ pub const Node = union(enum) {
     index_access: struct { object: NodeIdx, index: NodeIdx },
     /// `[a, b, c]` — a fixed-length array value.
     array_literal: NodeList,
-    /// `[N]T` — a fixed-length array type.
+    /// `[N]T` — a fixed-length array type. `size == .none` denotes `[]T`.
     array_type: struct { size: NodeIdx, elem: NodeIdx },
     /// `Name[A, B]` — a generic application. A single-argument application
     /// (`Option[i32]`) stays an `index_access`; the semantic passes read a type
@@ -95,6 +95,7 @@ pub const Node = union(enum) {
     generic_app: struct { base: NodeIdx, args: NodeList },
     paren_expr: NodeIdx,
     struct_init: struct { ty: NodeIdx, fields: NodeList },
+    /// `start..end`; inside `object[...]`, two `.none` bounds denote `object[..]`.
     range_expr: struct { start: NodeIdx, end: NodeIdx },
     /// `fn(A, B) -> R`. Legal in type position (a first-class fn type) and in
     /// expression position (a comptime type value, not a runtime function).
@@ -304,7 +305,7 @@ fn cloneNode(
             return appendClone(arena, idx, map, .{ .array_literal = cloned });
         },
         .array_type => |at| {
-            const size = try cloneNode(arena, at.size, map);
+            const size = if (at.size == .none) NodeIdx.none else try cloneNode(arena, at.size, map);
             const elem = try cloneNode(arena, at.elem, map);
             return appendClone(arena, idx, map, .{ .array_type = .{ .size = size, .elem = elem } });
         },
@@ -323,8 +324,8 @@ fn cloneNode(
             return appendClone(arena, idx, map, .{ .struct_init = .{ .ty = ty, .fields = fields } });
         },
         .range_expr => |r| {
-            const start = try cloneNode(arena, r.start, map);
-            const end = try cloneNode(arena, r.end, map);
+            const start = if (r.start == .none) NodeIdx.none else try cloneNode(arena, r.start, map);
+            const end = if (r.end == .none) NodeIdx.none else try cloneNode(arena, r.end, map);
             return appendClone(arena, idx, map, .{ .range_expr = .{ .start = start, .end = end } });
         },
         .fn_type => |ft| {

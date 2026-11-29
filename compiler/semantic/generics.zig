@@ -291,6 +291,11 @@ pub fn substType(pool: *TypePool, ty: TypeIdx, args: []const TypeIdx) !TypeIdx {
             if (new_elem == a.elem) return ty;
             return pool.add(.{ .array = .{ .elem = new_elem, .size = a.size } });
         },
+        .slice => |elem| {
+            const new_elem = try substType(pool, elem, args);
+            if (new_elem == elem) return ty;
+            return pool.add(.{ .slice = new_elem });
+        },
         else => return ty,
     }
 }
@@ -510,6 +515,16 @@ pub fn unifyTemplate(pool: *const TypePool, template: TypeIdx, arg: TypeIdx, bin
             const aa = arg_sem.applied_enum;
             if (aa.args.len != ta.args.len) return;
             for (ta.args, aa.args) |x, y| unifyTemplate(pool, x, y, bindings);
+        },
+        .array => |ta| {
+            const arg_sem = pool.get(arg);
+            if (arg_sem != .array or ta.size != arg_sem.array.size) return;
+            unifyTemplate(pool, ta.elem, arg_sem.array.elem, bindings);
+        },
+        .slice => |te| {
+            const arg_sem = pool.get(arg);
+            if (arg_sem != .slice) return;
+            unifyTemplate(pool, te, arg_sem.slice, bindings);
         },
         else => {},
     }

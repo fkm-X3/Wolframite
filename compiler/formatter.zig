@@ -502,7 +502,7 @@ const Fmt = struct {
             },
             .array_type => |at| {
                 try self.write("[");
-                try self.fmtExpr(at.size);
+                if (at.size != .none) try self.fmtExpr(at.size);
                 try self.write("]");
                 try self.fmtExpr(at.elem);
             },
@@ -522,9 +522,9 @@ const Fmt = struct {
             },
             .struct_init => |si| try self.fmtStructInit(si),
             .range_expr => |r| {
-                try self.fmtExprWrapped(r.start, 2);
+                if (r.start != .none) try self.fmtExprWrapped(r.start, 2);
                 try self.write("..");
-                try self.fmtExprWrapped(r.end, 2);
+                if (r.end != .none) try self.fmtExprWrapped(r.end, 2);
             },
             .fn_type => |ft| try self.fmtFnType(ft),
             .closure => |cl| try self.fmtClosure(cl),

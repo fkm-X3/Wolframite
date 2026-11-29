@@ -348,8 +348,8 @@ const Analyzer = struct {
                 }
             },
             .range_expr => |r| {
-                self.checkExpr(r.start);
-                self.checkExpr(r.end);
+                if (r.start != .none) self.checkExpr(r.start);
+                if (r.end != .none) self.checkExpr(r.end);
             },
             .closure => |c| self.checkBoundary(c.params, c.body),
             .comptime_block => |inner| self.checkStmt(inner),
