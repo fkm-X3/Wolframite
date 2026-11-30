@@ -348,6 +348,33 @@ Fields and indices conservatively borrow their root binding. Calls additionally 
 passing the same borrowed place as two `&mut` arguments, or as both `&mut` and `&`;
 passing it as multiple shared arguments is valid. See `docs/semantics.md` R45.
 
+Typed references support element-scaled arithmetic and address comparisons:
+
+```wfr
+fn advance(p: &i32, distance: i32) -> &i32 { return p + distance }
+
+let values = [10, 20, 30, 40]
+let start = &values[0]
+let third = advance(start, 2)
+let second = third - 1
+let ordered = start < second && second < third
+let middle = values[1]  // checked indexing performs the actual access
+```
+
+`p + i` and `p - i` require a reference on the left and an integer offset on the
+right. The offset is scaled by the pointee's storage size, and the result preserves
+the reference's pointee type and mutability. Pointer difference, `i + p`, pointer
+multiplication, and compound pointer assignment are not supported. Two references
+of the same type support `==`, `!=`, `<`, `>`, `<=`, and `>=`; relational operators
+compare addresses in unsigned order. Arithmetic and comparisons do not themselves
+access memory or check allocation bounds, and computed pointers may be passed and
+returned as ordinary reference values.
+
+Dereferencing a pointer produced by arithmetic requires an `unsafe` block. Local
+aliases and assignments conservatively retain that requirement. Safe code uses
+array or slice indexing for memory access, retaining the corresponding bounds
+checks. See `docs/semantics.md` R49.
+
 ### 4.9 Struct initializers
 
 ```
@@ -710,6 +737,7 @@ The grammar above is the target for every rewritten example:
 | `composition.wfr` (new) | `compose`, `curry`, `id`, `pipe`, fn-type params |
 | `result_errors.wfr` (new) | `Result`, `match`, `?`, `Ok`/`Err` construction |
 | `pipeline.wfr` (new) | `\|>`, chained pipelines, hole `_` |
+| `pointers.wfr` | references, dereference, address-of, pointer arithmetic and comparison |
 
 ## 8. Grammar notes / edge cases
 

@@ -158,6 +158,9 @@ pub const TypeChecker = struct {
     binding_origins: std.AutoHashMapUnmanaged(NodeIdx, BorrowOrigin) = .empty,
     /// Origins computed while an expression's lexical scope was still active.
     expression_origins: std.AutoHashMapUnmanaged(NodeIdx, BorrowOrigin) = .empty,
+    /// Local bindings whose values are derived from pointer arithmetic. Entries
+    /// are flow-insensitive so reassignment cannot launder a computed pointer.
+    computed_pointer_bindings: std.AutoHashMapUnmanaged(NodeIdx, void) = .empty,
     /// Address-of borrows that remain live in their lexical scopes.
     active_borrows: std.ArrayListUnmanaged(Borrow) = .empty,
     /// Conflict pairs already diagnosed, including pairs found at call sites.
@@ -332,6 +335,7 @@ pub const TypeChecker = struct {
         self.storage_depths.deinit(self.allocator);
         self.binding_origins.deinit(self.allocator);
         self.expression_origins.deinit(self.allocator);
+        self.computed_pointer_bindings.deinit(self.allocator);
         self.active_borrows.deinit(self.allocator);
         self.borrow_conflicts.deinit(self.allocator);
         var info_it = self.generic_info.iterator();
@@ -1708,6 +1712,9 @@ pub const TypeChecker = struct {
 
                 self.recordStorage(stmt_idx);
                 if (l.init_expr) |init_val| {
+                    if (self.isComputedPointer(init_val)) {
+                        self.computed_pointer_bindings.put(self.allocator, stmt_idx, {}) catch @panic("OOM");
+                    }
                     if (self.localOrigin(init_val)) |origin| {
                         self.rememberBindingOrigin(stmt_idx, origin);
                     }
@@ -1990,6 +1997,7 @@ pub const TypeChecker = struct {
                 {
                     self.checkAssignmentTarget(b.left);
                     self.checkEscapeAssignment(b.left, b.right);
+                    self.markComputedPointerAssignment(b.left, b.right);
                     const null_rejected = self.rejectNullForReference(b.right, left_ty);
                     if (!null_rejected and !self.typesEqual(left_ty, right_ty)) {
                         self.errorAt(expr_idx, "assignment type mismatch: '{s}' and '{s}'", .{
@@ -2017,6 +2025,19 @@ pub const TypeChecker = struct {
                     return self.bool_ty;
                 }
 
+                const left_sem = self.type_pool.get(left_ty);
+                const right_sem = self.type_pool.get(right_ty);
+                if (left_sem == .pointer or right_sem == .pointer) {
+                    if (b.op != .add and b.op != .sub) {
+                        self.errorAt(expr_idx, "operator '{s}' is not defined for pointer operands", .{binaryOpName(b.op)});
+                    } else if (left_sem != .pointer or right_sem != .int) {
+                        self.errorAt(expr_idx, "pointer arithmetic requires a pointer on the left and an integer offset, got '{s}' and '{s}'", .{
+                            self.typeName(left_ty), self.typeName(right_ty),
+                        });
+                    }
+                    return left_ty;
+                }
+
                 if (!self.typesEqual(left_ty, right_ty)) {
                     self.errorAt(expr_idx, "binary op type mismatch: '{s}' and '{s}'", .{
                         self.typeName(left_ty), self.typeName(right_ty),
@@ -2041,6 +2062,9 @@ pub const TypeChecker = struct {
             },
             .deref => |operand| {
                 const operand_ty = self.inferExprType(operand);
+                if (self.isComputedPointer(operand)) {
+                    self.errorAt(expr_idx, "dereferencing a computed pointer requires an 'unsafe' block", .{});
+                }
                 return switch (self.type_pool.get(operand_ty)) {
                     .pointer => |ptr| ptr.elem,
                     else => blk: {
@@ -2841,6 +2865,50 @@ pub const TypeChecker = struct {
             self.expression_origins.put(self.allocator, expr_idx, origin) catch @panic("OOM");
         }
         return result;
+    }
+
+    /// Whether an expression carries a pointer produced by arithmetic. Local
+    /// aliases are tracked flow-insensitively; function boundaries retain the
+    /// ordinary reference type used by parameter and return checking.
+    fn isComputedPointer(self: *TypeChecker, expr_idx: NodeIdx) bool {
+        const node = self.arena.get(expr_idx);
+        return switch (node.*) {
+            .identifier => |id| blk: {
+                const sym = self.scopes.lookup(self.nameSlice(id), self.scopes.currentScope()) orelse break :blk false;
+                break :blk self.computed_pointer_bindings.contains(sym.decl_node);
+            },
+            .binary_op => |b| (b.op == .add or b.op == .sub) and
+                self.type_pool.get(self.getNodeType(expr_idx)) == .pointer,
+            .paren_expr, .move_expr, .comptime_expr, .try_propagate => |inner| self.isComputedPointer(inner),
+            .if_expr => |i| self.isComputedPointer(i.then_body) or
+                (if (i.else_body) |else_body| self.isComputedPointer(else_body) else false),
+            .match_expr => |m| blk: {
+                for (m.arms.indices) |arm_idx| {
+                    if (self.isComputedPointer(self.arena.get(arm_idx).match_arm.body)) break :blk true;
+                }
+                break :blk false;
+            },
+            .block => |b| blk: {
+                if (b.stmts.indices.len == 0) break :blk false;
+                const last = self.arena.get(b.stmts.indices[b.stmts.indices.len - 1]);
+                if (last.* != .expr_stmt) break :blk false;
+                break :blk self.isComputedPointer(last.expr_stmt.expr);
+            },
+            else => false,
+        };
+    }
+
+    fn markComputedPointerAssignment(self: *TypeChecker, target: NodeIdx, value: NodeIdx) void {
+        if (!self.isComputedPointer(value)) return;
+        const node = self.arena.get(target);
+        switch (node.*) {
+            .identifier => |id| {
+                const sym = self.scopes.lookup(self.nameSlice(id), self.scopes.currentScope()) orelse return;
+                self.computed_pointer_bindings.put(self.allocator, sym.decl_node, {}) catch @panic("OOM");
+            },
+            .paren_expr => |inner| self.markComputedPointerAssignment(inner, value),
+            else => {},
+        }
     }
 
     fn typeCanCarryReference(self: *const TypeChecker, ty: TypeIdx) bool {
@@ -5628,6 +5696,70 @@ test "typecheck: pointer-to-pointer chains and annotated reference locals" {
     );
     defer deinitCheck(&res);
     try std.testing.expect(!res.diagnostics.hasErrors());
+}
+
+test "typecheck: pointer arithmetic comparisons parameters and returns" {
+    var res = try runCheck(std.testing.allocator,
+        \\fn advance(p: &i32, distance: i32) -> &i32 { return p + distance }
+        \\fn retreat(p: &i32, distance: i32) -> &i32 { return p - distance }
+        \\fn main() -> bool {
+        \\    let values = [10, 20, 30, 40]
+        \\    let start = &values[0]
+        \\    let third = advance(start, 2)
+        \\    let second = retreat(third, 1)
+        \\    return start == start && start != second && second < third && third > start && start <= second && third >= second
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(!res.diagnostics.hasErrors());
+}
+
+test "typecheck: pointer arithmetic rejects invalid operands and operators" {
+    var res = try runCheck(std.testing.allocator,
+        \\fn invalid(p: &i32, offset: i32) {
+        \\    let reversed = 1 + p
+        \\    let sum = p + p
+        \\    let difference = p - p
+        \\    let bad_offset = p + true
+        \\    let product = p * offset
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(res.diagnostics.hasErrors());
+    try std.testing.expect(hasMessage(&res.diagnostics, "pointer arithmetic requires a pointer on the left and an integer offset"));
+    try std.testing.expect(hasMessage(&res.diagnostics, "operator '*' is not defined for pointer operands"));
+}
+
+test "typecheck: computed pointer dereference requires unsafe through local aliases" {
+    var res = try runCheck(std.testing.allocator,
+        \\fn direct(p: &i32) -> i32 { return (p + 1).* }
+        \\fn alias(p: &i32) -> i32 {
+        \\    let q = p - 1
+        \\    return q.*
+        \\}
+        \\fn reassigned(p: &i32, other: &i32) -> i32 {
+        \\    mut q = other
+        \\    q = p + 1
+        \\    q = other
+        \\    return q.*
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(res.diagnostics.hasErrors());
+    try std.testing.expect(hasMessage(&res.diagnostics, "dereferencing a computed pointer requires an 'unsafe' block"));
+}
+
+test "typecheck: pointer arithmetic preserves local storage escape checks" {
+    var res = try runCheck(std.testing.allocator,
+        \\fn bad() -> &i32 {
+        \\    let values = [1, 2]
+        \\    let p = &values[0]
+        \\    return p + 1
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(res.diagnostics.hasErrors());
+    try std.testing.expect(hasMessage(&res.diagnostics, "reference to local 'values' escapes its block through return"));
 }
 
 test "typecheck: address-of rejects rvalues" {

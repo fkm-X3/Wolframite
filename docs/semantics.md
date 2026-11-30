@@ -795,6 +795,21 @@ runtime-only fn writing `x` + newline to stdout:
   checks also reject negative bounds and `start > end`. A valid view has data pointer
   `source_data + start * element_size` and length `end - start`; range validation precedes both
   computations on every executable path.
+- **R49 (typed pointer arithmetic and comparison).** For `p: &T` or `p: &mut T` and an integer
+  `i`, `p + i` and `p - i` produce the same reference type as `p`. The integer is an element
+  offset, not a byte count: lowering multiplies it by `T`'s storage stride, negates it for
+  subtraction, and passes the resulting byte offset to `ptr_add`. The pointer must be the left
+  operand. Pointer difference, `i + p`, other arithmetic operators, and compound pointer
+  assignment are not defined. Two pointers of the same type may be compared with `==`, `!=`,
+  `<`, `>`, `<=`, and `>=`; relational comparisons use unsigned address order. Arithmetic and
+  comparison do not access memory or check allocation bounds, and computed pointers may cross
+  parameter and return boundaries as ordinary reference values.
+- **R49a (computed-pointer dereference).** Dereferencing a pointer produced by R49 arithmetic
+  requires an `unsafe` block. Parentheses and local aliases preserve this classification;
+  assignment to a local binding marks it conservatively even if a later assignment would
+  replace the computed value. Safe code accesses arrays and slices through R47a/R48a checked
+  indexing instead. R44 storage origins propagate through pointer arithmetic, so arithmetic
+  cannot make a reference to local storage legal to return or otherwise escape.
 
 ## 11. Conformance checklist
 
@@ -820,6 +835,7 @@ Each `docs/syntax.md` surface construct and its binding rule:
 | delayed local declarations and definite initialization | R46 |
 | fixed-length array types, literals, value copies, checked indexing | R47–R47a |
 | slice views, read-only `.len`, checked indexing/ranges, iteration | R48–R48b |
+| typed pointer arithmetic, address comparison, computed-pointer safety | R49–R49a |
 | `?` on `Result`/`Option` | R26–R29 |
 | `match` exhaustiveness with `?` | R28b |
 | comptime generics `first[T]` | R19–R25 |
@@ -831,8 +847,8 @@ Each `docs/syntax.md` surface construct and its binding rule:
 
 A semantic pass or lowering change is complete when:
 1. every rule in the sections that layer owns is implemented and mirrored by a test
-   (compiler tests for R4–R29 and R40–R48; backend tests for R3/R16/R42; lowerer tests for R13–R18,
-   R28, R31, R40–R48); and
+   (compiler tests for R4–R29 and R40–R49; backend tests for R3/R16/R42; lowerer tests for R13–R18,
+   R28, R31, R40–R49); and
 2. `examples/closures.wfr`, `composition.wfr`, `result_errors.wfr`, `pipeline.wfr`,
    and the generic examples all type-check and lower to IR with **zero**
    vtable/`fn_array`/hidden-`this` artifacts.

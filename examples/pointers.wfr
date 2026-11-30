@@ -20,6 +20,14 @@ fn replaceIndirect(pp: &mut &mut i32, value: i32) {
     pp.*.* = value
 }
 
+fn advance(p: &i32, distance: i32) -> &i32 {
+    return p + distance
+}
+
+fn retreat(p: &i32, distance: i32) -> &i32 {
+    return p - distance
+}
+
 fn main() -> i32 {
     mut left = 3
     mut right = 7
@@ -43,9 +51,25 @@ fn main() -> i32 {
         replaceIndirect(&mut pointer, 12)
     }
 
-    if read(&boxed.value) == 8 && read(&pointed) == 12 {
-        print("pointer lvalues ok")
-        return 0
+    if read(&boxed.value) != 8 || read(&pointed) != 12 {
+        return 1
     }
-    return 1
+    print("pointer lvalues ok")
+
+    let values = [10, 20, 30, 40]
+    let start = &values[0]
+    let third = advance(start, 2)
+    let second = retreat(third, 1)
+    if start != start { return 1 }
+    if start == second { return 1 }
+    if second >= third { return 1 }
+    if third <= start { return 1 }
+    if start > second { return 1 }
+    if third < second { return 1 }
+
+    // Computed pointers are compared here; all memory reads remain checked.
+    if values[1] != 20 { return 1 }
+    if values[2] != 30 { return 1 }
+    print("pointer arithmetic ok")
+    return 0
 }

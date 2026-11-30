@@ -1911,6 +1911,10 @@ pub const Lowerer = struct {
         const is_float = sem == .float;
         const ir_ty = self.irTypeFor(left_ty);
 
+        if (sem == .pointer and (b.op == .add or b.op == .sub)) {
+            return self.lowerPointerArithmetic(b.op, sem.pointer.elem, lhs, rhs);
+        }
+
         return switch (b.op) {
             .add => if (is_float) self.ctx.buildFAdd(ir_ty, lhs, rhs) else self.ctx.buildAdd(ir_ty, lhs, rhs),
             .sub => if (is_float) self.ctx.buildFSub(ir_ty, lhs, rhs) else self.ctx.buildSub(ir_ty, lhs, rhs),
@@ -1934,6 +1938,18 @@ pub const Lowerer = struct {
             },
             .assign, .add_assign, .sub_assign, .mul_assign, .div_assign => unreachable,
         };
+    }
+
+    /// Pointer offsets are measured in elements, while Tungsten `ptr_add`
+    /// consumes a byte offset. Use the same storage stride as checked indexing.
+    fn lowerPointerArithmetic(self: *Lowerer, op: BinaryOp, elem_ty: TypeIdx, ptr: api.Value, index: api.Value) !api.Value {
+        const stride = try self.ctx.buildIntConst(self.i64_ty, @intCast(self.aggregateByteSize(elem_ty)));
+        const scaled = try self.ctx.buildMul(self.i64_ty, index, stride);
+        const offset = if (op == .sub)
+            try self.ctx.buildSub(self.i64_ty, try self.ctx.buildIntConst(self.i64_ty, 0), scaled)
+        else
+            scaled;
+        return self.ctx.buildPtrAdd(self.ptr_ty, ptr, offset);
     }
 
     fn lowerCompare(self: *Lowerer, sem: SemType, ir_ty: api.TypeIdx, op: BinaryOp, lhs: api.Value, rhs: api.Value) !api.Value {
@@ -4195,6 +4211,33 @@ test "lower: address-of uses field index deref and pointer storage" {
     try std.testing.expect(std.mem.indexOf(u8, text, "ptr_add") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "load") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "store") != null);
+}
+
+test "lower: pointer arithmetic scales elements and compares addresses unsigned" {
+    var res = try checkLower(std.testing.allocator,
+        \\fn advance(p: &i32, distance: i32) -> &i32 { return p + distance }
+        \\fn retreat(p: &i32, distance: i32) -> &i32 { return p - distance }
+        \\fn main() -> bool {
+        \\    let values = [10, 20, 30, 40]
+        \\    let start = &values[0]
+        \\    let third = advance(start, 2)
+        \\    let second = retreat(third, 1)
+        \\    return start == start && start != second && second < third && third > start && start <= second && third >= second
+        \\}
+    );
+    defer res.deinit();
+
+    var buf: [32768]u8 = undefined;
+    const text = res.text(&buf);
+    try std.testing.expect(std.mem.count(u8, text, "ptr_add") >= 3);
+    try std.testing.expect(std.mem.count(u8, text, "mul") >= 3);
+    try std.testing.expect(std.mem.indexOf(u8, text, "sub") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "icmp eq") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "icmp ne") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "icmp ult") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "icmp ugt") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "icmp ule") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "icmp uge") != null);
 }
 
 test "lower: repeated address-of a scalar parameter reuses its spill slot" {
