@@ -98,6 +98,22 @@ pub const CodeGen = struct {
                             .is_func = false,
                         });
                     },
+                    .data => |data| {
+                        try self.obj_data.appendSlice(self.gpa, data.bytes);
+                        for (data.relocations) |relocation| {
+                            const target = self.module.globals.items[@backingInt(relocation.global)];
+                            const target_name = self.module.strings.get(target.name);
+                            try self.relocData(data_off + relocation.offset, target_name, .addr64, 0);
+                        }
+                        try self.obj_symbols.append(self.gpa, .{
+                            .name = try self.gpa.dupe(u8, gname),
+                            .section_idx = data_section,
+                            .value = data_off,
+                            .size = @as(u64, @intCast(data.bytes.len)),
+                            .binding = .global,
+                            .is_func = false,
+                        });
+                    },
                     .fn_array => |funcs| {
                         for (funcs, 0..) |func_idx, j| {
                             const fname = self.module.strings.get(self.module.functions.items[func_idx].name);
@@ -1392,6 +1408,40 @@ test "object emission: global string literal in .data with ADDR64 relocation (EL
     try std.testing.expectEqual(2, r_type); // R_X86_64_PC32
     // addend = -4: disp is relative to the instruction after the 4-byte placeholder.
     try std.testing.expectEqual(-4, readI64(bytes, rela_off + 16));
+}
+
+test "object emission: initialized data global with an intra-data ADDR64 relocation" {
+    var module = ir.Module.empty;
+    defer module.deinit(std.testing.allocator);
+
+    var builder = ir.Builder.init(std.testing.allocator, &module);
+    const i32_ty = try builder.addIntType(true, 32);
+    const ptr_ty = try builder.addPointerType(i32_ty);
+
+    const str_global = try builder.addStringGlobal("__bytes", "hi");
+    var bytes: [16]u8 = @splat(0);
+    std.mem.writeInt(u64, bytes[0..8], 2, .little);
+    const data_global = try builder.addDataGlobal("__text", &bytes, false, &.{
+        .{ .offset = 8, .global = str_global },
+    });
+
+    const main = try builder.addFunction("main", i32_ty, 0);
+    builder.setCurrentFunction(main);
+    const entry = try builder.appendBlock();
+    builder.setCurrentBlock(entry);
+    _ = try builder.buildGlobalAddr(ptr_ty, data_global);
+    _ = try builder.buildRet(try builder.buildIntConst(i32_ty, 0));
+
+    var cg = CodeGen.init(std.testing.allocator, &module);
+    defer cg.deinit();
+    const input = try cg.emitObjectModule();
+    try std.testing.expectEqual(@as(u64, 19), input.data.len);
+    try std.testing.expectEqual(@as(u64, 2), std.mem.readInt(u64, input.data[3..11], .little));
+    var found_data_reloc = false;
+    for (input.relocs) |reloc| {
+        if (std.mem.eql(u8, reloc.symbol, "__bytes") and reloc.offset == 11) found_data_reloc = true;
+    }
+    try std.testing.expect(found_data_reloc);
 }
 
 test "phase3: closure+prelude program has only wfr_std_ undefined symbols (ELF64)" {

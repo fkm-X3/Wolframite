@@ -221,6 +221,23 @@ pub const StringPool = struct {
 
 pub const GlobalIdx = enum(u32) { _ };
 
+/// An address relocation inside an initialized data global. The target is
+/// another global, which is enough for string descriptors and aggregate data
+/// that references string literal storage.
+pub const DataRelocation = struct {
+    offset: u64,
+    global: GlobalIdx,
+};
+
+/// Bytes emitted verbatim into the data section, plus any addresses that must
+/// be patched by the object writer. The frontend owns the language-level
+/// layout; Tungsten preserves those bytes and applies the relocations.
+pub const DataGlobal = struct {
+    bytes: []const u8,
+    mutable: bool,
+    relocations: []const DataRelocation,
+};
+
 /// A module-level global value, placed in the .data section of the emitted
 /// assembly and addressed via the `global_addr` instruction.
 pub const Global = struct {
@@ -231,6 +248,8 @@ pub const Global = struct {
 pub const GlobalKind = union(enum) {
     /// NUL-terminated byte string (a string literal).
     string: StringRef,
+    /// Initialized scalar or aggregate storage.
+    data: DataGlobal,
     /// Array of function pointers, one per entry, in declaration order.
     /// Entries are indices into `Module.functions`.
     fn_array: []const u32,
@@ -351,6 +370,10 @@ pub const Module = struct {
         self.strings.deinit(gpa);
         for (self.globals.items) |global| switch (global.kind) {
             .string => {},
+            .data => |data| {
+                gpa.free(data.bytes);
+                gpa.free(data.relocations);
+            },
             .fn_array => |arr| gpa.free(arr),
         };
         self.globals.deinit(gpa);
@@ -472,6 +495,26 @@ pub const Builder = struct {
     pub fn addStringGlobal(self: *Builder, name: []const u8, data: []const u8) !GlobalIdx {
         const data_ref = try self.module.strings.intern(self.gpa, data);
         return self.module.addGlobal(self.gpa, name, .{ .string = data_ref });
+    }
+
+    /// Add initialized scalar or aggregate storage. The builder owns copies of
+    /// the byte image and relocation list after this call returns.
+    pub fn addDataGlobal(
+        self: *Builder,
+        name: []const u8,
+        bytes: []const u8,
+        mutable: bool,
+        relocations: []const DataRelocation,
+    ) !GlobalIdx {
+        const owned_bytes = try self.gpa.dupe(u8, bytes);
+        errdefer self.gpa.free(owned_bytes);
+        const owned_relocations = try self.gpa.dupe(DataRelocation, relocations);
+        errdefer self.gpa.free(owned_relocations);
+        return self.module.addGlobal(self.gpa, name, .{ .data = .{
+            .bytes = owned_bytes,
+            .mutable = mutable,
+            .relocations = owned_relocations,
+        } });
     }
 
     /// Add a function-array global: an array of function pointers, in
@@ -914,6 +957,24 @@ pub fn printModule(module: *Module, writer: anytype) !void {
                 }
                 try w.print("\"\n", .{});
             },
+            .data => |data| {
+                try w.print("global @{s} = {s}data [", .{ name, if (data.mutable) "mut " else "const " });
+                for (data.bytes, 0..) |byte, i| {
+                    if (i > 0) try w.print(", ", .{});
+                    try w.print("{d}", .{byte});
+                }
+                try w.print("]", .{});
+                if (data.relocations.len > 0) {
+                    try w.print(" reloc [", .{});
+                    for (data.relocations, 0..) |relocation, i| {
+                        if (i > 0) try w.print(", ", .{});
+                        const target = module.globals.items[@backingInt(relocation.global)];
+                        try w.print("{d}:@{s}", .{ relocation.offset, module.strings.get(target.name) });
+                    }
+                    try w.print("]", .{});
+                }
+                try w.print("\n", .{});
+            },
             .fn_array => |funcs| {
                 try w.print("global @{s} = fn_array [", .{name});
                 for (funcs, 0..) |func, i| {
@@ -1117,6 +1178,7 @@ test "extended opcodes and globals" {
     _ = try builder.buildRetVoid();
 
     const str_global = try builder.addStringGlobal("greeting", "hello");
+    _ = try builder.addDataGlobal("counter", &.{ 0, 0, 0, 0, 0, 0, 0, 0 }, true, &.{});
     _ = try builder.addFnArrayGlobal("fn_array", &.{helper});
 
     const main = try builder.addFunction("main", i64_ty, 3);
@@ -1157,6 +1219,7 @@ test "extended opcodes and globals" {
     const text = buf[0..w.end];
 
     try std.testing.expect(std.mem.indexOf(u8, text, "global @greeting = string \"hello\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "global @counter = mut data [0, 0, 0, 0, 0, 0, 0, 0]") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "global @fn_array = fn_array [@fn0]") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "ret_void") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "iconst 10") != null);

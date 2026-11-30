@@ -56,6 +56,7 @@ pub const FunctionValueType = ir.FunctionValueType;
 pub const EnvField = ir.EnvField;
 pub const PhiIncoming = ir.PhiIncoming;
 pub const GlobalIdx = ir.GlobalIdx;
+pub const GlobalDataRelocation = ir.DataRelocation;
 
 /// Byte size of a fn-value record: `{ fn_ptr: u64, env_ptr: u64 }`.
 pub const fn_value_size = ir.fn_value_size;
@@ -214,6 +215,18 @@ pub const Context = struct {
     /// .data section and addressed via `buildGlobalAddr`.
     pub fn addStringGlobal(self: *Context, name: []const u8, data: []const u8) !GlobalIdx {
         return self.builder.addStringGlobal(name, data);
+    }
+
+    /// Add initialized scalar or aggregate storage. The context takes
+    /// ownership of copies of both slices.
+    pub fn addDataGlobal(
+        self: *Context,
+        name: []const u8,
+        data: []const u8,
+        mutable: bool,
+        relocations: []const GlobalDataRelocation,
+    ) !GlobalIdx {
+        return self.builder.addDataGlobal(name, data, mutable, relocations);
     }
 
     /// Add a function-array global: an array of function pointers, in

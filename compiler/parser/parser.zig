@@ -1667,6 +1667,22 @@ test "parser: let with inferred type" {
     try std.testing.expect(stmt.let_stmt.init_expr != null);
 }
 
+test "parser: module-level constants and mutable globals" {
+    var res = try runTest(std.testing.allocator,
+        \\let threshold = 7
+        \\mut counter: i32 = 0
+        \\fn main() -> i32 { return counter }
+    );
+    defer res.arena.deinit();
+    try std.testing.expectEqual(@as(usize, 3), getMod(&res).module.decls.indices.len);
+    const constant = res.arena.get(getMod(&res).module.decls.indices[0]);
+    const mutable_global = res.arena.get(getMod(&res).module.decls.indices[1]);
+    try std.testing.expectEqual(@as(std.meta.Tag(Node), .let_stmt), tagOf(constant));
+    try std.testing.expectEqual(false, constant.let_stmt.mutable);
+    try std.testing.expectEqual(@as(std.meta.Tag(Node), .let_stmt), tagOf(mutable_global));
+    try std.testing.expectEqual(true, mutable_global.let_stmt.mutable);
+}
+
 test "parser: call expression" {
     var res = try runTest(std.testing.allocator,
         \\fn main() {

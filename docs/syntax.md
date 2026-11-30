@@ -81,6 +81,13 @@ Terminals are the tokens of §2. Non-terminals in `<...>`.
                 | <let_stmt>             -- top-level binding
 ```
 
+A top-level `let name = value` declares a module-level constant and a top-level
+`mut name: T = value` declares a module-level mutable global. Both use the same
+binding syntax and namespace as local bindings. A module-level binding requires
+an initializer, and that initializer must be a comptime-foldable expression
+(literals, scalar operators, arrays, structs, and the comptime builtins; see
+R51). A local binding shadows a global of the same name.
+
 One file = one module; module name is derived from its path (§ `imports.wfr`).
 
 ### 4.2 Function declarations

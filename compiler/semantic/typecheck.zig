@@ -356,6 +356,12 @@ pub const TypeChecker = struct {
     pub fn check(self: *TypeChecker) !void {
         definite_init.check(self.allocator, self.arena, self.source, self.diagnostics, self.module_node);
         const mod = self.arena.get(self.module_node);
+        // Publish every global's type before checking any function. Functions
+        // may refer to globals declared later in the module, just as they may
+        // call later functions.
+        for (mod.module.decls.indices) |decl_idx| {
+            if (self.arena.get(decl_idx).* == .let_stmt) try self.checkGlobalDecl(decl_idx);
+        }
         for (mod.module.decls.indices) |decl_idx| {
             try self.checkDecl(decl_idx);
         }
@@ -426,6 +432,70 @@ pub const TypeChecker = struct {
             .test_decl => try self.checkTestDecl(decl_idx),
             else => {},
         }
+    }
+
+    fn checkGlobalDecl(self: *TypeChecker, decl_idx: NodeIdx) anyerror!void {
+        const l = self.arena.get(decl_idx).let_stmt;
+        const init_idx = l.init_expr orelse {
+            self.errorAt(decl_idx, "module-level binding '{s}' requires an initializer", .{self.nameSlice(l.name)});
+            self.setNodeType(decl_idx, self.void_ty);
+            return;
+        };
+
+        var declared_ty = self.void_ty;
+        if (l.ty) |ty| declared_ty = self.inferTypeRef(ty);
+        const has_concrete_annotation = l.ty != null and self.isConcrete(declared_ty);
+        const init_ty = if (has_concrete_annotation)
+            self.inferExprTypeExpected(init_idx, declared_ty)
+        else
+            self.inferExprType(init_idx);
+        if (has_concrete_annotation and !self.typesEqual(declared_ty, init_ty)) {
+            self.errorAt(decl_idx, "type mismatch: expected '{s}' but got '{s}'", .{
+                self.typeName(declared_ty), self.typeName(init_ty),
+            });
+        }
+        if (!self.isGlobalInitializer(init_idx)) {
+            self.errorAt(init_idx, "module-level initializer must be a comptime-foldable expression", .{});
+        }
+
+        self.setNodeType(decl_idx, init_ty);
+        if (self.scopes.scopes.items[0].symbols.getPtr(self.nameSlice(l.name))) |symbol| {
+            symbol.type_idx = init_ty;
+        }
+    }
+
+    /// The deliberately small constant language available before the full
+    /// comptime evaluator: literals, scalar operators, arrays, structs, and
+    /// the existing comptime builtins. Runtime calls, loads through names,
+    /// address-of, and control-flow blocks are not static initializers yet.
+    fn isGlobalInitializer(self: *TypeChecker, expr_idx: NodeIdx) bool {
+        const node = self.arena.get(expr_idx);
+        return switch (node.*) {
+            .int_literal, .float_literal, .string_literal, .char_literal, .bool_literal => true,
+            .paren_expr, .comptime_expr => |inner| self.isGlobalInitializer(inner),
+            .unary_op => |u| switch (u.op) {
+                .neg, .not, .bit_not => self.isGlobalInitializer(u.operand),
+                .ref, .mut_ref => false,
+            },
+            .binary_op => |b| switch (b.op) {
+                .assign, .add_assign, .sub_assign, .mul_assign, .div_assign, .range => false,
+                else => self.isGlobalInitializer(b.left) and self.isGlobalInitializer(b.right),
+            },
+            .array_literal => |elements| blk: {
+                for (elements.indices) |element| {
+                    if (!self.isGlobalInitializer(element)) break :blk false;
+                }
+                break :blk true;
+            },
+            .struct_init => |si| blk: {
+                for (si.fields.indices) |field_idx| {
+                    if (!self.isGlobalInitializer(self.arena.get(field_idx).struct_init_field.value)) break :blk false;
+                }
+                break :blk true;
+            },
+            .comptime_call => true,
+            else => false,
+        };
     }
 
     fn checkTestDecl(self: *TypeChecker, test_idx: NodeIdx) anyerror!void {
@@ -981,6 +1051,13 @@ pub const TypeChecker = struct {
     /// compile-time value.
     pub fn comptimeValue(self: *const TypeChecker, node_idx: NodeIdx) ComptimeValue {
         return self.getComptimeValue(node_idx);
+    }
+
+    /// Evaluate the small constant-expression subset used by static data.
+    /// Unlike `comptimeValue`, this also accepts ordinary literal/operator
+    /// nodes that were not wrapped in an explicit `comptime` expression.
+    pub fn constantValue(self: *TypeChecker, node_idx: NodeIdx) ComptimeValue {
+        return self.evalComptime(node_idx);
     }
 
     /// The branch a `comptime if` takes: true when the then-branch is taken.
@@ -2482,9 +2559,38 @@ pub const TypeChecker = struct {
         return sem == .slice or sem == .string_type;
     }
 
-    /// Reject writes to slice expressions and read-only builtin fields, plus
-    /// writes through shared references. Other target rules belong to lvalues.
+    /// The module-level binding at the root of a direct lvalue, if any.
+    /// References introduce caller-owned storage and therefore stop the walk.
+    fn globalForLvalue(self: *TypeChecker, expr_idx: NodeIdx) ?NodeIdx {
+        const node = self.arena.get(expr_idx);
+        return switch (node.*) {
+            .identifier => |id| blk: {
+                const sym = self.scopes.lookup(self.nameSlice(id), self.scopes.currentScope()) orelse break :blk null;
+                break :blk if (sym.kind == .global) sym.decl_node else null;
+            },
+            .field_access => |fa| if (self.type_pool.get(self.getNodeType(fa.object)) == .pointer)
+                null
+            else
+                self.globalForLvalue(fa.object),
+            .index_access => |ia| if (self.type_pool.get(self.getNodeType(ia.object)) == .pointer)
+                null
+            else
+                self.globalForLvalue(ia.object),
+            .paren_expr => |inner| self.globalForLvalue(inner),
+            else => null,
+        };
+    }
+
+    /// Reject writes to immutable globals, slice expressions, read-only
+    /// builtin fields, and writes through shared references.
     fn checkAssignmentTarget(self: *TypeChecker, target: NodeIdx) void {
+        if (self.globalForLvalue(target)) |decl_idx| {
+            const global = self.arena.get(decl_idx).let_stmt;
+            if (!global.mutable) {
+                self.errorAt(target, "cannot assign to immutable global '{s}'", .{self.nameSlice(global.name)});
+                return;
+            }
+        }
         const node = self.arena.get(target);
         if (node.* == .index_access and self.arena.get(node.index_access.index).* == .range_expr) {
             self.errorAt(target, "cannot assign to a slice expression", .{});
@@ -2602,7 +2708,7 @@ pub const TypeChecker = struct {
             .identifier => |id| blk: {
                 const sym = self.scopes.lookup(self.nameSlice(id), self.scopes.currentScope()) orelse
                     break :blk null;
-                if (sym.kind != .local and sym.kind != .param) break :blk null;
+                if (sym.kind != .local and sym.kind != .param and sym.kind != .global) break :blk null;
                 break :blk BorrowPlace{ .storage = sym.decl_node };
             },
             .field_access => |fa| if (self.type_pool.get(self.getNodeType(fa.object)) == .pointer)
@@ -2687,7 +2793,7 @@ pub const TypeChecker = struct {
             .identifier => |id| blk: {
                 const sym = self.scopes.lookup(self.nameSlice(id), self.scopes.currentScope()) orelse
                     break :blk false;
-                break :blk sym.kind == .local or sym.kind == .param;
+                break :blk sym.kind == .local or sym.kind == .param or sym.kind == .global;
             },
             .field_access => |fa| !self.isBuiltinLenField(fa) and
                 (self.type_pool.get(self.getNodeType(fa.object)) == .pointer or self.isLvalue(fa.object)),
@@ -2729,6 +2835,15 @@ pub const TypeChecker = struct {
         const through_shared = op == .mut_ref and self.throughSharedReference(operand);
         if (through_shared) {
             self.errorAt(expr_idx, "cannot take an exclusive reference through a shared reference", .{});
+        }
+        if (op == .mut_ref) {
+            if (self.globalForLvalue(operand)) |decl_idx| {
+                const global = self.arena.get(decl_idx).let_stmt;
+                if (!global.mutable) {
+                    self.errorAt(expr_idx, "cannot take an exclusive reference to immutable global '{s}'", .{self.nameSlice(global.name)});
+                    return;
+                }
+            }
         }
         if (!valid_lvalue or through_shared) return;
         if (self.borrowPlaceForLvalue(operand)) |place| {
@@ -4819,6 +4934,86 @@ test "typecheck: empty module" {
         res.diagnostics.deinit();
     }
     try std.testing.expect(!res.diagnostics.hasErrors());
+}
+
+test "typecheck: module globals are visible to functions declared earlier and later" {
+    var res = try runCheck(std.testing.allocator,
+        \\fn bump(amount: i32) -> i32 {
+        \\    counter = counter + amount
+        \\    return counter
+        \\}
+        \\let threshold = 7
+        \\let table = [3, 5, 8]
+        \\mut counter: i32 = 0
+        \\fn main() -> i32 {
+        \\    if table[2] != threshold { return 1 }
+        \\    return bump(2)
+        \\}
+    );
+    defer {
+        res.arena.deinit();
+        res.type_pool.deinit();
+        res.diagnostics.deinit();
+    }
+    try std.testing.expect(!res.diagnostics.hasErrors());
+}
+
+test "typecheck: immutable globals reject direct and exclusive-address writes" {
+    var direct = try runCheck(std.testing.allocator,
+        \\let locked = 1
+        \\fn main() -> i32 {
+        \\    locked = 2
+        \\    return locked
+        \\}
+    );
+    defer {
+        direct.arena.deinit();
+        direct.type_pool.deinit();
+        direct.diagnostics.deinit();
+    }
+    try std.testing.expect(hasMessage(&direct.diagnostics, "cannot assign to immutable global 'locked'"));
+
+    var through_reference = try runCheck(std.testing.allocator,
+        \\let locked = 1
+        \\fn write(p: &mut i32) { p.* = 2 }
+        \\fn main() -> i32 {
+        \\    write(&mut locked)
+        \\    return locked
+        \\}
+    );
+    defer {
+        through_reference.arena.deinit();
+        through_reference.type_pool.deinit();
+        through_reference.diagnostics.deinit();
+    }
+    try std.testing.expect(hasMessage(&through_reference.diagnostics, "exclusive reference to immutable global 'locked'"));
+}
+
+test "typecheck: module initializers must be comptime foldable" {
+    var res = try runCheck(std.testing.allocator,
+        \\fn value() -> i32 { return 1 }
+        \\let runtime = value()
+        \\fn main() -> i32 { return runtime }
+    );
+    defer {
+        res.arena.deinit();
+        res.type_pool.deinit();
+        res.diagnostics.deinit();
+    }
+    try std.testing.expect(hasMessage(&res.diagnostics, "comptime-foldable expression"));
+}
+
+test "typecheck: module globals require an initializer" {
+    var res = try runCheck(std.testing.allocator,
+        \\let empty: i32
+        \\fn main() -> i32 { return 0 }
+    );
+    defer {
+        res.arena.deinit();
+        res.type_pool.deinit();
+        res.diagnostics.deinit();
+    }
+    try std.testing.expect(hasMessage(&res.diagnostics, "requires an initializer"));
 }
 
 test "typecheck: integer literal" {

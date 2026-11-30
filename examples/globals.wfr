@@ -1,0 +1,37 @@
+let threshold = 7
+let table = [3, 5, 8]
+let message = "globals ok"
+mut counter: i32 = 0
+
+fn bump(amount: i32) -> i32 {
+    counter += amount
+    return counter
+}
+
+fn lookup(index: i32) -> i32 {
+    return table[index]
+}
+
+fn main() -> i32 {
+    if lookup(0) != 3 { return 1 }
+    if lookup(1) != 5 { return 2 }
+    if lookup(2) - threshold != 1 { return 3 }
+
+    bump(4)
+    bump(3)
+    if counter != 7 { return 4 }
+
+    {
+        let shared = &table[0]
+        if shared.* != 3 { return 5 }
+    }
+
+    {
+        mut exclusive = &mut counter
+        exclusive.* += 1
+    }
+    if counter != 8 { return 6 }
+
+    print(message)
+    return 0
+}

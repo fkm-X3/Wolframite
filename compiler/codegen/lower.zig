@@ -240,6 +240,8 @@ pub const Lowerer = struct {
 
     /// fn_decl node -> created FunctionIdx.
     fn_by_node: std.AutoHashMapUnmanaged(NodeIdx, api.FunctionIdx),
+    /// Top-level let/mut declaration -> initialized data global.
+    global_by_node: std.AutoHashMapUnmanaged(NodeIdx, api.GlobalIdx),
     /// The lowered functions in creation order, for body lowering. Closure and
     /// composition lifting appends entries during body lowering, so this list
     /// is walked by index and the lifted bodies are lowered in the same pass.
@@ -310,6 +312,7 @@ pub const Lowerer = struct {
             .f64_ty = try ctx.floatType(.f64),
             .ptr_ty = undefined,
             .fn_by_node = .empty,
+            .global_by_node = .empty,
             .all_functions = .empty,
             .params = .empty,
             .locals = .empty,
@@ -325,6 +328,7 @@ pub const Lowerer = struct {
 
     pub fn deinit(self: *Lowerer) void {
         self.fn_by_node.deinit(self.gpa);
+        self.global_by_node.deinit(self.gpa);
         self.all_functions.deinit(self.gpa);
         self.test_names.deinit(self.gpa);
         self.test_fns.deinit(self.gpa);
@@ -339,6 +343,13 @@ pub const Lowerer = struct {
     /// Lower the entire checked module into `ctx`.
     pub fn run(self: *Lowerer) !void {
         const module = self.arena.get(self.checker.module_node);
+
+        // Pass 0: materialize module-level constants and mutable globals.
+        // Static initializers may intern string literals, so this also runs
+        // before any function body uses the literal pool.
+        for (module.module.decls.indices) |decl_idx| {
+            if (self.arena.get(decl_idx).* == .let_stmt) try self.createGlobal(decl_idx);
+        }
 
         // Pass 1: create every function.
         for (module.module.decls.indices, 0..) |decl_idx, decl_i| {
@@ -400,6 +411,132 @@ pub const Lowerer = struct {
     // ========================================================================
     // Declarations
     // ========================================================================
+
+    fn createGlobal(self: *Lowerer, decl_idx: NodeIdx) !void {
+        const l = self.arena.get(decl_idx).let_stmt;
+        const init_idx = l.init_expr orelse return;
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(self.gpa);
+        var relocations: std.ArrayList(api.GlobalDataRelocation) = .empty;
+        defer relocations.deinit(self.gpa);
+
+        if (!try self.appendGlobalValue(init_idx, self.checker.nodeType(decl_idx), &bytes, &relocations)) {
+            self.codegenError(init_idx, "global initializer for '{s}' cannot be represented in static data", .{self.nameSlice(l.name)});
+            return;
+        }
+        // Zero-length arrays still receive an addressable storage slot, just
+        // like their stack-allocated counterparts.
+        if (bytes.items.len == 0) try self.appendGlobalWord(&bytes, 0);
+        const global = try self.ctx.addDataGlobal(self.nameSlice(l.name), bytes.items, l.mutable, relocations.items);
+        try self.global_by_node.put(self.gpa, decl_idx, global);
+    }
+
+    fn appendGlobalWord(self: *Lowerer, bytes: *std.ArrayList(u8), word: u64) !void {
+        for (0..8) |byte_idx| {
+            const shift: u6 = @intCast(byte_idx * 8);
+            try bytes.append(self.gpa, @truncate(word >> shift));
+        }
+    }
+
+    fn constantSyntaxNode(self: *Lowerer, node_idx: NodeIdx) *const Node {
+        var current = node_idx;
+        while (true) {
+            const node = self.arena.get(current);
+            switch (node.*) {
+                .paren_expr, .comptime_expr => |inner| current = inner,
+                else => return node,
+            }
+        }
+    }
+
+    /// Append one value in the compiler's static-data layout. Every scalar and
+    /// aggregate field occupies an eight-byte slot, matching local storage.
+    fn appendGlobalValue(
+        self: *Lowerer,
+        node_idx: NodeIdx,
+        ty: TypeIdx,
+        bytes: *std.ArrayList(u8),
+        relocations: *std.ArrayList(api.GlobalDataRelocation),
+    ) !bool {
+        const sem = self.type_pool.get(ty);
+        switch (sem) {
+            .int => {
+                const value = self.checker.constantValue(node_idx);
+                if (value != .int) return false;
+                try self.appendGlobalWord(bytes, @bitCast(value.int));
+                return true;
+            },
+            .bool_type => {
+                const value = self.checker.constantValue(node_idx);
+                if (value != .bool) return false;
+                try self.appendGlobalWord(bytes, if (value.bool) 1 else 0);
+                return true;
+            },
+            .float => {
+                const value = self.checker.constantValue(node_idx);
+                if (value != .float) return false;
+                try self.appendGlobalWord(bytes, @bitCast(value.float));
+                return true;
+            },
+            .string_type => {
+                const value = self.checker.constantValue(node_idx);
+                if (value != .string) return false;
+                try self.appendGlobalWord(bytes, @intCast(value.string.len));
+                const data_global = try self.strings.globalFor(value.string);
+                try relocations.append(self.gpa, .{
+                    .offset = @intCast(bytes.items.len),
+                    .global = data_global,
+                });
+                try self.appendGlobalWord(bytes, 0);
+                return true;
+            },
+            .array => |array| {
+                const node = self.constantSyntaxNode(node_idx);
+                if (node.* != .array_literal) return false;
+                const expected_len = array.size orelse return false;
+                if (node.array_literal.indices.len != expected_len) return false;
+                for (node.array_literal.indices) |element| {
+                    if (!try self.appendGlobalValue(element, array.elem, bytes, relocations)) return false;
+                }
+                return true;
+            },
+            .struct_type, .applied_struct => {
+                const decl_idx = if (sem == .struct_type) sem.struct_type else sem.applied_struct.decl;
+                const node = self.constantSyntaxNode(node_idx);
+                if (node.* != .struct_init) return false;
+                const fields = self.arena.get(decl_idx).struct_decl.fields.indices;
+                for (fields) |field_idx| {
+                    const field_name = self.nameSlice(self.arena.get(field_idx).field.name);
+                    var value_idx: ?NodeIdx = null;
+                    for (node.struct_init.fields.indices) |init_field_idx| {
+                        const init_field = self.arena.get(init_field_idx).struct_init_field;
+                        if (std.mem.eql(u8, field_name, self.nameSlice(init_field.name))) {
+                            value_idx = init_field.value;
+                            break;
+                        }
+                    }
+                    const value = value_idx orelse return false;
+                    if (!try self.appendGlobalValue(value, self.checker.nodeType(value), bytes, relocations)) return false;
+                }
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    fn globalDecl(self: *Lowerer, name: []const u8) ?NodeIdx {
+        if (self.checker.scopes.scopes.items.len == 0) return null;
+        const symbol = self.checker.scopes.scopes.items[0].symbols.get(name) orelse return null;
+        return if (symbol.kind == .global) symbol.decl_node else null;
+    }
+
+    fn globalAddress(self: *Lowerer, decl_idx: NodeIdx, use_idx: NodeIdx) !api.Value {
+        const global = self.global_by_node.get(decl_idx) orelse {
+            self.codegenError(use_idx, "global has no static-data lowering", .{});
+            return self.ctx.buildIntConst(self.i64_ty, 0);
+        };
+        return self.ctx.buildGlobalAddr(self.ptr_ty, global);
+    }
 
     fn createFunction(self: *Lowerer, decl_idx: NodeIdx, name: []const u8) !api.FunctionIdx {
         const f = self.arena.get(decl_idx).fn_decl;
@@ -1890,6 +2027,12 @@ pub const Lowerer = struct {
             // load the value.
             if (self.isAggregateValue(self.checker.nodeType(node_idx))) return binding.value;
             return self.ctx.buildLoad(self.i64_ty, binding.value);
+        }
+        if (self.globalDecl(name)) |decl_idx| {
+            const address = try self.globalAddress(decl_idx, node_idx);
+            const ty = self.checker.nodeType(decl_idx);
+            if (self.isAggregateValue(ty)) return address;
+            return self.ctx.buildLoad(self.irTypeFor(ty), address);
         }
         self.codegenError(node_idx, "unknown identifier '{s}'", .{name});
         return self.ctx.buildIntConst(self.i64_ty, 0);
@@ -3417,9 +3560,12 @@ pub const Lowerer = struct {
                 if (self.locals.get(name)) |binding| break :blk binding.value;
                 if (self.params.get(name) != null) {
                     self.codegenError(node_idx, "cannot assign to parameter '{s}'", .{name});
-                } else {
-                    self.codegenError(node_idx, "unknown identifier '{s}'", .{name});
+                    break :blk null;
                 }
+                if (self.globalDecl(name)) |decl_idx| {
+                    break :blk try self.globalAddress(decl_idx, node_idx);
+                }
+                self.codegenError(node_idx, "unknown identifier '{s}'", .{name});
                 break :blk null;
             },
             .field_access => |fa| try self.lowerFieldAddr(node_idx, fa),
@@ -3632,6 +3778,7 @@ pub const Lowerer = struct {
     fn bindingType(self: *Lowerer, name: []const u8) ?TypeIdx {
         if (self.params.get(name)) |p| return p.ty;
         if (self.locals.get(name)) |l| return l.ty;
+        if (self.globalDecl(name)) |decl_idx| return self.checker.nodeType(decl_idx);
         return null;
     }
 
@@ -4311,6 +4458,48 @@ test "lower: string literal pool" {
     const text = res.text(&buf);
     try std.testing.expect(std.mem.indexOf(u8, text, "global @str_0 = string \"hi\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "alloca 16") != null);
+}
+
+test "lower: module constants and mutable globals use static data" {
+    var res = try checkLower(std.testing.allocator,
+        \\let threshold = 7
+        \\let table = [3, 5, 8]
+        \\mut counter: i32 = 0
+        \\fn bump(amount: i32) -> i32 {
+        \\    counter += amount
+        \\    return counter
+        \\}
+        \\fn main() -> i32 {
+        \\    return bump(table[2] - threshold)
+        \\}
+    );
+    defer res.deinit();
+
+    var buf: [32768]u8 = undefined;
+    const text = res.text(&buf);
+    try std.testing.expect(std.mem.indexOf(u8, text, "global @threshold = const data [7, 0, 0, 0, 0, 0, 0, 0]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "global @table = const data [3, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "global @counter = mut data [0, 0, 0, 0, 0, 0, 0, 0]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "global_addr @threshold") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "global_addr @table") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "global_addr @counter") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "store") != null);
+}
+
+test "lower: string global keeps its length and points at interned bytes" {
+    var res = try checkLower(std.testing.allocator,
+        \\let greeting = "hi"
+        \\fn main() -> i32 {
+        \\    print(greeting)
+        \\    return 0
+        \\}
+    );
+    defer res.deinit();
+
+    var buf: [16384]u8 = undefined;
+    const text = res.text(&buf);
+    try std.testing.expect(std.mem.indexOf(u8, text, "global @greeting = const data [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] reloc [8:@str_0]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "global_addr @greeting") != null);
 }
 
 test "lower: defers run before return" {

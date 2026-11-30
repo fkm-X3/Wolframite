@@ -823,6 +823,33 @@ runtime-only fn writing `x` + newline to stdout:
   of an unsafe block stays classified by R49a, so dereferencing it outside still errors.
   Unsafe blocks have no runtime representation: lowering emits the inner block unchanged,
   and no IR, ABI, or object state records them.
+- **R51 (module-level constants and mutable globals).** A top-level `let name = init`
+  declares an immutable module global, and a top-level `mut name: T = init` declares a
+  mutable module global. Globals share the module declaration namespace with functions and
+  types, are visible to every function in the module regardless of declaration order, and
+  may be shadowed by a local binding.
+- **R51a.** A module global requires an initializer. Before the full comptime evaluator
+  exists, that initializer must be comptime-foldable: integer, float, character, boolean,
+  and string literals; scalar unary and binary operations over constants; `comptime`
+  expressions and the six comptime builtins; fixed-length array literals; and struct
+  literals with constant fields. Runtime calls, local binding reads, address-of, and
+  control-flow blocks are not valid initializer syntax yet.
+- **R51b.** Assignment, compound assignment, indexing/field assignment, and `&mut` are
+  rejected for an immutable global. A mutable global obeys the ordinary R43 mutability and
+  R44/R45 rules for its projections and references.
+- **R51c.** `&global`, `&global.field`, and `&global[index]` produce the global's static
+  address. A global address does not carry a local storage origin, so it may be returned
+  and stored freely; conversely, assigning a local address into a global remains an R44
+  escape error. Address-of borrows of globals participate in the same live-borrow scope
+  rules as local borrows.
+- **R51d.** Globals lower to named initialized static data addressed by `global_addr`.
+  Scalar slots are eight bytes wide, matching local aggregate slots; array and struct
+  element/field slots are laid out contiguously. A `String` global is the existing
+  `[length][data pointer]` record, with its pointer relocated to the module's interned
+  string bytes. Reads of scalar globals load from static storage; aggregate globals use
+  their address as their value representation. Reads and writes through indices and fields
+  use the same checked access paths as locals. A global mutable value persists across
+  function calls in one execution.
 
 ## 11. Conformance checklist
 
@@ -850,6 +877,7 @@ Each `docs/syntax.md` surface construct and its binding rule:
 | slice views, read-only `.len`, checked indexing/ranges, iteration | R48–R48b |
 | typed pointer arithmetic, address comparison, computed-pointer safety | R49–R49a |
 | `unsafe { ... }` blocks, the computed-pointer dereference opt-out | R49a, R50 |
+| module-level constants, mutable globals, and checked global access | R51–R51d |
 | `?` on `Result`/`Option` | R26–R29 |
 | `match` exhaustiveness with `?` | R28b |
 | comptime generics `first[T]` | R19–R25 |

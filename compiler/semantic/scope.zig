@@ -18,6 +18,8 @@ const TypeIdx = types.TypeIdx;
 pub const SymbolKind = enum(u8) {
     local,
     param,
+    /// A module-level `let`/`mut` binding backed by static storage.
+    global,
     function,
     struct_type,
     enum_type,
@@ -151,8 +153,8 @@ test "scope stack basic operations" {
     try stack.insert("x", .{
         .name = .{ .start = 0, .end = 1 },
         .kind = .local,
-        .decl_node = @enumFromInt(1),
-        .type_idx = @enumFromInt(0),
+        .decl_node = @fromBackingInt(@intCast(1)),
+        .type_idx = @fromBackingInt(@intCast(0)),
     });
 
     const sym = stack.lookup("x", stack.currentScope()).?;
@@ -168,16 +170,16 @@ test "scope stack nested scopes" {
     try stack.insert("a", .{
         .name = .{ .start = 0, .end = 1 },
         .kind = .function,
-        .decl_node = @enumFromInt(1),
-        .type_idx = @enumFromInt(0),
+        .decl_node = @fromBackingInt(@intCast(1)),
+        .type_idx = @fromBackingInt(@intCast(0)),
     });
 
     const inner = try stack.pushScope(global);
     try stack.insert("b", .{
         .name = .{ .start = 0, .end = 1 },
         .kind = .local,
-        .decl_node = @enumFromInt(2),
-        .type_idx = @enumFromInt(0),
+        .decl_node = @fromBackingInt(@intCast(2)),
+        .type_idx = @fromBackingInt(@intCast(0)),
     });
 
     try std.testing.expect(stack.lookup("a", inner) != null);

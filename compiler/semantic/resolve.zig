@@ -188,6 +188,16 @@ pub const Resolver = struct {
                 }
                 self.scopes.popScope();
             },
+            .let_stmt => |l| {
+                const name = self.nameSlice(l.name);
+                if (self.checkPreludeCollision(decl_idx, name)) return;
+                try self.scopes.insert(name, .{
+                    .name = l.name,
+                    .kind = .global,
+                    .decl_node = decl_idx,
+                    .type_idx = TypeIdx.none,
+                });
+            },
             .import_decl => |imp| {
                 const first_part = self.arena.get(imp.path.indices[0]);
                 const name = self.nameSlice(first_part.identifier);
@@ -211,6 +221,10 @@ pub const Resolver = struct {
             },
             .test_decl => {
                 try self.resolveTestDecl(decl_idx);
+            },
+            .let_stmt => |l| {
+                if (l.ty) |ty| try self.resolveTypeRef(ty);
+                if (l.init_expr) |value| try self.resolveValue(value);
             },
             else => {},
         }
