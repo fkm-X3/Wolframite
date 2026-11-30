@@ -147,7 +147,7 @@ pub const Parser = struct {
         }
         const tok = self.peek();
         switch (tok.tag) {
-            .fn_kw, .let_kw, .mut_kw, .struct_kw, .enum_kw, .return_kw, .break_kw, .continue_kw, .unreachable_kw, .if_kw, .else_kw, .while_kw, .for_kw, .in_kw, .match_kw, .import_kw, .as_kw, .defer_kw, .true_kw, .false_kw, .null_kw, .comptime_kw, .move_kw, .region_kw, .test_kw => {
+            .fn_kw, .let_kw, .mut_kw, .struct_kw, .enum_kw, .return_kw, .break_kw, .continue_kw, .unreachable_kw, .if_kw, .else_kw, .while_kw, .for_kw, .in_kw, .match_kw, .import_kw, .as_kw, .defer_kw, .true_kw, .false_kw, .null_kw, .comptime_kw, .move_kw, .region_kw, .unsafe_kw, .test_kw => {
                 _ = self.advance();
                 return tok;
             },
@@ -1010,6 +1010,7 @@ pub const Parser = struct {
             .fn_kw => return self.parseFnType(),
             .comptime_kw => return self.parseComptime(),
             .region_kw => return self.parseRegion(),
+            .unsafe_kw => return self.parseUnsafe(),
             .at => return self.parseComptimeCall(),
             else => {
                 self.errorTok(tok, "unexpected token in expression: '{s}'", .{tok.tag.lexeme()});
@@ -1218,6 +1219,17 @@ pub const Parser = struct {
         }
         const expr = self.parseExpr(Precedence.none.toInt()) orelse return null;
         return self.appendNode(.{ .comptime_expr = expr });
+    }
+
+    fn parseUnsafe(self: *Parser) ?NodeIdx {
+        _ = self.expect(.unsafe_kw) orelse return null;
+        self.skipNewlinesAndSemicolons();
+        if (!self.check(.lbrace)) {
+            self.errorHere("expected '{{' after 'unsafe'", .{});
+            return null;
+        }
+        const body = self.parseBlock() orelse return null;
+        return self.appendNode(.{ .unsafe_block = body });
     }
 
     fn parseRegion(self: *Parser) ?NodeIdx {
@@ -2205,6 +2217,33 @@ test "parser: comptime block and expression" {
     const stmt_b = res.arena.get(body.block.stmts.indices[1]);
     const init_b = res.arena.get(stmt_b.let_stmt.init_expr orelse return error.TestUnexpectedNull);
     try std.testing.expectEqual(@as(std.meta.Tag(Node), .comptime_expr), tagOf(init_b));
+}
+
+test "parser: unsafe block expression" {
+    var res = try runTest(std.testing.allocator,
+        \\fn main() -> i32 {
+        \\    return unsafe {
+        \\        let value = 1
+        \\        value
+        \\    }
+        \\}
+    );
+    defer res.arena.deinit();
+    const body = res.arena.get(declAt(&res, 0).fn_decl.body);
+    const ret = res.arena.get(body.block.stmts.indices[0]);
+    const unsafe_node = res.arena.get(ret.return_stmt.value orelse return error.TestUnexpectedNull);
+    try std.testing.expectEqual(@as(std.meta.Tag(Node), .unsafe_block), tagOf(unsafe_node));
+    const block = res.arena.get(unsafe_node.unsafe_block);
+    try std.testing.expectEqual(@as(std.meta.Tag(Node), .block), tagOf(block));
+    try std.testing.expectEqual(@as(usize, 2), block.block.stmts.indices.len);
+}
+
+test "parser: unsafe requires a block" {
+    try expectParseErrorContaining(std.testing.allocator,
+        \\fn main() -> i32 {
+        \\    return unsafe 1
+        \\}
+    , "expected '{' after 'unsafe'");
 }
 
 test "parser: region expression" {

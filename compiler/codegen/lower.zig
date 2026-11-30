@@ -1756,6 +1756,9 @@ pub const Lowerer = struct {
                 return self.lowerExpr(inner);
             },
             .comptime_call => |cc| return self.lowerComptimeCall(node_idx, cc),
+            // An `unsafe` block has no runtime representation (R50): its inner
+            // block lowers as an ordinary value-producing block.
+            .unsafe_block => |inner| return self.lowerExpr(inner),
             .while_expr, .for_range, .for_each => {
                 self.codegenError(node_idx, "loops in expression position are not supported", .{});
                 return self.ctx.buildIntConst(self.i64_ty, 0);
@@ -4238,6 +4241,26 @@ test "lower: pointer arithmetic scales elements and compares addresses unsigned"
     try std.testing.expect(std.mem.indexOf(u8, text, "icmp ugt") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "icmp ule") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "icmp uge") != null);
+}
+
+test "lower: unsafe block lowers as its ordinary block with no runtime marker" {
+    var res = try checkLower(std.testing.allocator,
+        \\fn main() -> i32 {
+        \\    let values = [10, 20, 30]
+        \\    let p = &values[0]
+        \\    return unsafe { (p + 1).* }
+        \\}
+    );
+    defer res.deinit();
+
+    var buf: [16384]u8 = undefined;
+    const text = res.text(&buf);
+    // An `unsafe` block has no runtime representation (R50): the walk inside
+    // it is the same scaled `ptr_add` plus load that R49/R43 produce.
+    try std.testing.expect(std.mem.indexOf(u8, text, "ptr_add") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "mul") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "= load") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "ret %") != null);
 }
 
 test "lower: repeated address-of a scalar parameter reuses its spill slot" {

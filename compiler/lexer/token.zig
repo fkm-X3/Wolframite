@@ -33,6 +33,7 @@ pub const TokenTag = enum(u8) {
     comptime_kw,
     move_kw,
     region_kw,
+    unsafe_kw,
     test_kw,
 
     // Operators
@@ -117,6 +118,7 @@ pub const TokenTag = enum(u8) {
             .comptime_kw => "comptime",
             .move_kw => "move",
             .region_kw => "region",
+            .unsafe_kw => "unsafe",
             .test_kw => "test",
             .plus => "+",
             .minus => "-",
@@ -208,6 +210,7 @@ pub const KEYWORDS = init: {
         .{ "comptime", .comptime_kw },
         .{ "move", .move_kw },
         .{ "region", .region_kw },
+        .{ "unsafe", .unsafe_kw },
         .{ "test", .test_kw },
     };
 
@@ -242,6 +245,7 @@ test "lookupKeyword finds keywords" {
     try std.testing.expectEqual(@as(?TokenTag, .comptime_kw), lookupKeyword("comptime"));
     try std.testing.expectEqual(@as(?TokenTag, .move_kw), lookupKeyword("move"));
     try std.testing.expectEqual(@as(?TokenTag, .region_kw), lookupKeyword("region"));
+    try std.testing.expectEqual(@as(?TokenTag, .unsafe_kw), lookupKeyword("unsafe"));
     try std.testing.expectEqual(@as(?TokenTag, null), lookupKeyword("foo"));
     try std.testing.expectEqual(@as(?TokenTag, null), lookupKeyword("Fn"));
 }

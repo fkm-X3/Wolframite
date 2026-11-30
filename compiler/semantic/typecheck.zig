@@ -150,6 +150,10 @@ pub const TypeChecker = struct {
     in_comptime: bool,
     /// Distinguishes `&T` in type position from address-of in value position.
     in_type_ref: bool = false,
+    /// Number of `unsafe` blocks enclosing the expression being typed (R50).
+    /// Unsafe-only operations — currently the computed-pointer dereference of
+    /// R49a — are rejected unless this is nonzero.
+    unsafe_depth: u32 = 0,
 
     /// Lexical depth of every local or parameter's own storage.
     storage_depths: std.AutoHashMapUnmanaged(NodeIdx, u32) = .empty,
@@ -1503,7 +1507,7 @@ pub const TypeChecker = struct {
                 if (self.genericParamMention(p.lhs)) |n| return n;
                 return self.genericParamMention(p.rhs);
             },
-            .try_propagate, .move_expr, .deref => |inner| return self.genericParamMention(inner),
+            .try_propagate, .move_expr, .deref, .unsafe_block => |inner| return self.genericParamMention(inner),
             .block => |b| {
                 for (b.stmts.indices) |stmt| {
                     if (self.genericParamMention(stmt)) |n| return n;
@@ -2062,7 +2066,7 @@ pub const TypeChecker = struct {
             },
             .deref => |operand| {
                 const operand_ty = self.inferExprType(operand);
-                if (self.isComputedPointer(operand)) {
+                if (self.unsafe_depth == 0 and self.isComputedPointer(operand)) {
                     self.errorAt(expr_idx, "dereferencing a computed pointer requires an 'unsafe' block", .{});
                 }
                 return switch (self.type_pool.get(operand_ty)) {
@@ -2210,6 +2214,14 @@ pub const TypeChecker = struct {
             },
             .comptime_call => |cc| {
                 return self.inferComptimeCall(expr_idx, cc);
+            },
+            .unsafe_block => |inner| {
+                // The block is an ordinary scope; only the unsafe-only
+                // operations it permits are special (R50).
+                self.unsafe_depth += 1;
+                const ty = self.inferExprType(inner);
+                self.unsafe_depth -= 1;
+                return ty;
             },
             .pipeline => |p| {
                 return self.inferPipeline(expr_idx, p);
@@ -2816,7 +2828,7 @@ pub const TypeChecker = struct {
                 const base = self.localOrigin(ia.object) orelse break :blk null;
                 break :blk self.binding_origins.get(base.storage);
             },
-            .paren_expr, .move_expr, .comptime_expr, .try_propagate => |inner| self.localOrigin(inner),
+            .paren_expr, .move_expr, .comptime_expr, .try_propagate, .unsafe_block => |inner| self.localOrigin(inner),
             .binary_op => |b| self.localOrigin(b.right) orelse self.localOrigin(b.left),
             .call => |c| blk: {
                 for (c.args.indices) |arg| {
@@ -2879,7 +2891,7 @@ pub const TypeChecker = struct {
             },
             .binary_op => |b| (b.op == .add or b.op == .sub) and
                 self.type_pool.get(self.getNodeType(expr_idx)) == .pointer,
-            .paren_expr, .move_expr, .comptime_expr, .try_propagate => |inner| self.isComputedPointer(inner),
+            .paren_expr, .move_expr, .comptime_expr, .try_propagate, .unsafe_block => |inner| self.isComputedPointer(inner),
             .if_expr => |i| self.isComputedPointer(i.then_body) or
                 (if (i.else_body) |else_body| self.isComputedPointer(else_body) else false),
             .match_expr => |m| blk: {
@@ -3322,6 +3334,7 @@ pub const TypeChecker = struct {
                 cs.popLevel(self.allocator);
             },
             .comptime_block, .comptime_expr => |inner| self.walkCaptures(inner, cs),
+            .unsafe_block => |inner| self.walkCaptures(inner, cs),
             .comptime_call => |cc| {
                 for (cc.args.indices) |a| self.walkCaptures(a, cs);
             },
@@ -5747,6 +5760,89 @@ test "typecheck: computed pointer dereference requires unsafe through local alia
     defer deinitCheck(&res);
     try std.testing.expect(res.diagnostics.hasErrors());
     try std.testing.expect(hasMessage(&res.diagnostics, "dereferencing a computed pointer requires an 'unsafe' block"));
+}
+
+test "typecheck: unsafe blocks permit computed-pointer dereference" {
+    var res = try runCheck(std.testing.allocator,
+        \\fn readAt(p: &i32, offset: i32) -> i32 {
+        \\    return unsafe { (p + offset).* }
+        \\}
+        \\fn writeAt(p: &mut i32, offset: i32, value: i32) {
+        \\    unsafe {
+        \\        (p + offset).* = value
+        \\    }
+        \\}
+        \\fn aliased(p: &i32, offset: i32) -> i32 {
+        \\    unsafe {
+        \\        let q = p + offset
+        \\        return q.*
+        \\    }
+        \\}
+        \\fn nested(p: &i32) -> i32 {
+        \\    return unsafe { unsafe { (p + 1).* } }
+        \\}
+        \\fn main() -> i32 {
+        \\    let values = [10, 20, 30]
+        \\    let start = &values[0]
+        \\    let total = readAt(start, 0) + aliased(start, 2) + nested(start)
+        \\    mut target = [0, 0]
+        \\    writeAt(&mut target[0], 1, 25)
+        \\    return total + target[1]
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(!res.diagnostics.hasErrors());
+}
+
+test "typecheck: unsafe blocks yield their trailing value" {
+    var res = try runCheck(std.testing.allocator,
+        \\fn main() -> i32 {
+        \\    let values = [10, 20, 30]
+        \\    let p = &values[0]
+        \\    let v = unsafe {
+        \\        let q = p + 1
+        \\        q.*
+        \\    }
+        \\    return v
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(!res.diagnostics.hasErrors());
+}
+
+test "typecheck: unsafe permission does not survive the block" {
+    var res = try runCheck(std.testing.allocator,
+        \\fn launder(p: &i32) -> i32 {
+        \\    let q = unsafe { p + 1 }
+        \\    return q.*
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(res.diagnostics.hasErrors());
+    try std.testing.expect(hasMessage(&res.diagnostics, "dereferencing a computed pointer requires an 'unsafe' block"));
+}
+
+test "typecheck: unsafe blocks keep the always-on safety checks" {
+    var res = try runCheck(std.testing.allocator,
+        \\fn escape() -> &i32 {
+        \\    let values = [1, 2]
+        \\    unsafe {
+        \\        let p = &values[0]
+        \\        return p
+        \\    }
+        \\}
+        \\fn conflicts() {
+        \\    mut x = 1
+        \\    unsafe {
+        \\        let a = &mut x
+        \\        let b = &mut x
+        \\    }
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(res.diagnostics.hasErrors());
+    try std.testing.expect(hasMessage(&res.diagnostics, "reference to local 'values' escapes its block through return"));
+    try std.testing.expect(hasMessage(&res.diagnostics, "exclusive borrow"));
 }
 
 test "typecheck: pointer arithmetic preserves local storage escape checks" {

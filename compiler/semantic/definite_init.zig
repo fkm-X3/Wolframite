@@ -353,6 +353,7 @@ const Analyzer = struct {
             },
             .closure => |c| self.checkBoundary(c.params, c.body),
             .comptime_block => |inner| self.checkStmt(inner),
+            .unsafe_block => |inner| self.checkStmt(inner),
             .comptime_call => |c| {
                 for (c.args.indices) |arg| self.checkExpr(arg);
             },

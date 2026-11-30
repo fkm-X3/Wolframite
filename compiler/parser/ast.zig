@@ -112,6 +112,8 @@ pub const Node = union(enum) {
     comptime_block: NodeIdx,
     /// `comptime expr`.
     comptime_expr: NodeIdx,
+    /// `unsafe { ... }` — a scoped block permitting unsafe-only operations.
+    unsafe_block: NodeIdx,
     /// `lhs |> rhs` pipeline.
     pipeline: struct { lhs: NodeIdx, rhs: NodeIdx },
     /// Postfix `?` error propagation on `operand`.
@@ -349,6 +351,10 @@ fn cloneNode(
         .comptime_expr => |inner| {
             const body = try cloneNode(arena, inner, map);
             return appendClone(arena, idx, map, .{ .comptime_expr = body });
+        },
+        .unsafe_block => |inner| {
+            const body = try cloneNode(arena, inner, map);
+            return appendClone(arena, idx, map, .{ .unsafe_block = body });
         },
         .comptime_call => |cc| {
             const args = try cloneList(arena, cc.args, map);

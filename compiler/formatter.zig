@@ -142,6 +142,10 @@ const Fmt = struct {
                 try self.write("comptime ");
                 try self.fmtBlock(inner);
             },
+            .unsafe_block => |inner| {
+                try self.write("unsafe ");
+                try self.fmtBlock(inner);
+            },
             .test_decl => |t| {
                 try self.write("test");
                 if (t.name) |sr| {
@@ -535,6 +539,10 @@ const Fmt = struct {
             .comptime_expr => |inner| {
                 try self.write("comptime ");
                 try self.fmtExpr(inner);
+            },
+            .unsafe_block => |inner| {
+                try self.write("unsafe ");
+                try self.fmtBlock(inner);
             },
             .if_expr => |i| try self.fmtIfExpr(i),
             .match_expr => |m| try self.fmtMatchExpr(m),

@@ -396,16 +396,17 @@ test "lexer: identifiers and keywords" {
     try std.testing.expectEqual(TokenTag.eof, tokens[3].tag);
 }
 
-test "lexer: new keywords comptime move region" {
-    var lexer = Lexer.init(std.testing.allocator, "comptime move region");
+test "lexer: new keywords comptime move region unsafe" {
+    var lexer = Lexer.init(std.testing.allocator, "comptime move region unsafe");
     defer lexer.deinit();
 
     const tokens = try lexer.tokenize();
-    try std.testing.expectEqual(@as(usize, 4), tokens.len);
+    try std.testing.expectEqual(@as(usize, 5), tokens.len);
     try std.testing.expectEqual(TokenTag.comptime_kw, tokens[0].tag);
     try std.testing.expectEqual(TokenTag.move_kw, tokens[1].tag);
     try std.testing.expectEqual(TokenTag.region_kw, tokens[2].tag);
-    try std.testing.expectEqual(TokenTag.eof, tokens[3].tag);
+    try std.testing.expectEqual(TokenTag.unsafe_kw, tokens[3].tag);
+    try std.testing.expectEqual(TokenTag.eof, tokens[4].tag);
 }
 
 test "lexer: class family keywords are ordinary identifiers" {

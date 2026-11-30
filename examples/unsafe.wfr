@@ -1,0 +1,54 @@
+// `unsafe` blocks are the single memory-safety escape hatch (docs/semantics.md
+// R50): the computed-pointer dereference of R49a is permitted only inside
+// `unsafe { ... }`. Every always-on check — borrows (R45), storage escapes
+// (R44), bounds (R47a/R48a), definite initialization (R46) — stays in force
+// inside an unsafe block, and the block itself has no runtime representation.
+
+fn fill(target: &mut i32, count: i32, seed: i32) {
+    mut i = 0
+    while i < count {
+        unsafe {
+            (target + i).* = seed + i
+        }
+        i += 1
+    }
+}
+
+fn walkSum(data: &i32, count: i32) -> i32 {
+    mut total = 0
+    mut i = 0
+    while i < count {
+        total += unsafe { (data + i).* }
+        i += 1
+    }
+    return total
+}
+
+fn main() -> i32 {
+    mut values = [0, 0, 0, 0, 0]
+    {
+        fill(&mut values[0], 5, 10)
+    }
+    if walkSum(&values[0], 5) != 60 {
+        return 1
+    }
+
+    // Checked indexing stays the safe default beside unsafe code.
+    if values[2] != 12 {
+        return 1
+    }
+
+    // An unsafe block is an expression: its value is its trailing expression.
+    // The permission ends with the block, so reading the computed pointer
+    // again takes its own `unsafe`.
+    let cursor = unsafe {
+        let p = &values[1]
+        p + 1
+    }
+    if unsafe { cursor.* } != 12 {
+        return 1
+    }
+
+    print("unsafe block walk ok")
+    return 0
+}

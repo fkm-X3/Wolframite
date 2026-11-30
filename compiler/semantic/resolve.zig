@@ -546,6 +546,7 @@ pub const Resolver = struct {
             },
             .comptime_block => |inner| try self.resolveStmt(inner),
             .comptime_expr => |inner| try self.resolveAt(.value, inner),
+            .unsafe_block => |inner| try self.resolveStmt(inner),
             .comptime_call => |cc| {
                 for (cc.args.indices) |arg| {
                     try self.resolveAt(.value, arg);

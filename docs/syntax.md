@@ -26,7 +26,7 @@ longer keywords and re-lex as ordinary identifiers. No token grammar depends on 
 
 ```
 fn  let  mut  struct  enum  return  break  continue  unreachable  if  else  while  for  in
-match  import  as  defer  true  false  null  comptime  move  region
+match  import  as  defer  true  false  null  comptime  move  region  unsafe
 ```
 
 `true`/`false` are keyword literals; `null` is the unit/null literal.
@@ -620,6 +620,40 @@ storage is subject to the same escape rules as an address of that storage.
 `String.len` is likewise read-only, and `text[i]` uses the same checked-index
 rule while producing one byte as an `i32` character.
 
+### 4.20 unsafe
+
+```
+<unsafe_block> ::= 'unsafe' '{' <stmt>* '}'
+```
+
+`unsafe { ... }` is a block expression that evaluates its body in a context where the
+unsafe-only memory operations are permitted. It is the language's **only** opt-out:
+there are no attributes and no per-function annotations, so unsafe code stays a
+greppable review surface. Inside an unsafe block a computed pointer (R49 arithmetic)
+may be dereferenced with `.*`; the identical dereference outside an unsafe block is a
+semantic error. Every always-on check is unchanged inside: reference mutability (R43),
+storage-escape checks (R44), borrows (R45), definite initialization (R46), and bounds
+checks (R47a/R48a) all still apply, and the block is an ordinary scope for names and
+borrows.
+
+```wfr
+fn walkSum(data: &i32, count: i32) -> i32 {
+    mut total = 0
+    mut i = 0
+    while i < count {
+        total += unsafe { (data + i).* }
+        i += 1
+    }
+    return total
+}
+```
+
+The block's value is its trailing expression, or unit when it has none. Nesting
+`unsafe` blocks is legal but redundant. The permission is lexical and does not
+transfer: a computed pointer carried out of an unsafe block stays classified by R49a,
+so dereferencing it outside still errors. An unsafe block has no runtime
+representation — it lowers exactly as its inner block.
+
 ## 5. Removed constructs → replacements
 
 Every removed construct maps to a functional-imperative replacement. "Removed" means
@@ -738,6 +772,7 @@ The grammar above is the target for every rewritten example:
 | `result_errors.wfr` (new) | `Result`, `match`, `?`, `Ok`/`Err` construction |
 | `pipeline.wfr` (new) | `\|>`, chained pipelines, hole `_` |
 | `pointers.wfr` | references, dereference, address-of, pointer arithmetic and comparison |
+| `unsafe.wfr` (new) | `unsafe { ... }` blocks, computed-pointer dereference inside `unsafe`, checked indexing beside unsafe code |
 
 ## 8. Grammar notes / edge cases
 

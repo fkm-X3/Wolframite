@@ -30,7 +30,7 @@ Implementation targets, per layer:
 | `compiler/semantic/scope.zig` | `SymbolKind` (no `class_type`/`interface_type`), fn-name-as-value symbols |
 | `compiler/semantic/resolve.zig` | capture-env inference, generic instance registration, fn-value resolution |
 | `compiler/semantic/definite_init.zig` | flow-sensitive delayed-binding checks and closure-capture initialization (R46) |
-| `compiler/semantic/typecheck.zig` | typing rules R4–R48, `?` rules R26–R29, constraint eval ordering |
+| `compiler/semantic/typecheck.zig` | typing rules R4–R50, `?` rules R26–R29, constraint eval ordering |
 | `libs/backend/src/ir.zig` + `api.zig` | `function_value` IR type, env-placed direct calls, call-through-ptr with env |
 | `compiler/codegen/lower.zig` | closure lifting + env record construction, hidden-env-param ABI, `?` branch-to-return, monomorphized function emission |
 
@@ -805,11 +805,24 @@ runtime-only fn writing `x` + newline to stdout:
   comparison do not access memory or check allocation bounds, and computed pointers may cross
   parameter and return boundaries as ordinary reference values.
 - **R49a (computed-pointer dereference).** Dereferencing a pointer produced by R49 arithmetic
-  requires an `unsafe` block. Parentheses and local aliases preserve this classification;
+  requires an `unsafe` block (R50). Parentheses and local aliases preserve this classification;
   assignment to a local binding marks it conservatively even if a later assignment would
   replace the computed value. Safe code accesses arrays and slices through R47a/R48a checked
   indexing instead. R44 storage origins propagate through pointer arithmetic, so arithmetic
   cannot make a reference to local storage legal to return or otherwise escape.
+- **R50 (`unsafe` blocks — the single escape hatch).** `unsafe { ... }` is a block expression
+  that evaluates its body in a context where the unsafe-only memory operations are permitted.
+  It is the language's only opt-out: there are no attributes and no per-function annotations,
+  so unsafe code remains a greppable review surface. Inside an unsafe block the R49a
+  computed-pointer dereference is permitted (pointer↔integer casts and bitcasts join it
+  once those casts exist). Every check that is not unsafe-gated still applies inside: R43 mutability, R44
+  storage escape, R45 borrows, R46 definite initialization, and R47a/R48a bounds checks are
+  unchanged, and the block is an ordinary scope for name resolution and borrows (R45a). The
+  block's value is its trailing expression, or unit when it has none; nesting is legal and
+  redundant. The permission is lexical and does not transfer: a computed pointer carried out
+  of an unsafe block stays classified by R49a, so dereferencing it outside still errors.
+  Unsafe blocks have no runtime representation: lowering emits the inner block unchanged,
+  and no IR, ABI, or object state records them.
 
 ## 11. Conformance checklist
 
@@ -836,6 +849,7 @@ Each `docs/syntax.md` surface construct and its binding rule:
 | fixed-length array types, literals, value copies, checked indexing | R47–R47a |
 | slice views, read-only `.len`, checked indexing/ranges, iteration | R48–R48b |
 | typed pointer arithmetic, address comparison, computed-pointer safety | R49–R49a |
+| `unsafe { ... }` blocks, the computed-pointer dereference opt-out | R49a, R50 |
 | `?` on `Result`/`Option` | R26–R29 |
 | `match` exhaustiveness with `?` | R28b |
 | comptime generics `first[T]` | R19–R25 |
@@ -847,8 +861,8 @@ Each `docs/syntax.md` surface construct and its binding rule:
 
 A semantic pass or lowering change is complete when:
 1. every rule in the sections that layer owns is implemented and mirrored by a test
-   (compiler tests for R4–R29 and R40–R49; backend tests for R3/R16/R42; lowerer tests for R13–R18,
-   R28, R31, R40–R49); and
+   (compiler tests for R4–R29 and R40–R50; backend tests for R3/R16/R42; lowerer tests for R13–R18,
+   R28, R31, R40–R50); and
 2. `examples/closures.wfr`, `composition.wfr`, `result_errors.wfr`, `pipeline.wfr`,
    and the generic examples all type-check and lower to IR with **zero**
    vtable/`fn_array`/hidden-`this` artifacts.
