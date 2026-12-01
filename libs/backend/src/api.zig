@@ -507,6 +507,71 @@ pub const Context = struct {
     }
 
     // ========================================================================
+    // Instruction Building — Conversions
+    // ========================================================================
+
+    /// Build a conversion instruction. `opcode` must be one of the conversion
+    /// opcodes (`sext`, `zext`, `trunc`, `fptosi`, `sitofp`, `fptrunc`,
+    /// `fpext`, `inttoptr`, `ptrtoint`, `bitcast`); `type_idx` is the result
+    /// type and `value` the source operand. The source's own type supplies
+    /// the source half of the conversion; verify_ir checks the per-opcode
+    /// category/width rules.
+    pub fn buildConvert(self: *Context, opcode: Opcode, type_idx: TypeIdx, value: Value) !Value {
+        return self.builder.buildConvert(opcode, type_idx, value);
+    }
+
+    /// Sign-extend an integer to a wider integer (`type_idx`).
+    pub fn buildSext(self: *Context, type_idx: TypeIdx, value: Value) !Value {
+        return self.builder.buildSext(type_idx, value);
+    }
+
+    /// Zero-extend an integer to a wider integer (`type_idx`).
+    pub fn buildZext(self: *Context, type_idx: TypeIdx, value: Value) !Value {
+        return self.builder.buildZext(type_idx, value);
+    }
+
+    /// Truncate an integer to a narrower integer (`type_idx`).
+    pub fn buildTrunc(self: *Context, type_idx: TypeIdx, value: Value) !Value {
+        return self.builder.buildTrunc(type_idx, value);
+    }
+
+    /// Convert a float to a signed integer (`type_idx`), truncating toward
+    /// zero.
+    pub fn buildFptosi(self: *Context, type_idx: TypeIdx, value: Value) !Value {
+        return self.builder.buildFptosi(type_idx, value);
+    }
+
+    /// Convert a signed integer to a float (`type_idx`).
+    pub fn buildSitofp(self: *Context, type_idx: TypeIdx, value: Value) !Value {
+        return self.builder.buildSitofp(type_idx, value);
+    }
+
+    /// Narrow a float (`f64` → `f32`/`f16`, `type_idx`).
+    pub fn buildFptrunc(self: *Context, type_idx: TypeIdx, value: Value) !Value {
+        return self.builder.buildFptrunc(type_idx, value);
+    }
+
+    /// Widen a float (`f32`/`f16` → `f64`, `type_idx`).
+    pub fn buildFpext(self: *Context, type_idx: TypeIdx, value: Value) !Value {
+        return self.builder.buildFpext(type_idx, value);
+    }
+
+    /// Reinterpret an integer as a pointer (`type_idx`).
+    pub fn buildIntToPtr(self: *Context, type_idx: TypeIdx, value: Value) !Value {
+        return self.builder.buildIntToPtr(type_idx, value);
+    }
+
+    /// Reinterpret a pointer as an integer (`type_idx`).
+    pub fn buildPtrToInt(self: *Context, type_idx: TypeIdx, value: Value) !Value {
+        return self.builder.buildPtrToInt(type_idx, value);
+    }
+
+    /// Reinterpret the value's bytes as `type_idx` (same byte size required).
+    pub fn buildBitcast(self: *Context, type_idx: TypeIdx, value: Value) !Value {
+        return self.builder.buildBitcast(type_idx, value);
+    }
+
+    // ========================================================================
     // Instruction Building — SSA
     // ========================================================================
 
@@ -987,6 +1052,60 @@ test "call through fn value with env record" {
     try std.testing.expect(std.mem.indexOf(u8, text, "malloc") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "func_addr @fn0") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "call_ptr") != null);
+}
+
+test "conversion opcodes build through the Context" {
+    const ctx = try Context.init(std.testing.allocator, .linux_x86_64);
+    defer ctx.deinit();
+
+    const i8_ty = try ctx.intType(true, 8);
+    const i64_ty = try ctx.intType(true, 64);
+    const u64_ty = try ctx.intType(false, 64);
+    const f32_ty = try ctx.floatType(.f32);
+    const f64_ty = try ctx.floatType(.f64);
+    const ptr_ty = try ctx.ptrType(i64_ty);
+
+    // One function per opcode with well-typed conversions: each conversion
+    // consumes a value of its source type and produces `type_idx`.
+    const func = try ctx.addFunction("convert_all", i64_ty, 2);
+    ctx.setCurrentFunction(func);
+    const entry = try ctx.appendBlock();
+    ctx.setCurrentBlock(entry);
+
+    const a = ctx.getParam(0); // i32-typed by the caller's contract
+    const b = ctx.getParam(1); // i64-typed by the caller's contract
+
+    _ = try ctx.buildSext(i64_ty, a); // i32 -> i64
+    _ = try ctx.buildZext(u64_ty, a); // i32 -> u64
+    _ = try ctx.buildTrunc(i8_ty, b); // i64 -> i8
+    const f64_val = try ctx.buildSitofp(f64_ty, a); // i32 -> f64
+    _ = try ctx.buildFptosi(i64_ty, f64_val); // f64 -> i64
+    const f32_val = try ctx.buildFptrunc(f32_ty, f64_val); // f64 -> f32
+    _ = try ctx.buildFpext(f64_ty, f32_val); // f32 -> f64
+    _ = try ctx.buildIntToPtr(ptr_ty, b); // i64 -> ptr
+    const as_int = try ctx.buildPtrToInt(u64_ty, b); // ptr -> u64 (b is ptr-typed here)
+    _ = as_int;
+    _ = try ctx.buildBitcast(u64_ty, f64_val); // f64 -> u64 (same 8 bytes)
+    _ = try ctx.buildBitcast(f64_ty, b); // i64 -> f64 (same 8 bytes)
+    const zero = try ctx.buildIntConst(i64_ty, 0);
+    _ = try ctx.buildRet(zero);
+
+    // All ten conversion opcodes present, in build order.
+    const expected = [_]Opcode{ .sext, .zext, .trunc, .sitofp, .fptosi, .fptrunc, .fpext, .inttoptr, .ptrtoint, .bitcast, .bitcast };
+    const insts = ctx.getFunction(func).instructions.items;
+    try std.testing.expectEqual(expected.len, insts.len - 2); // minus trailing iconst + ret
+    for (expected, 0..) |op, i| {
+        try std.testing.expectEqual(op, insts[i].opcode);
+        // Conversions are unary: exactly one operand, the source value.
+        try std.testing.expectEqual(@as(usize, 1), ctx.getFunction(func).getOperands(insts[i].operands).len);
+    }
+
+    var buf: [4096]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try ctx.print(&w);
+    const text = buf[0..w.end];
+    try std.testing.expect(std.mem.indexOf(u8, text, "sext %0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "bitcast %5") != null);
 }
 
 fn readU16(bytes: []const u8, off: usize) u16 {

@@ -103,7 +103,28 @@ All opcodes Tungsten emits:
 | Calls | `call`, `call_ptr` |
 | Memory | `alloca`, `load`, `store`, `ptr_add` (`malloc` unimplemented) |
 | Globals / addresses | `global_addr`, `func_addr` |
+| Conversions | `sext`, `zext`, `trunc`, `fptosi`, `sitofp`, `fptrunc`, `fpext`, `inttoptr`, `ptrtoint`, `bitcast` |
 | SSA | `phi` (resolves the incoming value from the current predecessor block) |
+
+### Conversion semantics
+
+Conversions mirror `codegen.zig`'s machine-code model, where slots hold values
+extended to 64 bits in their type's signedness (a narrow signed int slot holds
+the sign-extended value; an unsigned one the zero-extended value):
+
+- `sext`/`zext` take the low source-width bits of the slot and re-extend to 64
+  bits (signed / unsigned). Unknown source types (raw parameters) are treated
+  as full 64-bit values.
+- `trunc` keeps the low destination-width bits, then re-extends to 64 in the
+  *destination's* signedness, so subsequent full-width ops behave like the
+  machine code.
+- `fptosi` truncates toward zero; NaN and out-of-range inputs yield the x86
+  "integer indefinite" value `0x8000000000000000` (as `cvttsd2si` does).
+- `sitofp` converts the 64-bit integer to f64.
+- `fptrunc`/`fpext` narrow/widen through the destination/source float width
+  (f32 slots hold the value's f64-of-f32 bit pattern, matching how `fconst`
+  seeds float slots).
+- `inttoptr`, `ptrtoint`, and `bitcast` copy the raw 8-byte slot.
 
 ### Errors detected
 

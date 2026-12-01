@@ -68,6 +68,20 @@
 | `load` | `%r = load %ptr` | Load from pointer |
 | `store` | `store %ptr, %value` | Store to pointer |
 
+### Conversions
+| Opcode | Format | Description |
+|--------|--------|-------------|
+| `sext` | `%r = sext %a` | Sign-extend int to a wider int |
+| `zext` | `%r = zext %a` | Zero-extend int to a wider int |
+| `trunc` | `%r = trunc %a` | Truncate int to a narrower int |
+| `fptosi` | `%r = fptosi %a` | Float to signed int (toward zero) |
+| `sitofp` | `%r = sitofp %a` | Signed int to float |
+| `fptrunc` | `%r = fptrunc %a` | Narrow a float (f64 -> f32) |
+| `fpext` | `%r = fpext %a` | Widen a float (f32 -> f64) |
+| `inttoptr` | `%r = inttoptr %a` | Reinterpret int as pointer |
+| `ptrtoint` | `%r = ptrtoint %a` | Reinterpret pointer as int |
+| `bitcast` | `%r = bitcast %a` | Reinterpret same-size value |
+
 ### SSA
 | Opcode | Format | Description |
 |--------|--------|-------------|
@@ -118,6 +132,17 @@ builder.buildCall(func, type, args) // -> Value
 builder.buildAlloca(type)           // -> Value
 builder.buildLoad(type, ptr)        // -> Value
 builder.buildStore(type, ptr, val)  // -> Value
+builder.buildSext(type, val)        // -> Value
+builder.buildZext(type, val)        // -> Value
+builder.buildTrunc(type, val)       // -> Value
+builder.buildFptosi(type, val)      // -> Value
+builder.buildSitofp(type, val)      // -> Value
+builder.buildFptrunc(type, val)     // -> Value
+builder.buildFpext(type, val)       // -> Value
+builder.buildIntToPtr(type, val)    // -> Value
+builder.buildPtrToInt(type, val)    // -> Value
+builder.buildBitcast(type, val)     // -> Value
+builder.buildConvert(op, type, val) // -> Value (generic)
 builder.buildPhi(type, incoming)    // -> Value
 ```
 

@@ -172,7 +172,36 @@ fn @swap(i32* %a, i32* %b) -> void {
 - `load` - load from pointer
 - `store` - store to pointer
 
-## Example 9: Function Calls
+## Example 9: Conversions
+
+Unary conversions take a source value; the result type is the instruction's
+type (shown here as the `-> T` of the containing fn):
+
+```
+fn @convert(i32 %n, f64 %f) -> i64 {
+  entry:
+    %0 = sext %n
+    %1 = trunc %n
+    %2 = fptosi %f
+    %3 = sitofp %n
+    %4 = bitcast %f
+    ret %0
+}
+```
+
+**Conversion opcodes:**
+- `sext` - sign-extend int to a wider int
+- `zext` - zero-extend int to a wider int
+- `trunc` - truncate int to a narrower int
+- `fptosi` - float to signed int (truncates toward zero)
+- `sitofp` - signed int to float
+- `fptrunc` - narrow a float (f64 -> f32)
+- `fpext` - widen a float (f32 -> f64)
+- `inttoptr` - reinterpret int as pointer
+- `ptrtoint` - reinterpret pointer as int
+- `bitcast` - reinterpret a same-size value
+
+## Example 10: Function Calls
 
 ```
 fn @add(i32 %a, i32 %b) -> i32 {
@@ -235,4 +264,14 @@ fn @abs_diff(i32 %a, i32 %b) -> i32 {
 | `alloca` | `%result = alloca` | Yes |
 | `load` | `%result = load %ptr` | Yes |
 | `store` | `store %ptr, %value` | No |
+| `sext` | `%result = sext %val` | Yes |
+| `zext` | `%result = zext %val` | Yes |
+| `trunc` | `%result = trunc %val` | Yes |
+| `fptosi` | `%result = fptosi %val` | Yes |
+| `sitofp` | `%result = sitofp %val` | Yes |
+| `fptrunc` | `%result = fptrunc %val` | Yes |
+| `fpext` | `%result = fpext %val` | Yes |
+| `inttoptr` | `%result = inttoptr %val` | Yes |
+| `ptrtoint` | `%result = ptrtoint %val` | Yes |
+| `bitcast` | `%result = bitcast %val` | Yes |
 | `phi` | `%result = phi [ %val, bb ] ...` | Yes |

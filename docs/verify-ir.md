@@ -15,6 +15,10 @@
    defining block of that value).
 4. **Terminator placement** — `br`, `cond_br`, `ret`, `ret_void`, and `trap`
    must be the final instruction in their basic block.
+5. **Conversion type rules** — the conversion opcodes (`sext`, `zext`,
+   `trunc`, `fptosi`, `sitofp`, `fptrunc`, `fpext`, `inttoptr`, `ptrtoint`,
+   `bitcast`) must connect types of the right category and width (see
+   below).
 
 This is **Tool 6**. It operates on Tungsten IR (not assembly), reusing
 `ir.zig`'s `Module`/`Function`/`Block`/`Instruction`/`Value` structures.
@@ -61,6 +65,25 @@ pub fn verifyAll(verifier: *Verifier) !u32   // returns report count
 | Undefined slot | `use of undefined slot %{d} at %{d}.{d}` | An operand slot was never defined in any block up to the use site. |
 | Slot used without phi | `slot %{d} defined in block %{d} used at %{d}.{d} without phi` | A slot defined in another block is read here, and no phi incoming pair lists that defining block for that slot. |
 | Instruction after terminator | `terminator is not the last instruction in its block` | A branch, return, or trap is followed by another instruction in the same block. |
+| Conversion category/width | `{sext,zext,trunc,fptosi,sitofp,fptrunc,fpext,inttoptr,ptrtoint,bitcast} requires ...` | A conversion opcode's source/result types violate the per-opcode rules below. |
+
+### Conversion type rules
+
+The source type comes from the operand's defining instruction; raw parameters
+carry no type in the IR, so conversions on them check only the result side.
+The rules (all widths in bits):
+
+| Opcode | Source | Result | Width rule |
+|--------|--------|--------|-----------|
+| `sext`, `zext` | `int` | `int` | result at least as wide as source (equal widths reinterpret signedness — a slot-level no-op) |
+| `trunc` | `int` | `int` | result no wider than source |
+| `fptosi` | `float` | `int` | — |
+| `sitofp` | `int` | `float` | — |
+| `fptrunc` | `float` | `float` | result no wider than source |
+| `fpext` | `float` | `float` | result at least as wide as source |
+| `inttoptr` | `int` | `pointer` | — |
+| `ptrtoint` | `pointer` | `int` | — |
+| `bitcast` | any | any | source and result must have the same byte size |
 
 `verifyAll` also maintains a `VerifyError` set (`OutOfBoundsSlot`,
 `SlotUsedWithoutPhi`, `UndefinedSlot`) that is not currently raised by the
@@ -80,13 +103,18 @@ The analysis is intentionally conservative and simple:
 
 ## Tests
 
-Five tests live in `verify_ir.zig` and run under `zig build test-backend`:
+The tests live in `verify_ir.zig` and run under `zig build test-backend`:
 
 1. Clean function reports zero violations.
 2. A block ending in `trap` is accepted.
 3. An instruction following `trap` is flagged as a terminator-placement error.
 4. `ret` reading an undefined slot is flagged (`use of undefined slot`).
 5. A phi whose incoming block is not a predecessor is flagged.
+6. Well-typed conversions (all ten opcodes, chained) report zero violations.
+7. Ill-typed conversions are each flagged: `sext` of a float, `sext` to a
+   narrower result, `trunc` to a wider result, `fptosi` of an integer,
+   `sitofp` to an integer result, `fpext` that narrows, `ptrtoint` of an
+   integer, and `bitcast` between different byte sizes.
 
 ## CLI integration
 

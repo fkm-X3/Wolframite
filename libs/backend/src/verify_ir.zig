@@ -76,6 +76,14 @@ fn verifyFunction(self: *Verifier, func: *const ir.Function) !void {
         defined_block[@as(usize, i)] = std.math.maxInt(u32); // std.math.maxInt(u32) = not yet defined
     }
 
+    // Value => the TypeIdx of its defining instruction (or the instruction's
+    // result type), std.math.maxInt(u32) when unknown. Parameters have no
+    // recorded type in the IR, so conversions on them can only be checked
+    // against their result type.
+    const value_types = try self.gpa.alloc(u32, func.instructions.items.len + @as(usize, @intCast(param_count)));
+    defer self.gpa.free(value_types);
+    @memset(value_types, std.math.maxInt(u32));
+
     // Track which block each value was defined in for phi conflict detection.
     // Parameters are defined in block 0 at function entry.
     var p: u32 = 0;
@@ -134,6 +142,16 @@ fn verifyFunction(self: *Verifier, func: *const ir.Function) !void {
                 }
             }
 
+            // Type rules for conversion opcodes (sext/zext/trunc/fptosi/
+            // sitofp/fptrunc/fpext/inttoptr/ptrtoint/bitcast).
+            if (isConversionOpcode(inst.opcode)) {
+                if (ops.len >= 1) {
+                    try checkConversionTypes(self, func, inst_off, inst, ops, value_types);
+                } else {
+                    try addReport(self, fname, "conversion instruction is missing its source operand", inst_off, std.math.maxInt(u32));
+                }
+            }
+
             if (inst.isTerminator() and inst_off + 1 != inst_end) {
                 try addReport(self, fname, "terminator is not the last instruction in its block", inst_off, std.math.maxInt(u32));
             }
@@ -150,6 +168,7 @@ fn verifyFunction(self: *Verifier, func: *const ir.Function) !void {
                     // validate each use site individually.
                     defined_block[result_slot] = std.math.maxInt(u32) - 1; // sentinel: multi-defined
                 }
+                value_types[result_slot] = @backingInt(inst.type_idx);
             }
         }
 
@@ -171,6 +190,194 @@ fn isValueOperand(inst: ir.Instruction, operand: u32) bool {
         .phi => operand % 2 == 0,
         else => true,
     };
+}
+
+/// Whether `op` is one of the conversion opcodes. Conversions are unary:
+/// operand 0 is the source value, and the instruction's `type_idx` is the
+/// result type.
+pub fn isConversionOpcode(op: ir.Opcode) bool {
+    return switch (op) {
+        .sext, .zext, .trunc, .fptosi, .sitofp, .fptrunc, .fpext, .inttoptr, .ptrtoint, .bitcast => true,
+        else => false,
+    };
+}
+
+/// Type rules for conversion instructions.
+///
+/// The source type comes from the operand's defining instruction (unknown for
+/// raw parameters — the IR does not record parameter types — in which case
+/// only the result side is checked). Reports name the opcode, the offending
+/// slot, and the concrete mismatch:
+///   - `sext`/`zext`: int → int, result at least as wide as the source
+///     (equal widths reinterpret the signedness — a slot-level no-op).
+///   - `trunc`: int → int, result no wider than the source.
+///   - `fptosi`: float → int. `sitofp`: int → float.
+///   - `fptrunc`: float → float, result no wider than the source.
+///   - `fpext`: float → float, result at least as wide as the source.
+///   - `inttoptr`: int → pointer. `ptrtoint`: pointer → int.
+///   - `bitcast`: source and result of the same byte size.
+fn checkConversionTypes(
+    self: *Verifier,
+    func: *const ir.Function,
+    inst_off: u32,
+    inst: ir.Instruction,
+    ops: []const u32,
+    value_types: []const u32,
+) !void {
+    const fname = self.module.strings.get(func.name);
+    const dst_ty = self.module.getIrType(inst.type_idx);
+    const src_backing = value_types[ops[0]];
+    const src_ty: ?ir.IrType = if (src_backing != std.math.maxInt(u32))
+        self.module.getIrType(@fromBackingInt(src_backing))
+    else
+        null;
+
+    const dst_int = switch (dst_ty) {
+        .int => true,
+        else => false,
+    };
+    const dst_float = switch (dst_ty) {
+        .float => true,
+        else => false,
+    };
+    const dst_ptr = switch (dst_ty) {
+        .pointer => true,
+        else => false,
+    };
+
+    switch (inst.opcode) {
+        .sext, .zext => {
+            const name = @tagName(inst.opcode);
+            if (!dst_int) {
+                const msg = try fmt.allocPrint(self.gpa, "{s} requires an integer result type", .{name});
+                defer self.gpa.free(msg);
+                try addReport(self, fname, msg, inst_off, 0);
+            }
+            if (src_ty) |s| switch (s) {
+                .int => |si| {
+                    if (dst_ty == .int and dst_ty.int.bits < si.bits) {
+                        const msg = try fmt.allocPrint(self.gpa, "{s} result must be at least as wide as its source ({d} -> {d} bits)", .{ name, si.bits, dst_ty.int.bits });
+                        defer self.gpa.free(msg);
+                        try addReport(self, fname, msg, inst_off, 0);
+                    }
+                },
+                else => {
+                    const msg = try fmt.allocPrint(self.gpa, "{s} requires an integer source, found {s}", .{ name, @tagName(s) });
+                    defer self.gpa.free(msg);
+                    try addReport(self, fname, msg, inst_off, 0);
+                },
+            };
+        },
+        .trunc => {
+            if (!dst_int) {
+                try addReport(self, fname, "trunc requires an integer result type", inst_off, 0);
+            }
+            if (src_ty) |s| switch (s) {
+                .int => |si| {
+                    if (dst_ty == .int and dst_ty.int.bits > si.bits) {
+                        const msg = try fmt.allocPrint(self.gpa, "trunc result must be no wider than its source ({d} -> {d} bits)", .{ si.bits, dst_ty.int.bits });
+                        defer self.gpa.free(msg);
+                        try addReport(self, fname, msg, inst_off, 0);
+                    }
+                },
+                else => {
+                    const msg = try fmt.allocPrint(self.gpa, "trunc requires an integer source, found {s}", .{@tagName(s)});
+                    defer self.gpa.free(msg);
+                    try addReport(self, fname, msg, inst_off, 0);
+                },
+            };
+        },
+        .fptosi => {
+            if (!dst_int) {
+                try addReport(self, fname, "fptosi requires an integer result type", inst_off, 0);
+            }
+            if (src_ty) |s| {
+                if (s != .float) {
+                    const msg = try fmt.allocPrint(self.gpa, "fptosi requires a float source, found {s}", .{@tagName(s)});
+                    defer self.gpa.free(msg);
+                    try addReport(self, fname, msg, inst_off, 0);
+                }
+            }
+        },
+        .sitofp => {
+            if (!dst_float) {
+                try addReport(self, fname, "sitofp requires a float result type", inst_off, 0);
+            }
+            if (src_ty) |s| {
+                if (s != .int) {
+                    const msg = try fmt.allocPrint(self.gpa, "sitofp requires an integer source, found {s}", .{@tagName(s)});
+                    defer self.gpa.free(msg);
+                    try addReport(self, fname, msg, inst_off, 0);
+                }
+            }
+        },
+        .fptrunc, .fpext => {
+            const name = @tagName(inst.opcode);
+            if (!dst_float) {
+                const msg = try fmt.allocPrint(self.gpa, "{s} requires a float result type", .{name});
+                defer self.gpa.free(msg);
+                try addReport(self, fname, msg, inst_off, 0);
+            }
+            if (src_ty) |s| switch (s) {
+                .float => |sf| {
+                    if (dst_ty == .float) {
+                        const dst_bits: u16 = @backingInt(dst_ty.float);
+                        const wrong = if (inst.opcode == .fptrunc)
+                            dst_bits > @backingInt(sf)
+                        else
+                            dst_bits < @backingInt(sf);
+                        // FloatType's backing value is its bit width.
+                        if (wrong) {
+                            const msg = try fmt.allocPrint(self.gpa, "{s} result must be {s} its source ({d} -> {d} bits)", .{ name, if (inst.opcode == .fptrunc) "no wider than" else "at least as wide as", @backingInt(sf), dst_bits });
+                            defer self.gpa.free(msg);
+                            try addReport(self, fname, msg, inst_off, 0);
+                        }
+                    }
+                },
+                else => {
+                    const msg = try fmt.allocPrint(self.gpa, "{s} requires a float source, found {s}", .{ name, @tagName(s) });
+                    defer self.gpa.free(msg);
+                    try addReport(self, fname, msg, inst_off, 0);
+                },
+            };
+        },
+        .inttoptr => {
+            if (!dst_ptr) {
+                try addReport(self, fname, "inttoptr requires a pointer result type", inst_off, 0);
+            }
+            if (src_ty) |s| {
+                if (s != .int) {
+                    const msg = try fmt.allocPrint(self.gpa, "inttoptr requires an integer source, found {s}", .{@tagName(s)});
+                    defer self.gpa.free(msg);
+                    try addReport(self, fname, msg, inst_off, 0);
+                }
+            }
+        },
+        .ptrtoint => {
+            if (!dst_int) {
+                try addReport(self, fname, "ptrtoint requires an integer result type", inst_off, 0);
+            }
+            if (src_ty) |s| {
+                if (s != .pointer) {
+                    const msg = try fmt.allocPrint(self.gpa, "ptrtoint requires a pointer source, found {s}", .{@tagName(s)});
+                    defer self.gpa.free(msg);
+                    try addReport(self, fname, msg, inst_off, 0);
+                }
+            }
+        },
+        .bitcast => {
+            if (src_ty) |s| {
+                const src_size = ir.typeSizeBytes(s);
+                const dst_size = ir.typeSizeBytes(dst_ty);
+                if (src_size != dst_size) {
+                    const msg = try fmt.allocPrint(self.gpa, "bitcast requires source and result of the same byte size ({d} vs {d})", .{ src_size, dst_size });
+                    defer self.gpa.free(msg);
+                    try addReport(self, fname, msg, inst_off, 0);
+                }
+            }
+        },
+        else => unreachable,
+    }
 }
 
 fn isPredecessor(func: *const ir.Function, from_block: u32, to_block: u32) bool {
@@ -340,4 +547,194 @@ test "verify phi incoming block must be a predecessor" {
 
 fn memContains(haystack: []const u8, needle: []const u8) bool {
     return std.mem.indexOf(u8, haystack, needle) != null;
+}
+
+test "verify accepts well-typed conversions" {
+    var module = ir.Module.empty;
+    defer module.deinit(std.testing.allocator);
+    var builder = ir.Builder.init(std.testing.allocator, &module);
+    const i32_ty = try builder.addIntType(true, 32);
+    const i64_ty = try builder.addIntType(true, 64);
+    const u64_ty = try builder.addIntType(false, 64);
+    const f32_ty = try builder.addFloatType(.f32);
+    const f64_ty = try builder.addFloatType(.f64);
+    const ptr_ty = try builder.addPointerType(i64_ty);
+
+    const func = try builder.addFunction("conv", i64_ty, 1);
+    builder.setCurrentFunction(func);
+    const entry = try builder.appendBlock();
+    builder.setCurrentBlock(entry);
+    const p = @as(ir.Value, @fromBackingInt(@intCast(0)));
+
+    const widened = try builder.buildSext(i64_ty, try builder.buildTrunc(i32_ty, p));
+    _ = try builder.buildZext(u64_ty, widened);
+    const f = try builder.buildSitofp(f64_ty, widened);
+    _ = try builder.buildFptosi(i64_ty, f);
+    _ = try builder.buildFptrunc(f32_ty, f);
+    _ = try builder.buildFpext(f64_ty, try builder.buildFptrunc(f32_ty, f));
+    _ = try builder.buildIntToPtr(ptr_ty, widened);
+    _ = try builder.buildPtrToInt(i64_ty, try builder.buildIntToPtr(ptr_ty, widened));
+    _ = try builder.buildBitcast(u64_ty, f);
+    _ = try builder.buildRet(widened);
+
+    var verifier = init(std.testing.allocator, &module);
+    defer deinit(&verifier);
+    try std.testing.expectEqual(0, try verifyAll(&verifier));
+}
+
+test "verify rejects sext of a float source" {
+    var module = ir.Module.empty;
+    defer module.deinit(std.testing.allocator);
+    var builder = ir.Builder.init(std.testing.allocator, &module);
+    const i64_ty = try builder.addIntType(true, 64);
+    const f64_ty = try builder.addFloatType(.f64);
+
+    const func = try builder.addFunction("bad_sext", i64_ty, 0);
+    builder.setCurrentFunction(func);
+    const entry = try builder.appendBlock();
+    builder.setCurrentBlock(entry);
+    const f = try builder.buildFloatConst(f64_ty, 1.5);
+    _ = try builder.buildRet(try builder.buildSext(i64_ty, f));
+
+    var verifier = init(std.testing.allocator, &module);
+    defer deinit(&verifier);
+    try std.testing.expectEqual(1, try verifyAll(&verifier));
+    try std.testing.expect(memContains(verifier.reports.items[0].message, "sext requires an integer source"));
+}
+
+test "verify rejects sext to a narrower result" {
+    var module = ir.Module.empty;
+    defer module.deinit(std.testing.allocator);
+    var builder = ir.Builder.init(std.testing.allocator, &module);
+    const i32_ty = try builder.addIntType(true, 32);
+    const i16_ty = try builder.addIntType(true, 16);
+
+    const func = try builder.addFunction("bad_sext_width", i16_ty, 0);
+    builder.setCurrentFunction(func);
+    const entry = try builder.appendBlock();
+    builder.setCurrentBlock(entry);
+    const v = try builder.buildIntConst(i32_ty, 7);
+    _ = try builder.buildRet(try builder.buildSext(i16_ty, v));
+
+    var verifier = init(std.testing.allocator, &module);
+    defer deinit(&verifier);
+    try std.testing.expectEqual(1, try verifyAll(&verifier));
+    try std.testing.expect(memContains(verifier.reports.items[0].message, "at least as wide as its source"));
+}
+
+test "verify rejects trunc to a wider result" {
+    var module = ir.Module.empty;
+    defer module.deinit(std.testing.allocator);
+    var builder = ir.Builder.init(std.testing.allocator, &module);
+    const i32_ty = try builder.addIntType(true, 32);
+    const i64_ty = try builder.addIntType(true, 64);
+
+    const func = try builder.addFunction("bad_trunc", i64_ty, 0);
+    builder.setCurrentFunction(func);
+    const entry = try builder.appendBlock();
+    builder.setCurrentBlock(entry);
+    const v = try builder.buildIntConst(i32_ty, 7);
+    _ = try builder.buildRet(try builder.buildTrunc(i64_ty, v));
+
+    var verifier = init(std.testing.allocator, &module);
+    defer deinit(&verifier);
+    try std.testing.expectEqual(1, try verifyAll(&verifier));
+    try std.testing.expect(memContains(verifier.reports.items[0].message, "trunc result must be no wider"));
+}
+
+test "verify rejects fptosi of an integer source" {
+    var module = ir.Module.empty;
+    defer module.deinit(std.testing.allocator);
+    var builder = ir.Builder.init(std.testing.allocator, &module);
+    const i32_ty = try builder.addIntType(true, 32);
+
+    const func = try builder.addFunction("bad_fptosi", i32_ty, 0);
+    builder.setCurrentFunction(func);
+    const entry = try builder.appendBlock();
+    builder.setCurrentBlock(entry);
+    const v = try builder.buildIntConst(i32_ty, 7);
+    _ = try builder.buildRet(try builder.buildFptosi(i32_ty, v));
+
+    var verifier = init(std.testing.allocator, &module);
+    defer deinit(&verifier);
+    try std.testing.expectEqual(1, try verifyAll(&verifier));
+    try std.testing.expect(memContains(verifier.reports.items[0].message, "fptosi requires a float source"));
+}
+
+test "verify rejects sitofp to an integer result" {
+    var module = ir.Module.empty;
+    defer module.deinit(std.testing.allocator);
+    var builder = ir.Builder.init(std.testing.allocator, &module);
+    const i32_ty = try builder.addIntType(true, 32);
+
+    const func = try builder.addFunction("bad_sitofp", i32_ty, 0);
+    builder.setCurrentFunction(func);
+    const entry = try builder.appendBlock();
+    builder.setCurrentBlock(entry);
+    const v = try builder.buildIntConst(i32_ty, 7);
+    _ = try builder.buildRet(try builder.buildSitofp(i32_ty, v));
+
+    var verifier = init(std.testing.allocator, &module);
+    defer deinit(&verifier);
+    try std.testing.expectEqual(1, try verifyAll(&verifier));
+    try std.testing.expect(memContains(verifier.reports.items[0].message, "sitofp requires a float result type"));
+}
+
+test "verify rejects fpext that narrows" {
+    var module = ir.Module.empty;
+    defer module.deinit(std.testing.allocator);
+    var builder = ir.Builder.init(std.testing.allocator, &module);
+    const f32_ty = try builder.addFloatType(.f32);
+    const f64_ty = try builder.addFloatType(.f64);
+
+    const func = try builder.addFunction("bad_fpext", f32_ty, 0);
+    builder.setCurrentFunction(func);
+    const entry = try builder.appendBlock();
+    builder.setCurrentBlock(entry);
+    const f = try builder.buildFloatConst(f64_ty, 1.5);
+    _ = try builder.buildRet(try builder.buildFpext(f32_ty, f));
+
+    var verifier = init(std.testing.allocator, &module);
+    defer deinit(&verifier);
+    try std.testing.expectEqual(1, try verifyAll(&verifier));
+    try std.testing.expect(memContains(verifier.reports.items[0].message, "fpext result must be at least as wide as its source"));
+}
+
+test "verify rejects ptrtoint of an integer source" {
+    var module = ir.Module.empty;
+    defer module.deinit(std.testing.allocator);
+    var builder = ir.Builder.init(std.testing.allocator, &module);
+    const i64_ty = try builder.addIntType(true, 64);
+
+    const func = try builder.addFunction("bad_ptrtoint", i64_ty, 0);
+    builder.setCurrentFunction(func);
+    const entry = try builder.appendBlock();
+    builder.setCurrentBlock(entry);
+    const v = try builder.buildIntConst(i64_ty, 7);
+    _ = try builder.buildRet(try builder.buildPtrToInt(i64_ty, v));
+
+    var verifier = init(std.testing.allocator, &module);
+    defer deinit(&verifier);
+    try std.testing.expectEqual(1, try verifyAll(&verifier));
+    try std.testing.expect(memContains(verifier.reports.items[0].message, "ptrtoint requires a pointer source"));
+}
+
+test "verify rejects bitcast between different sizes" {
+    var module = ir.Module.empty;
+    defer module.deinit(std.testing.allocator);
+    var builder = ir.Builder.init(std.testing.allocator, &module);
+    const i32_ty = try builder.addIntType(true, 32);
+    const f64_ty = try builder.addFloatType(.f64);
+
+    const func = try builder.addFunction("bad_bitcast", f64_ty, 0);
+    builder.setCurrentFunction(func);
+    const entry = try builder.appendBlock();
+    builder.setCurrentBlock(entry);
+    const v = try builder.buildIntConst(i32_ty, 7);
+    _ = try builder.buildRet(try builder.buildBitcast(f64_ty, v));
+
+    var verifier = init(std.testing.allocator, &module);
+    defer deinit(&verifier);
+    try std.testing.expectEqual(1, try verifyAll(&verifier));
+    try std.testing.expect(memContains(verifier.reports.items[0].message, "bitcast requires source and result of the same byte size"));
 }

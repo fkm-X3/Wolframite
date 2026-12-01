@@ -32,6 +32,10 @@ pub const Simulator = struct {
     block_pcs: []usize,
     /// Number of instructions per block.
     block_counts: []u32,
+    /// Per-slot result type (TypeIdx backing value), for conversions that need
+    /// the source width. Slots the simulator cannot type (parameters) hold
+    /// `std.math.maxInt(u32)`.
+    value_types: []u32,
 
     /// Return value of the last executed function (i64 bits).
     retval: i64,
@@ -63,12 +67,14 @@ pub const Simulator = struct {
             .prev_block = 0,
             .block_pcs = undefined,
             .block_counts = undefined,
+            .value_types = undefined,
             .retval = 0,
             .halted = false,
             .trace = null,
             .call_stack = .empty,
         };
         sim.buildBlockMap(func_idx);
+        sim.buildValueTypeMap(func_idx);
         return sim;
     }
 
@@ -78,6 +84,7 @@ pub const Simulator = struct {
         self.call_stack.deinit(self.gpa);
         self.gpa.free(self.block_pcs);
         self.gpa.free(self.block_counts);
+        self.gpa.free(self.value_types);
     }
 
     pub fn setTrace(self: *Simulator, w: *std.Io.Writer) void {
@@ -101,6 +108,29 @@ pub const Simulator = struct {
             self.block_counts[i] = block.inst_count;
             pc += @intCast(block.inst_count);
         }
+    }
+
+    /// Build the slot → type map for the current function: instruction
+    /// results record their instruction's `type_idx`; parameters are unknown
+    /// (`maxInt`), since the IR does not carry per-parameter types.
+    fn buildValueTypeMap(self: *Simulator, func_idx: usize) void {
+        const func = &self.module.functions.items[func_idx];
+        const total = func.instructions.items.len + @as(usize, @intCast(func.param_count));
+        self.value_types = self.gpa.alloc(u32, total) catch unreachable;
+        @memset(self.value_types, std.math.maxInt(u32));
+        for (func.instructions.items, 0..) |inst, i| {
+            if (inst.producesValue()) {
+                self.value_types[func.param_count + i] = @backingInt(inst.type_idx);
+            }
+        }
+    }
+
+    /// The type of the value in `slot`, or null when unknown (parameter).
+    fn typeOfSlot(self: *Simulator, slot: u32) ?ir.TypeIdx {
+        if (slot >= self.value_types.len) return null;
+        const backing = self.value_types[slot];
+        if (backing == std.math.maxInt(u32)) return null;
+        return @fromBackingInt(backing);
     }
 
     // ============================================================================
@@ -432,6 +462,11 @@ pub const Simulator = struct {
                 try self.writeSlot(result_slot, @intCast(fidx));
                 self.traceInst("func_addr", result_slot, @intCast(fidx));
             },
+            .sext, .zext, .trunc, .fptosi, .sitofp, .fptrunc, .fpext, .inttoptr, .ptrtoint, .bitcast => |op| {
+                const res = try self.evalConversion(op, ops[0], inst.type_idx);
+                try self.writeSlot(result_slot, res);
+                self.traceInst(@tagName(op), result_slot, res);
+            },
             .phi => {
                 var found: ?i64 = null;
                 var i: usize = 0;
@@ -491,6 +526,107 @@ pub const Simulator = struct {
     }
 
     // ============================================================================
+    // Conversion semantics
+    // ============================================================================
+
+    /// Evaluate a conversion instruction on the source slot's raw 64-bit
+    /// contents, mirroring `codegen.zig`'s machine-code semantics: slots hold
+    /// values extended to 64 bits (narrow ints sign/zero-extended per their
+    /// type), so extensions take the low source bits and re-extend, and
+    /// slot-level reinterpretations (`inttoptr`, `ptrtoint`, `bitcast`) copy
+    /// the raw bits.
+    ///
+    /// Parameters have no recorded type in the IR; conversions on them treat
+    /// the source as a full 64-bit value (identity for sext, since sim callers
+    /// seed slots with already-extended values).
+    fn evalConversion(self: *Simulator, op: ir.Opcode, src_slot: u32, dst_type_idx: ir.TypeIdx) !i64 {
+        const raw = try self.readSlot(src_slot);
+        const raw_u: u64 = @bitCast(raw);
+        const dst_ty = self.module.getIrType(dst_type_idx);
+        const src_ty: ?ir.IrType = if (self.typeOfSlot(src_slot)) |t| self.module.getIrType(t) else null;
+
+        switch (op) {
+            .sext => {
+                const bits: u16 = if (src_ty) |s| switch (s) {
+                    .int => |it| it.bits,
+                    else => 64,
+                } else 64;
+                return signExtendBits(raw_u, bits);
+            },
+            .zext => {
+                const bits: u16 = if (src_ty) |s| switch (s) {
+                    .int => |it| it.bits,
+                    else => 64,
+                } else 64;
+                if (bits >= 64) return raw;
+                const shift: u6 = @intCast(bits);
+                const mask: u64 = (@as(u64, 1) << shift) - 1;
+                return @bitCast(raw_u & mask);
+            },
+            .trunc => {
+                // Truncate to the destination width, then re-extend to 64
+                // bits in the destination's signedness, so subsequent
+                // full-width ops on the slot behave like the machine code.
+                const dst_int = switch (dst_ty) {
+                    .int => |it| it,
+                    else => return raw,
+                };
+                if (dst_int.bits >= 64) return raw;
+                const shift: u6 = @intCast(dst_int.bits);
+                const mask: u64 = (@as(u64, 1) << shift) - 1;
+                const low = raw_u & mask;
+                if (dst_int.signed) {
+                    return signExtendBits(low, dst_int.bits);
+                }
+                return @bitCast(low);
+            },
+            .fptosi => {
+                const f: f64 = @bitCast(raw);
+                // Emulate x86 cvttsd2si: NaN and out-of-range inputs yield
+                // the "integer indefinite" value 0x8000000000000000.
+                const indefinite: u64 = @as(u64, 1) << 63;
+                if (std.math.isNan(f)) return @bitCast(indefinite);
+                if (f >= 9223372036854775808.0 or f < -9223372036854775808.0) {
+                    return @bitCast(indefinite);
+                }
+                const t: i64 = @intFromFloat(f); // truncates toward zero
+                return t;
+            },
+            .sitofp => {
+                const f: f64 = @floatFromInt(raw);
+                return @bitCast(f);
+            },
+            .fptrunc => {
+                const f: f64 = @bitCast(raw);
+                const dst_bits: u16 = switch (dst_ty) {
+                    .float => |ft| @backingInt(ft),
+                    else => 64,
+                };
+                return switch (dst_bits) {
+                    16 => @bitCast(@as(f64, @as(f16, @floatCast(f)))),
+                    32 => @bitCast(@as(f64, @as(f32, @floatCast(f)))),
+                    else => raw,
+                };
+            },
+            .fpext => {
+                const f: f64 = @bitCast(raw);
+                const src_bits: u16 = if (src_ty) |s| switch (s) {
+                    .float => |ft| @backingInt(ft),
+                    else => 64,
+                } else 64;
+                return switch (src_bits) {
+                    16 => @bitCast(@as(f64, @as(f16, @floatCast(f)))),
+                    32 => @bitCast(@as(f64, @as(f32, @floatCast(f)))),
+                    else => raw,
+                };
+            },
+            // Slot-level reinterpretations: copy the 8-byte slot as-is.
+            .inttoptr, .ptrtoint, .bitcast => return raw,
+            else => return error.UnsupportedOpcode,
+        }
+    }
+
+    // ============================================================================
     // Convenience
     // ============================================================================
 
@@ -544,6 +680,14 @@ pub const RunResult = struct {
 };
 
 pub const PcAction = enum { advance, set };
+
+/// Take the low `bits` bits of `raw_u` and sign-extend them to 64 bits.
+fn signExtendBits(raw_u: u64, bits: u16) i64 {
+    if (bits == 0 or bits >= 64) return @bitCast(raw_u);
+    const shift: u6 = @intCast(64 - bits);
+    const widened: u64 = @bitCast(@as(i64, @bitCast(raw_u << shift)) >> shift);
+    return @bitCast(widened);
+}
 
 test "sim executes add of two params" {
     var module = ir.Module.empty;
@@ -672,4 +816,197 @@ test "sim executes function call" {
     try sim.writeSlot(0, 5);
     try sim.run();
     try std.testing.expectEqual(6, sim.retval);
+}
+
+test "sim evaluates integer conversions" {
+    var module = ir.Module.empty;
+    defer module.deinit(std.testing.allocator);
+    var builder = ir.Builder.init(std.testing.allocator, &module);
+    const i32_ty = try builder.addIntType(true, 32);
+    const i64_ty = try builder.addIntType(true, 64);
+
+    // sext/zext read an i32-typed instruction result; trunc re-extends in the
+    // destination's signedness.
+    const func = try builder.addFunction("conv", i64_ty, 1);
+    builder.setCurrentFunction(func);
+    const entry = try builder.appendBlock();
+    builder.setCurrentBlock(entry);
+    const p = @as(ir.Value, @fromBackingInt(@intCast(0)));
+
+    const narrow = try builder.buildTrunc(i32_ty, p); // i64 -> i32
+    _ = try builder.buildRet(try builder.buildSext(i64_ty, narrow));
+
+    // p = 0x0000_0007_FFFF_FFF8: trunc to i32 keeps 0xFFFF_FFF8 (sign-extended
+    // slot), sext re-extends the low 32 bits -> -8.
+    {
+        var sim = try Simulator.init(std.testing.allocator, &module, @backingInt(func));
+        defer sim.deinit();
+        try sim.writeSlot(0, 0x0000_0007_FFFF_FFF8);
+        try sim.run();
+        try std.testing.expectEqual(@as(i64, -8), sim.retval);
+    }
+
+    // Zero-extend: zext u32 <- i32(-1) = 0x0000_0000_FFFF_FFFF.
+    {
+        var module2 = ir.Module.empty;
+        defer module2.deinit(std.testing.allocator);
+        var builder2 = ir.Builder.init(std.testing.allocator, &module2);
+        const i64_ty2 = try builder2.addIntType(true, 64);
+        const u32_ty2 = try builder2.addIntType(false, 32);
+        const u64_ty2 = try builder2.addIntType(false, 64);
+        const func2 = try builder2.addFunction("zext_fn", u64_ty2, 1);
+        builder2.setCurrentFunction(func2);
+        const entry2 = try builder2.appendBlock();
+        builder2.setCurrentBlock(entry2);
+        const neg = try builder2.buildIntConst(i64_ty2, -1);
+        const as_u32 = try builder2.buildTrunc(u32_ty2, neg);
+        _ = try builder2.buildRet(try builder2.buildZext(u64_ty2, as_u32));
+
+        var sim = try Simulator.init(std.testing.allocator, &module2, @backingInt(func2));
+        defer sim.deinit();
+        try sim.run();
+        try std.testing.expectEqual(@as(i64, 0x0000_0000_FFFF_FFFF), sim.retval);
+    }
+
+    // Trunc to i8 with signed destination: 0x1FF -> low 8 bits 0xFF -> -1.
+    {
+        var module3 = ir.Module.empty;
+        defer module3.deinit(std.testing.allocator);
+        var builder3 = ir.Builder.init(std.testing.allocator, &module3);
+        const i64_ty3 = try builder3.addIntType(true, 64);
+        const i8_ty3 = try builder3.addIntType(true, 8);
+        const func3 = try builder3.addFunction("trunc_i8", i64_ty3, 1);
+        builder3.setCurrentFunction(func3);
+        const entry3 = try builder3.appendBlock();
+        builder3.setCurrentBlock(entry3);
+        const big = try builder3.buildIntConst(i64_ty3, 0x1FF);
+        const as_i8 = try builder3.buildTrunc(i8_ty3, big);
+        _ = try builder3.buildRet(try builder3.buildSext(i64_ty3, as_i8));
+
+        var sim = try Simulator.init(std.testing.allocator, &module3, @backingInt(func3));
+        defer sim.deinit();
+        try sim.run();
+        try std.testing.expectEqual(@as(i64, -1), sim.retval);
+    }
+}
+
+test "sim evaluates float-int conversions" {
+    var module = ir.Module.empty;
+    defer module.deinit(std.testing.allocator);
+    var builder = ir.Builder.init(std.testing.allocator, &module);
+    const i64_ty = try builder.addIntType(true, 64);
+    const f64_ty = try builder.addFloatType(.f64);
+
+    // fptosi truncates toward zero: 3.7 -> 3, -3.7 -> -3.
+    {
+        const func = try builder.addFunction("f2i", i64_ty, 0);
+        builder.setCurrentFunction(func);
+        const entry = try builder.appendBlock();
+        builder.setCurrentBlock(entry);
+        const f = try builder.buildFloatConst(f64_ty, 3.7);
+        _ = try builder.buildRet(try builder.buildFptosi(i64_ty, f));
+
+        var sim = try Simulator.init(std.testing.allocator, &module, @backingInt(func));
+        defer sim.deinit();
+        try sim.run();
+        try std.testing.expectEqual(@as(i64, 3), sim.retval);
+    }
+    {
+        const func = try builder.addFunction("f2i_neg", i64_ty, 0);
+        builder.setCurrentFunction(func);
+        const entry = try builder.appendBlock();
+        builder.setCurrentBlock(entry);
+        const f = try builder.buildFloatConst(f64_ty, -3.7);
+        _ = try builder.buildRet(try builder.buildFptosi(i64_ty, f));
+
+        var sim = try Simulator.init(std.testing.allocator, &module, @backingInt(func));
+        defer sim.deinit();
+        try sim.run();
+        try std.testing.expectEqual(@as(i64, -3), sim.retval);
+    }
+
+    // sitofp: -7 -> -7.0 (bit-compared through the slot).
+    {
+        const func = try builder.addFunction("i2f", f64_ty, 0);
+        builder.setCurrentFunction(func);
+        const entry = try builder.appendBlock();
+        builder.setCurrentBlock(entry);
+        const v = try builder.buildIntConst(i64_ty, -7);
+        const f = try builder.buildSitofp(f64_ty, v);
+        const back = try builder.buildFptosi(i64_ty, f);
+        _ = try builder.buildRet(back);
+
+        var sim = try Simulator.init(std.testing.allocator, &module, @backingInt(func));
+        defer sim.deinit();
+        try sim.run();
+        try std.testing.expectEqual(@as(i64, -7), sim.retval);
+    }
+}
+
+test "sim evaluates fptrunc, fpext, and bitcast" {
+    var module = ir.Module.empty;
+    defer module.deinit(std.testing.allocator);
+    var builder = ir.Builder.init(std.testing.allocator, &module);
+    const i64_ty = try builder.addIntType(true, 64);
+    const f32_ty = try builder.addFloatType(.f32);
+    const f64_ty = try builder.addFloatType(.f64);
+
+    // f64 1.5 -> f32 -> f64 -> fptosi = 1.
+    const func = try builder.addFunction("float_roundtrip", i64_ty, 0);
+    builder.setCurrentFunction(func);
+    const entry = try builder.appendBlock();
+    builder.setCurrentBlock(entry);
+    const f = try builder.buildFloatConst(f64_ty, 1.5);
+    const f32v = try builder.buildFptrunc(f32_ty, f);
+    const f64v = try builder.buildFpext(f64_ty, f32v);
+    _ = try builder.buildRet(try builder.buildFptosi(i64_ty, f64v));
+
+    var sim = try Simulator.init(std.testing.allocator, &module, @backingInt(func));
+    defer sim.deinit();
+    try sim.run();
+    try std.testing.expectEqual(@as(i64, 1), sim.retval);
+
+    // bitcast f64 -> u64 copies the raw slot bits; bitcast back restores.
+    {
+        var module2 = ir.Module.empty;
+        defer module2.deinit(std.testing.allocator);
+        var builder2 = ir.Builder.init(std.testing.allocator, &module2);
+        const i64_ty2 = try builder2.addIntType(true, 64);
+        const u64_ty2 = try builder2.addIntType(false, 64);
+        const f64_ty2 = try builder2.addFloatType(.f64);
+        const func2 = try builder2.addFunction("bit_roundtrip", f64_ty2, 0);
+        builder2.setCurrentFunction(func2);
+        const entry2 = try builder2.appendBlock();
+        builder2.setCurrentBlock(entry2);
+        const f2 = try builder2.buildFloatConst(f64_ty2, -2.75);
+        const as_u = try builder2.buildBitcast(u64_ty2, f2);
+        _ = try builder2.buildRet(try builder2.buildBitcast(f64_ty2, as_u));
+
+        var sim2 = try Simulator.init(std.testing.allocator, &module2, @backingInt(func2));
+        defer sim2.deinit();
+        try sim2.run();
+        try std.testing.expectEqual(@as(f64, -2.75), @as(f64, @bitCast(sim2.retval)));
+        _ = i64_ty2;
+    }
+}
+
+test "sim evaluates inttoptr and ptrtoint as identity" {
+    var module = ir.Module.empty;
+    defer module.deinit(std.testing.allocator);
+    var builder = ir.Builder.init(std.testing.allocator, &module);
+    const i64_ty = try builder.addIntType(true, 64);
+    const ptr_ty = try builder.addPointerType(i64_ty);
+
+    const func = try builder.addFunction("ptr_roundtrip", i64_ty, 0);
+    builder.setCurrentFunction(func);
+    const entry = try builder.appendBlock();
+    builder.setCurrentBlock(entry);
+    const v = try builder.buildIntConst(i64_ty, 0xDEAD_BEEF);
+    const p = try builder.buildIntToPtr(ptr_ty, v);
+    _ = try builder.buildRet(try builder.buildPtrToInt(i64_ty, p));
+
+    var sim = try Simulator.init(std.testing.allocator, &module, @backingInt(func));
+    defer sim.deinit();
+    try sim.run();
+    try std.testing.expectEqual(@as(i64, 0xDEAD_BEEF), sim.retval);
 }

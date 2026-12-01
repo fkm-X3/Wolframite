@@ -964,6 +964,266 @@ pub const CodeGen = struct {
             .phi => {
                 try self.o8(0x90); // nop placeholder
             },
+            .sext, .zext, .trunc, .fptosi, .sitofp, .fptrunc, .fpext, .inttoptr, .ptrtoint, .bitcast => |op| {
+                const r = try self.valueOffsetOf(value_idx);
+                const a = try self.valueOff(ops[0]);
+                try self.emitConversionObject(func, op, ops[0], inst.type_idx, a, r);
+            },
+            else => return error.UnsupportedOpcode,
+        }
+    }
+
+    /// The type recorded for the instruction defining `value`, or null when
+    /// unknown (parameters carry no type in the IR; out-of-range values are
+    /// treated the same way).
+    fn sourceTypeOf(self: *@This(), func: *const ir.Function, value: u32) ?ir.TypeIdx {
+        if (value < self.param_count) return null;
+        const inst_idx = value - self.param_count;
+        if (inst_idx >= func.instructions.items.len) return null;
+        return func.instructions.items[inst_idx].type_idx;
+    }
+
+    fn loadRaxFromFrame(self: *@This(), off: i32) !void {
+        // mov rax, [rbp + off]
+        try self.o8(0x48);
+        try self.o8(0x8b);
+        try self.o8(0x85);
+        try self.emitI32(off);
+    }
+
+    fn storeRaxToFrame(self: *@This(), off: i32) !void {
+        // mov [rbp + off], rax
+        try self.o8(0x48);
+        try self.o8(0x89);
+        try self.o8(0x85);
+        try self.emitI32(off);
+    }
+
+    fn loadXmm0FromFrame(self: *@This(), prefix: u8, off: i32) !void {
+        // movsd/movss xmm0, [rbp + off]
+        try self.o8(prefix);
+        try self.o8(0x0f);
+        try self.o8(0x10);
+        try self.o8(0x85);
+        try self.emitI32(off);
+    }
+
+    fn storeXmm0ToFrame(self: *@This(), prefix: u8, off: i32) !void {
+        // movsd/movss [rbp + off], xmm0
+        try self.o8(prefix);
+        try self.o8(0x0f);
+        try self.o8(0x11);
+        try self.o8(0x85);
+        try self.emitI32(off);
+    }
+
+    /// SSE prefix for a scalar float type: f64 = F2 (repne), f32 = F3 (rep).
+    fn floatPrefix(self: *@This(), type_idx: ir.TypeIdx) !u8 {
+        return switch (self.module.getIrType(type_idx)) {
+            .float => |f| switch (f) {
+                .f64 => @as(u8, 0xf2),
+                .f32 => @as(u8, 0xf3),
+                else => error.UnsupportedFloatType,
+            },
+            else => error.UnsupportedFloatType,
+        };
+    }
+
+    /// Source width in bits for an integer conversion operand; unknown types
+    /// (parameters) are treated as full 64-bit values, matching the slot
+    /// model (narrow ints live extended to 64 bits per their signedness).
+    fn sourceIntBits(self: *@This(), src_type: ?ir.TypeIdx) u16 {
+        const t = src_type orelse return 64;
+        return switch (self.module.getIrType(t)) {
+            .int => |it| it.bits,
+            else => 64,
+        };
+    }
+
+    /// Emit a conversion instruction: load the source into rax or xmm0,
+    /// apply the conversion, and store to the result slot. Mirrors the
+    /// simulator's semantics: extensions take the low source bits and
+    /// re-extend, truncations re-extend in the destination's signedness, and
+    /// the slot-level reinterpretations (`inttoptr`, `ptrtoint`, `bitcast`)
+    /// copy the raw 64 bits.
+    fn emitConversionObject(
+        self: *@This(),
+        func: *const ir.Function,
+        op: ir.Opcode,
+        src_value: u32,
+        dst_type_idx: ir.TypeIdx,
+        src_off: i32,
+        res_off: i32,
+    ) !void {
+        switch (op) {
+            .sext, .zext => {
+                try self.loadRaxFromFrame(src_off);
+                const src_bits = self.sourceIntBits(self.sourceTypeOf(func, src_value));
+                if (op == .sext) {
+                    switch (src_bits) {
+                        8 => {
+                            // movsx rax, al
+                            try self.o8(0x48);
+                            try self.o8(0x0f);
+                            try self.o8(0xbe);
+                            try self.o8(0xc0);
+                        },
+                        16 => {
+                            // movsx rax, ax
+                            try self.o8(0x48);
+                            try self.o8(0x0f);
+                            try self.o8(0xbf);
+                            try self.o8(0xc0);
+                        },
+                        32 => {
+                            // movsxd rax, eax
+                            try self.o8(0x48);
+                            try self.o8(0x63);
+                            try self.o8(0xc0);
+                        },
+                        else => {
+                            // mov rax, rax (already sign-extended in the slot)
+                            try self.o8(0x48);
+                            try self.o8(0x89);
+                            try self.o8(0xc0);
+                        },
+                    }
+                } else {
+                    switch (src_bits) {
+                        8 => {
+                            // movzx rax, al
+                            try self.o8(0x48);
+                            try self.o8(0x0f);
+                            try self.o8(0xb6);
+                            try self.o8(0xc0);
+                        },
+                        16 => {
+                            // movzx rax, ax
+                            try self.o8(0x48);
+                            try self.o8(0x0f);
+                            try self.o8(0xb7);
+                            try self.o8(0xc0);
+                        },
+                        32 => {
+                            // mov eax, eax (zeroes the upper half)
+                            try self.o8(0x89);
+                            try self.o8(0xc0);
+                        },
+                        else => {}, // 64-bit: already zero-extended in the slot
+                    }
+                }
+                try self.storeRaxToFrame(res_off);
+            },
+            .trunc => {
+                try self.loadRaxFromFrame(src_off);
+                switch (self.module.getIrType(dst_type_idx)) {
+                    .int => |dst| {
+                        if (dst.bits < 64) {
+                            if (dst.signed) {
+                                // movsx rax, r/m8/16 or movsxd rax, eax:
+                                // take the low bits and sign-extend.
+                                switch (dst.bits) {
+                                    8 => {
+                                        try self.o8(0x48);
+                                        try self.o8(0x0f);
+                                        try self.o8(0xbe);
+                                        try self.o8(0xc0);
+                                    },
+                                    16 => {
+                                        try self.o8(0x48);
+                                        try self.o8(0x0f);
+                                        try self.o8(0xbf);
+                                        try self.o8(0xc0);
+                                    },
+                                    32 => {
+                                        try self.o8(0x48);
+                                        try self.o8(0x63);
+                                        try self.o8(0xc0);
+                                    },
+                                    else => return error.UnsupportedIntWidth,
+                                }
+                            } else {
+                                // movzx rax, r/m8/16 or mov eax, eax:
+                                // take the low bits and zero-extend.
+                                switch (dst.bits) {
+                                    8 => {
+                                        try self.o8(0x48);
+                                        try self.o8(0x0f);
+                                        try self.o8(0xb6);
+                                        try self.o8(0xc0);
+                                    },
+                                    16 => {
+                                        try self.o8(0x48);
+                                        try self.o8(0x0f);
+                                        try self.o8(0xb7);
+                                        try self.o8(0xc0);
+                                    },
+                                    32 => {
+                                        try self.o8(0x89);
+                                        try self.o8(0xc0);
+                                    },
+                                    else => return error.UnsupportedIntWidth,
+                                }
+                            }
+                        }
+                        // 64-bit destination: the slot already holds the value.
+                    },
+                    else => return error.UnsupportedConversion,
+                }
+                try self.storeRaxToFrame(res_off);
+            },
+            .fptosi => {
+                const src_type = self.sourceTypeOf(func, src_value) orelse return error.UnsupportedConversion;
+                const prefix = try self.floatPrefix(src_type);
+                try self.loadXmm0FromFrame(prefix, src_off);
+                // cvttsd2si/cvttss2si rax, xmm0 (truncate toward zero)
+                try self.o8(prefix);
+                try self.o8(0x48);
+                try self.o8(0x0f);
+                try self.o8(0x2c);
+                try self.o8(0xc0);
+                try self.storeRaxToFrame(res_off);
+            },
+            .sitofp => {
+                const prefix = try self.floatPrefix(dst_type_idx);
+                // cvtsi2sd/cvtsi2ss xmm0, qword [rbp + src]
+                try self.o8(prefix);
+                try self.o8(0x48);
+                try self.o8(0x0f);
+                try self.o8(0x2a);
+                try self.o8(0x85);
+                try self.emitI32(src_off);
+                try self.storeXmm0ToFrame(prefix, res_off);
+            },
+            .fptrunc, .fpext => {
+                const src_type = self.sourceTypeOf(func, src_value) orelse return error.UnsupportedConversion;
+                const src_prefix = try self.floatPrefix(src_type);
+                const dst_prefix = try self.floatPrefix(dst_type_idx);
+                const src_bits: u16 = switch (self.module.getIrType(src_type)) {
+                    .float => |ft| @backingInt(ft),
+                    else => 64,
+                };
+                const dst_bits: u16 = switch (self.module.getIrType(dst_type_idx)) {
+                    .float => |ft| @backingInt(ft),
+                    else => 64,
+                };
+                try self.loadXmm0FromFrame(src_prefix, src_off);
+                if (src_bits != dst_bits) {
+                    // cvtsd2ss (f64 -> f32) / cvtss2sd (f32 -> f64): the
+                    // prefix follows the source type. Equal widths are a
+                    // slot-level no-op (rounding already matches).
+                    try self.o8(src_prefix);
+                    try self.o8(0x0f);
+                    try self.o8(0x5a);
+                    try self.o8(0xc0);
+                }
+                try self.storeXmm0ToFrame(dst_prefix, res_off);
+            },
+            // Slot-level reinterpretations: copy the raw 64 bits.
+            .inttoptr, .ptrtoint, .bitcast => {
+                try self.loadRaxFromFrame(src_off);
+                try self.storeRaxToFrame(res_off);
+            },
             else => return error.UnsupportedOpcode,
         }
     }
@@ -1842,4 +2102,100 @@ fn readU64(bytes: []const u8, off: usize) u64 {
 
 fn readI64(bytes: []const u8, off: usize) i64 {
     return @bitCast(readU64(bytes, off));
+}
+
+test "object emission: integer conversions emit movsx/movzx/movsxd (ELF64)" {
+    var module = ir.Module.empty;
+    defer module.deinit(std.testing.allocator);
+    var builder = ir.Builder.init(std.testing.allocator, &module);
+    const i8_ty = try builder.addIntType(true, 8);
+    const i32_ty = try builder.addIntType(true, 32);
+    const i64_ty = try builder.addIntType(true, 64);
+    const u16_ty = try builder.addIntType(false, 16);
+    const u32_ty = try builder.addIntType(false, 32);
+    const u64_ty = try builder.addIntType(false, 64);
+    const f64_ty = try builder.addFloatType(.f64);
+    const ptr_ty = try builder.addPointerType(i64_ty);
+
+    const func = try builder.addFunction("conv", i64_ty, 0);
+    builder.setCurrentFunction(func);
+    const entry = try builder.appendBlock();
+    builder.setCurrentBlock(entry);
+
+    // All conversions consume instruction-defined sources so codegen knows
+    // the source width.
+    const big = try builder.buildIntConst(i64_ty, 0x1234_5678_9ABC_DEF0);
+    const a = try builder.buildTrunc(i8_ty, big); // movsx rax, al
+    const b = try builder.buildTrunc(u16_ty, big); // movzx rax, ax
+    _ = try builder.buildSext(i64_ty, b); // movsx rax, ax
+    _ = try builder.buildZext(u64_ty, a); // movzx rax, al
+    _ = try builder.buildTrunc(i32_ty, big); // movsxd rax, eax
+    _ = try builder.buildTrunc(u32_ty, big); // mov eax, eax
+    const p = try builder.buildIntToPtr(ptr_ty, big); // raw slot copy
+    _ = try builder.buildPtrToInt(i64_ty, p); // raw slot copy
+    _ = try builder.buildBitcast(f64_ty, big); // raw slot copy
+    _ = try builder.buildRet(big);
+
+    var cg = CodeGen.init(std.testing.allocator, &module);
+    defer cg.deinit();
+    const input = try cg.emitObjectModule();
+    const text = input.text;
+
+    // movsx rax, al (trunc to i8)
+    try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0x48, 0x0f, 0xbe, 0xc0 }) != null);
+    // movzx rax, ax (trunc to u16)
+    try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0x48, 0x0f, 0xb7, 0xc0 }) != null);
+    // movsx rax, ax (sext i16 -> i64)
+    try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0x48, 0x0f, 0xbf, 0xc0 }) != null);
+    // movzx rax, al (zext u8 -> u64)
+    try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0x48, 0x0f, 0xb6, 0xc0 }) != null);
+    // movsxd rax, eax (trunc to i32, signed)
+    try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0x48, 0x63, 0xc0 }) != null);
+}
+
+test "object emission: float conversions emit cvt instructions (ELF64)" {
+    var module = ir.Module.empty;
+    defer module.deinit(std.testing.allocator);
+    var builder = ir.Builder.init(std.testing.allocator, &module);
+    const i64_ty = try builder.addIntType(true, 64);
+    const f32_ty = try builder.addFloatType(.f32);
+    const f64_ty = try builder.addFloatType(.f64);
+
+    const func = try builder.addFunction("fconv", i64_ty, 0);
+    builder.setCurrentFunction(func);
+    const entry = try builder.appendBlock();
+    builder.setCurrentBlock(entry);
+
+    const iv = try builder.buildIntConst(i64_ty, 42);
+    _ = try builder.buildSitofp(f64_ty, iv); // cvtsi2sd xmm0, qword [rbp+d]
+    _ = try builder.buildSitofp(f32_ty, iv); // cvtsi2ss xmm0, qword [rbp+d]
+    const f = try builder.buildFloatConst(f64_ty, 1.5);
+    _ = try builder.buildFptosi(i64_ty, f); // cvttsd2si rax, xmm0
+    const f32v = try builder.buildFptrunc(f32_ty, f); // movsd load; cvtsd2ss; movss store
+    _ = try builder.buildFpext(f64_ty, f32v); // movss load; cvtss2sd; movsd store
+    _ = try builder.buildFptosi(i64_ty, f32v); // cvttss2si rax, xmm0
+    _ = try builder.buildRet(iv);
+
+    var cg = CodeGen.init(std.testing.allocator, &module);
+    defer cg.deinit();
+    const input = try cg.emitObjectModule();
+    const text = input.text;
+
+    // cvtsi2sd xmm0, qword [rbp+disp32]
+    try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0xf2, 0x48, 0x0f, 0x2a, 0x85 }) != null);
+    // cvtsi2ss xmm0, qword [rbp+disp32]
+    try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0xf3, 0x48, 0x0f, 0x2a, 0x85 }) != null);
+    // cvttsd2si rax, xmm0
+    try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0xf2, 0x48, 0x0f, 0x2c, 0xc0 }) != null);
+    // cvttss2si rax, xmm0
+    try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0xf3, 0x48, 0x0f, 0x2c, 0xc0 }) != null);
+    // movsd xmm0, [rbp+disp32] / movss xmm0, [rbp+disp32]
+    try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0xf2, 0x0f, 0x10, 0x85 }) != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0xf3, 0x0f, 0x10, 0x85 }) != null);
+    // cvtsd2ss xmm0, xmm0 / cvtss2sd xmm0, xmm0
+    try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0xf2, 0x0f, 0x5a, 0xc0 }) != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0xf3, 0x0f, 0x5a, 0xc0 }) != null);
+    // movss [rbp+disp32], xmm0 / movsd [rbp+disp32], xmm0
+    try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0xf3, 0x0f, 0x11, 0x85 }) != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0xf2, 0x0f, 0x11, 0x85 }) != null);
 }

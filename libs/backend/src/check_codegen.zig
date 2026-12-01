@@ -20,6 +20,10 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ferro_types = @import("ferro_types.zig");
+const ferro = @import("ferro.zig");
+const ir = @import("ir.zig");
+const codegen = @import("codegen.zig");
+const obj_elf = @import("obj_elf.zig");
 const Object = ferro_types.Object;
 const Symbol = ferro_types.Symbol;
 const Section = ferro_types.Section;
@@ -220,9 +224,15 @@ pub fn decodeInstruction(bytes: []const u8) !DecodedInstruction {
     var disp_off: u8 = 0;
     var imm_off: u8 = 0;
 
+    // --- Legacy prefixes (SSE scalar floats: repne 0xF2 / rep 0xF3, operand
+    // size 0x66). These precede an optional REX prefix. ---
+    while (i < bytes.len and (bytes[i] == 0xF2 or bytes[i] == 0xF3 or bytes[i] == 0x66)) {
+        i += 1;
+    }
+
     // --- REX prefix ---
-    if (bytes[0] & 0xF0 == 0x40) {
-        rex = bytes[0];
+    if (i < bytes.len and bytes[i] & 0xF0 == 0x40) {
+        rex = bytes[i];
         has_rex = true;
         i += 1;
         if (i >= bytes.len) return error.TruncatedInstruction;
@@ -250,6 +260,15 @@ pub fn decodeInstruction(bytes: []const u8) !DecodedInstruction {
     const needs_modrm = switch (opcode2) {
         // 0x0F group
         0xB6 => true, // movzx
+        0xB7 => true, // movzx r64, r/m16
+        0xBE => true, // movsx r64, r/m8
+        0xBF => true, // movsx r64, r/m16
+        0x10, 0x11 => true, // movups/movsd/movss r/m <-> xmm
+        0x2A => true, // cvtsi2sd/cvtsi2ss xmm, r/m
+        0x2C => true, // cvttsd2si/cvttss2si r, xmm
+        0x2D => true, // cvtsd2si/cvtss2si r, xmm
+        0x5A => true, // cvtsd2ss/cvtss2sd xmm, xmm
+        0x6E, 0x7E => true, // movd/movq xmm <-> r/m
         0x40...0x4F => true, // cmovcc
         0x90...0x9F => true, // setcc / cmov
         else => switch (opcode) {
@@ -258,6 +277,8 @@ pub fn decodeInstruction(bytes: []const u8) !DecodedInstruction {
             0x8D => true, // lea
             0x03, 0x2B, 0x23, 0x0B, 0x31 => true, // add/sub/and/or/xor r/m32 -> r32
             0x3B => true, // cmp
+            0x63 => true, // movsxd r64, r/m32
+            0x81 => true, // group ops with imm32 (sub rsp, imm32 in prologues)
             0xF7 => true, // idiv/div r/m32
             0x83 => true, // cmp rax, imm8
             0x85 => true, // test (not emitted)
@@ -350,6 +371,7 @@ pub fn decodeInstruction(bytes: []const u8) !DecodedInstruction {
             0xE9 => true, // jmp rel32
             0xEB => true, // jmp rel8
             0x74 => true, // je rel8
+            0x81 => true, // group ops with imm32
             0x83 => true, // cmp rax, imm8
             0xB8 => true, // mov rax, imm64
             else => false,
@@ -358,7 +380,7 @@ pub fn decodeInstruction(bytes: []const u8) !DecodedInstruction {
     if (needs_imm) {
         const imm_size: u8 = switch (opcode) {
             0xB8 => 8,
-            0xE8, 0xE9 => 4,
+            0xE8, 0xE9, 0x81 => 4,
             0xEB, 0x74, 0x83 => 1,
             else => 4,
         };
@@ -644,4 +666,78 @@ test "check_codegen: SIB index == none with rsp base is accepted" {
     var report = try checkObject(gpa, &obj);
     defer report.deinit(gpa);
     try std.testing.expectEqual(0, report.violations.items.len);
+}
+
+// Golden test: IR -> machine code for the conversion opcodes. Builds a module
+// exercising every conversion, emits an ELF64 object, reads it back through
+// the object reader, and validates that the whole .text stream decodes and
+// obeys the encoding rules (no violations) while carrying the expected
+// movsx/movzx/movsxd/cvt encodings.
+test "check_codegen: conversion opcodes emit decodable machine code (ELF64)" {
+    const gpa = std.testing.allocator;
+
+    var module = ir.Module.empty;
+    defer module.deinit(gpa);
+    var builder = ir.Builder.init(gpa, &module);
+    const i8_ty = try builder.addIntType(true, 8);
+    const i64_ty = try builder.addIntType(true, 64);
+    const u64_ty = try builder.addIntType(false, 64);
+    const f32_ty = try builder.addFloatType(.f32);
+    const f64_ty = try builder.addFloatType(.f64);
+    const ptr_ty = try builder.addPointerType(i64_ty);
+
+    const func = try builder.addFunction("conv_all", i64_ty, 0);
+    builder.setCurrentFunction(func);
+    const entry = try builder.appendBlock();
+    builder.setCurrentBlock(entry);
+
+    const big = try builder.buildIntConst(i64_ty, 0x1234_5678_9ABC_DEF0);
+    const narrow = try builder.buildTrunc(i8_ty, big); // movsx rax, al
+    const widened = try builder.buildSext(i64_ty, narrow); // movsx rax, al again
+    _ = try builder.buildZext(u64_ty, narrow); // movzx rax, al
+    const f = try builder.buildSitofp(f64_ty, widened); // cvtsi2sd
+    _ = try builder.buildFptosi(i64_ty, f); // cvttsd2si
+    const f32v = try builder.buildFptrunc(f32_ty, f); // movsd + cvtsd2ss + movss
+    _ = try builder.buildFpext(f64_ty, f32v); // movss + cvtss2sd + movsd
+    const p = try builder.buildIntToPtr(ptr_ty, widened); // slot copy
+    _ = try builder.buildPtrToInt(i64_ty, p); // slot copy
+    _ = try builder.buildBitcast(u64_ty, f); // slot copy
+    _ = try builder.buildRet(widened);
+
+    var cg = codegen.CodeGen.init(gpa, &module);
+    defer cg.deinit();
+    const input = try cg.emitObjectModule();
+    var w = obj_elf.Writer.init(gpa);
+    defer w.deinit();
+    const bytes = try w.writeObject(input);
+    defer gpa.free(bytes);
+
+    const path = "check_codegen_conv_test.o";
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = bytes });
+    var object = try ferro.readObject(std.testing.io, gpa, path);
+    defer {
+        object.deinit(gpa);
+        std.Io.Dir.cwd().deleteFile(std.testing.io, path) catch {};
+    }
+
+    // The whole .text must decode and obey the encoding rules.
+    var report = try checkObject(gpa, &object);
+    defer report.deinit(gpa);
+    for (report.violations.items) |v| {
+        std.debug.print("violation in {s} at {d}: {s}\n", .{ v.function, v.offset, v.message });
+    }
+    try std.testing.expectEqual(0, report.violations.items.len);
+
+    // Golden encodings present in .text.
+    const text_sec = for (object.sections.items) |*sec| {
+        if (std.mem.eql(u8, sec.name, ".text")) break sec;
+    } else return error.NoTextSection;
+    const text = text_sec.content;
+    try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0x48, 0x0f, 0xbe, 0xc0 }) != null); // movsx rax, al
+    try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0x48, 0x0f, 0xb6, 0xc0 }) != null); // movzx rax, al
+    try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0xf2, 0x48, 0x0f, 0x2a, 0x85 }) != null); // cvtsi2sd xmm0, [rbp+d]
+    try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0xf2, 0x48, 0x0f, 0x2c, 0xc0 }) != null); // cvttsd2si rax, xmm0
+    try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0xf2, 0x0f, 0x5a, 0xc0 }) != null); // cvtsd2ss
+    try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0xf3, 0x0f, 0x5a, 0xc0 }) != null); // cvtss2sd
+    try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0xf3, 0x0f, 0x11, 0x85 }) != null); // movss store
 }

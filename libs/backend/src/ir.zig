@@ -91,6 +91,19 @@ pub const Opcode = enum(u8) {
     global_addr,
     /// Get address of a function (produces a function pointer value).
     func_addr,
+    // Conversions — unary, one operand (the source value). The instruction's
+    // `type_idx` is the *result* type; the source type is the operand's own
+    // type. verify_ir checks the category/width rules per opcode.
+    sext,
+    zext,
+    trunc,
+    fptosi,
+    sitofp,
+    fptrunc,
+    fpext,
+    inttoptr,
+    ptrtoint,
+    bitcast,
     // SSA
     phi,
 };
@@ -185,6 +198,22 @@ pub const FunctionValueType = struct {
 
 /// Byte size of a fn-value record: `{ fn_ptr: u64, env_ptr: u64 }`.
 pub const fn_value_size: u32 = 16;
+
+/// Byte size of a value of the given IR type. Every type occupies a whole
+/// 8-byte slot in the frame model, but `bitcast` and the conversion type
+/// rules care about the *logical* width: a `u32` is 4 bytes, an `f32` is 4,
+/// a pointer is 8, a fn value is its 16-byte record.
+pub fn typeSizeBytes(ty: IrType) u32 {
+    return switch (ty) {
+        .void => 0,
+        .bool_type => 1,
+        .int => |it| (it.bits + 7) / 8,
+        .float => |f| @as(u32, @backingInt(f)) / 8,
+        .pointer => 8,
+        .function => 8,
+        .function_value => fn_value_size,
+    };
+}
 
 // ============================================================================
 // String Pool
@@ -923,6 +952,73 @@ pub const Builder = struct {
             .operands = try self.appendOperands(&.{@backingInt(func_idx)}),
         });
     }
+
+    // -- Conversion builders --
+
+    /// Build a conversion instruction. `opcode` must be one of the conversion
+    /// opcodes (`sext`, `zext`, `trunc`, `fptosi`, `sitofp`, `fptrunc`,
+    /// `fpext`, `inttoptr`, `ptrtoint`, `bitcast`); `type_idx` is the *result*
+    /// type and `value` the source. The source's own type (its defining
+    /// instruction's type) supplies the source half of the conversion; the
+    /// per-opcode rules are checked by verify_ir.
+    pub fn buildConvert(self: *Builder, opcode: Opcode, type_idx: TypeIdx, value: Value) !Value {
+        return self.appendInstruction(.{
+            .opcode = opcode,
+            .type_idx = type_idx,
+            .operands = try self.appendOperands(&.{@backingInt(value)}),
+        });
+    }
+
+    /// Sign-extend an integer to a wider integer (`type_idx`).
+    pub fn buildSext(self: *Builder, type_idx: TypeIdx, value: Value) !Value {
+        return self.buildConvert(.sext, type_idx, value);
+    }
+
+    /// Zero-extend an integer to a wider integer (`type_idx`).
+    pub fn buildZext(self: *Builder, type_idx: TypeIdx, value: Value) !Value {
+        return self.buildConvert(.zext, type_idx, value);
+    }
+
+    /// Truncate an integer to a narrower integer (`type_idx`).
+    pub fn buildTrunc(self: *Builder, type_idx: TypeIdx, value: Value) !Value {
+        return self.buildConvert(.trunc, type_idx, value);
+    }
+
+    /// Convert a float to a signed integer (`type_idx`), truncating toward
+    /// zero.
+    pub fn buildFptosi(self: *Builder, type_idx: TypeIdx, value: Value) !Value {
+        return self.buildConvert(.fptosi, type_idx, value);
+    }
+
+    /// Convert a signed integer to a float (`type_idx`).
+    pub fn buildSitofp(self: *Builder, type_idx: TypeIdx, value: Value) !Value {
+        return self.buildConvert(.sitofp, type_idx, value);
+    }
+
+    /// Narrow a float (`f64` → `f32`/`f16`, `type_idx`).
+    pub fn buildFptrunc(self: *Builder, type_idx: TypeIdx, value: Value) !Value {
+        return self.buildConvert(.fptrunc, type_idx, value);
+    }
+
+    /// Widen a float (`f32`/`f16` → `f64`, `type_idx`).
+    pub fn buildFpext(self: *Builder, type_idx: TypeIdx, value: Value) !Value {
+        return self.buildConvert(.fpext, type_idx, value);
+    }
+
+    /// Reinterpret an integer as a pointer (`type_idx`).
+    pub fn buildIntToPtr(self: *Builder, type_idx: TypeIdx, value: Value) !Value {
+        return self.buildConvert(.inttoptr, type_idx, value);
+    }
+
+    /// Reinterpret a pointer as an integer (`type_idx`).
+    pub fn buildPtrToInt(self: *Builder, type_idx: TypeIdx, value: Value) !Value {
+        return self.buildConvert(.ptrtoint, type_idx, value);
+    }
+
+    /// Reinterpret the value's bytes as `type_idx` (same byte size required).
+    pub fn buildBitcast(self: *Builder, type_idx: TypeIdx, value: Value) !Value {
+        return self.buildConvert(.bitcast, type_idx, value);
+    }
 };
 
 pub const PhiIncoming = struct {
@@ -1085,6 +1181,16 @@ fn printInstruction(module: *Module, func: Function, inst: Instruction, writer: 
             try w.print("global_addr @{s}", .{gname});
         },
         .func_addr => try w.print("func_addr @fn{d}", .{ops[0]}),
+        .sext => try w.print("sext %{d}", .{ops[0]}),
+        .zext => try w.print("zext %{d}", .{ops[0]}),
+        .trunc => try w.print("trunc %{d}", .{ops[0]}),
+        .fptosi => try w.print("fptosi %{d}", .{ops[0]}),
+        .sitofp => try w.print("sitofp %{d}", .{ops[0]}),
+        .fptrunc => try w.print("fptrunc %{d}", .{ops[0]}),
+        .fpext => try w.print("fpext %{d}", .{ops[0]}),
+        .inttoptr => try w.print("inttoptr %{d}", .{ops[0]}),
+        .ptrtoint => try w.print("ptrtoint %{d}", .{ops[0]}),
+        .bitcast => try w.print("bitcast %{d}", .{ops[0]}),
         .alloca => {
             if (ops.len == 0) {
                 try w.print("alloca", .{});
@@ -1358,4 +1464,74 @@ test "call through fn value with captured env record" {
     try std.testing.expect(std.mem.indexOf(u8, text, "malloc") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "func_addr @fn0") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "call_ptr") != null);
+}
+
+test "conversion opcodes build and print" {
+    var module = Module.empty;
+    defer module.deinit(std.testing.allocator);
+
+    var builder = Builder.init(std.testing.allocator, &module);
+    const i32_ty = try builder.addIntType(true, 32);
+    const i64_ty = try builder.addIntType(true, 64);
+    const u64_ty = try builder.addIntType(false, 64);
+    const f64_ty = try builder.addFloatType(.f64);
+    const ptr_ty = try builder.addPointerType(i64_ty);
+
+    const func = try builder.addFunction("convert", i64_ty, 2);
+    builder.setCurrentFunction(func);
+    const entry = try builder.appendBlock();
+    builder.setCurrentBlock(entry);
+
+    const a = @as(Value, @fromBackingInt(@intCast(0)));
+    const b = @as(Value, @fromBackingInt(@intCast(1)));
+
+    _ = try builder.buildSext(i64_ty, a);
+    _ = try builder.buildZext(u64_ty, a);
+    _ = try builder.buildTrunc(i32_ty, b);
+    _ = try builder.buildFptosi(i64_ty, a);
+    _ = try builder.buildSitofp(f64_ty, a);
+    _ = try builder.buildFptrunc(f64_ty, a); // f64 -> f64 kept simple for print test
+    _ = try builder.buildFpext(f64_ty, a);
+    _ = try builder.buildIntToPtr(ptr_ty, a);
+    _ = try builder.buildPtrToInt(i64_ty, b);
+    _ = try builder.buildBitcast(f64_ty, b);
+    const zero = try builder.buildIntConst(i64_ty, 0);
+    _ = try builder.buildRet(zero);
+
+    const insts = module.functions.items[0].instructions.items;
+    try std.testing.expectEqual(Opcode.sext, insts[0].opcode);
+    try std.testing.expectEqual(Opcode.zext, insts[1].opcode);
+    try std.testing.expectEqual(Opcode.trunc, insts[2].opcode);
+    try std.testing.expectEqual(Opcode.fptosi, insts[3].opcode);
+    try std.testing.expectEqual(Opcode.sitofp, insts[4].opcode);
+    try std.testing.expectEqual(Opcode.fptrunc, insts[5].opcode);
+    try std.testing.expectEqual(Opcode.fpext, insts[6].opcode);
+    try std.testing.expectEqual(Opcode.inttoptr, insts[7].opcode);
+    try std.testing.expectEqual(Opcode.ptrtoint, insts[8].opcode);
+    try std.testing.expectEqual(Opcode.bitcast, insts[9].opcode);
+
+    var buf: [2048]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try printModule(&module, &w);
+    const text = buf[0..w.end];
+
+    try std.testing.expect(std.mem.indexOf(u8, text, "sext %0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "zext %0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "trunc %1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "fptosi %0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "sitofp %0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "fptrunc %0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "fpext %0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "inttoptr %0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "ptrtoint %1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "bitcast %1") != null);
+}
+
+test "typeSizeBytes for bitcast width rules" {
+    try std.testing.expectEqual(@as(u32, 4), typeSizeBytes(.{ .int = .{ .signed = true, .bits = 32 } }));
+    try std.testing.expectEqual(@as(u32, 1), typeSizeBytes(.{ .int = .{ .signed = false, .bits = 8 } }));
+    try std.testing.expectEqual(@as(u32, 4), typeSizeBytes(.{ .float = .f32 }));
+    try std.testing.expectEqual(@as(u32, 8), typeSizeBytes(.{ .float = .f64 }));
+    try std.testing.expectEqual(@as(u32, 8), typeSizeBytes(.{ .pointer = .{ .elem = @fromBackingInt(@intCast(0)) } }));
+    try std.testing.expectEqual(@as(u32, 16), typeSizeBytes(.{ .function_value = .{ .signature = @fromBackingInt(@intCast(0)) } }));
 }

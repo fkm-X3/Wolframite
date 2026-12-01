@@ -705,6 +705,36 @@ pub fn buildStore(self: *Context, type_idx: TypeIdx, ptr: Value, val: Value) !Va
 
 `store %ptr, %val` — store `val` (of `type_idx`) through the pointer.
 
+### Conversions
+
+Unary conversions: each takes the source `value` and the *result* `type_idx`;
+the source's own type (its defining instruction's type) supplies the source
+half. `verify_ir` checks the per-opcode category/width rules — the table below
+is the contract a frontend must honor (widths in bits; `int` = `IrType.int`):
+
+| Method | Opcode | Source → Result | Width rule |
+|--------|--------|-----------------|-----------|
+| `buildSext` | `sext` | int → int | result at least as wide (equal = signedness reinterpret) |
+| `buildZext` | `zext` | int → int | result at least as wide |
+| `buildTrunc` | `trunc` | int → int | result no wider |
+| `buildFptosi` | `fptosi` | float → int | — (truncates toward zero) |
+| `buildSitofp` | `sitofp` | int → float | — |
+| `buildFptrunc` | `fptrunc` | float → float | result no wider |
+| `buildFpext` | `fpext` | float → float | result at least as wide |
+| `buildIntToPtr` | `inttoptr` | int → pointer | — |
+| `buildPtrToInt` | `ptrtoint` | pointer → int | — |
+| `buildBitcast` | `bitcast` | any → any | same byte size (`ir.typeSizeBytes`) |
+
+There is also a generic `buildConvert(opcode, type_idx, value)` for
+opcode-driven lowering (e.g. casting tables). Textual form: `%r = sext %v`
+(and likewise for the other mnemonics).
+
+```zig
+const as_i64 = try ctx.buildSext(i64_ty, an_i32_value);
+const as_u64 = try ctx.buildZext(u64_ty, an_i32_value);
+const bits = try ctx.buildBitcast(u64_ty, an_f64_value); // e.g. float hashing
+```
+
 ### SSA
 
 #### `buildPhi`
