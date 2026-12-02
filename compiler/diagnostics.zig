@@ -209,6 +209,8 @@ pub fn locationFromNode(arena: *const ast.AstArena, source: []const u8, node: as
         .try_propagate,
         => |operand| return locationFromNode(arena, source, operand),
         .unary_op => |u| return locationFromNode(arena, source, u.operand),
+        .binary_op => |b| return locationFromNode(arena, source, b.left) orelse locationFromNode(arena, source, b.right),
+        .cast_expr => |c| return locationFromNode(arena, source, c.operand) orelse locationFromNode(arena, source, c.target),
         .index_access => |i| return locationFromNode(arena, source, i.object),
         .array_type => |at| return locationFromNode(arena, source, at.elem),
         .array_literal => |elements| {

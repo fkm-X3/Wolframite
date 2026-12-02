@@ -450,9 +450,7 @@ pub const TypeChecker = struct {
         else
             self.inferExprType(init_idx);
         if (has_concrete_annotation and !self.typesEqual(declared_ty, init_ty)) {
-            self.errorAt(decl_idx, "type mismatch: expected '{s}' but got '{s}'", .{
-                self.typeName(declared_ty), self.typeName(init_ty),
-            });
+            self.reportTypeMismatch(decl_idx, declared_ty, init_ty, "type mismatch: expected '{s}' but got '{s}'");
         }
         if (!self.isGlobalInitializer(init_idx)) {
             self.errorAt(init_idx, "module-level initializer must be a comptime-foldable expression", .{});
@@ -1837,9 +1835,7 @@ pub const TypeChecker = struct {
                         self.inferExprType(init_val);
                     if (has_concrete_annotation) {
                         if (!self.typesEqual(declared_ty, init_ty)) {
-                            self.errorAt(stmt_idx, "type mismatch: expected '{s}' but got '{s}'", .{
-                                self.typeName(declared_ty), self.typeName(init_ty),
-                            });
+                            self.reportTypeMismatch(stmt_idx, declared_ty, init_ty, "type mismatch: expected '{s}' but got '{s}'");
                         }
                     }
                     self.setNodeType(stmt_idx, init_ty);
@@ -1878,9 +1874,7 @@ pub const TypeChecker = struct {
                     }
                     const fixed = self.pendingResolved(self.fn_ret_type);
                     if (!self.typesEqual(val_ty, fixed)) {
-                        self.errorAt(stmt_idx, "return type mismatch: expected '{s}' but got '{s}'", .{
-                            self.typeName(fixed), self.typeName(val_ty),
-                        });
+                        self.reportTypeMismatch(stmt_idx, fixed, val_ty, "return type mismatch: expected '{s}' but got '{s}'");
                     }
                     self.checkEscapeReturn(val);
                 }
@@ -2118,70 +2112,7 @@ pub const TypeChecker = struct {
                 }
                 return self.void_ty;
             },
-            .binary_op => |b| {
-                // Propagate an unresolved closure-parameter placeholder between
-                // the operands before comparing them (R11b, "unification only").
-                const left_raw = self.inferExprType(b.left);
-                const right_raw = self.inferExprType(b.right);
-                const unified = self.unifyOperands(left_raw, right_raw);
-                const left_ty = unified.left;
-                const right_ty = unified.right;
-
-                if (b.op == .assign or b.op == .add_assign or b.op == .sub_assign or
-                    b.op == .mul_assign or b.op == .div_assign)
-                {
-                    self.checkAssignmentTarget(b.left);
-                    self.checkEscapeAssignment(b.left, b.right);
-                    self.markComputedPointerAssignment(b.left, b.right);
-                    const null_rejected = self.rejectNullForReference(b.right, left_ty);
-                    if (!null_rejected and !self.typesEqual(left_ty, right_ty)) {
-                        self.errorAt(expr_idx, "assignment type mismatch: '{s}' and '{s}'", .{
-                            self.typeName(left_ty), self.typeName(right_ty),
-                        });
-                    }
-                    return left_ty;
-                }
-
-                if (b.op == .eq or b.op == .ne or b.op == .lt or b.op == .gt or
-                    b.op == .le or b.op == .ge)
-                {
-                    if (!self.typesEqual(left_ty, right_ty)) {
-                        self.errorAt(expr_idx, "comparison of incompatible types: '{s}' and '{s}'", .{
-                            self.typeName(left_ty), self.typeName(right_ty),
-                        });
-                    }
-                    return self.bool_ty;
-                }
-
-                if (b.op == .and_op or b.op == .or_op) {
-                    if (!self.typesEqual(left_ty, self.bool_ty)) {
-                        self.errorAt(expr_idx, "logical op requires bool operands", .{});
-                    }
-                    return self.bool_ty;
-                }
-
-                const left_sem = self.type_pool.get(left_ty);
-                const right_sem = self.type_pool.get(right_ty);
-                if (left_sem == .pointer or right_sem == .pointer) {
-                    if (b.op != .add and b.op != .sub) {
-                        self.errorAt(expr_idx, "operator '{s}' is not defined for pointer operands", .{binaryOpName(b.op)});
-                    } else if (left_sem != .pointer or right_sem != .int) {
-                        self.errorAt(expr_idx, "pointer arithmetic requires a pointer on the left and an integer offset, got '{s}' and '{s}'", .{
-                            self.typeName(left_ty), self.typeName(right_ty),
-                        });
-                    }
-                    return left_ty;
-                }
-
-                if (!self.typesEqual(left_ty, right_ty)) {
-                    self.errorAt(expr_idx, "binary op type mismatch: '{s}' and '{s}'", .{
-                        self.typeName(left_ty), self.typeName(right_ty),
-                    });
-                }
-
-                if (b.op == .range) return self.i32_ty;
-                return left_ty;
-            },
+            .binary_op => |b| return self.inferBinaryType(expr_idx, b, null),
             .unary_op => |u| {
                 const operand_ty = self.inferExprType(u.operand);
                 return switch (u.op) {
@@ -2424,6 +2355,161 @@ pub const TypeChecker = struct {
             },
             else => return self.void_ty,
         }
+    }
+
+    /// Type a binary expression, optionally with the type expected from its
+    /// surrounding context. Integer literals adopt that type directly; typed
+    /// operands are never implicitly converted to it.
+    fn inferBinaryType(self: *TypeChecker, expr_idx: NodeIdx, b: anytype, expected: ?TypeIdx) TypeIdx {
+        if (b.op == .assign or b.op == .add_assign or b.op == .sub_assign or
+            b.op == .mul_assign or b.op == .div_assign)
+        {
+            const left_raw = self.inferExprType(b.left);
+            // The left side supplies the right side's expected type. Keep the
+            // dedicated null diagnostic in one place rather than reporting it
+            // once here and once in expected-type inference.
+            const right_raw = if (self.isConcrete(left_raw) and self.arena.get(b.right).* != .null_literal)
+                self.inferExprTypeExpected(b.right, left_raw)
+            else
+                self.inferExprType(b.right);
+            const unified = self.unifyOperands(left_raw, right_raw);
+            const left_ty = unified.left;
+            const right_ty = unified.right;
+
+            self.checkAssignmentTarget(b.left);
+            self.checkEscapeAssignment(b.left, b.right);
+            self.markComputedPointerAssignment(b.left, b.right);
+            const null_rejected = self.rejectNullForReference(b.right, left_ty);
+            if (!null_rejected and !self.typesEqual(left_ty, right_ty)) {
+                self.reportTypeMismatch(expr_idx, left_ty, right_ty, "assignment type mismatch: '{s}' and '{s}'");
+            }
+            return left_ty;
+        }
+
+        // Propagate an unresolved closure-parameter placeholder between the
+        // operands before comparing them (R11b, "unification only").
+        const unified = self.inferBinaryOperands(b, expected);
+        const left_ty = unified.left;
+        const right_ty = unified.right;
+
+        if (b.op == .eq or b.op == .ne or b.op == .lt or b.op == .gt or
+            b.op == .le or b.op == .ge)
+        {
+            if (!self.typesEqual(left_ty, right_ty)) {
+                self.reportTypeMismatch(expr_idx, left_ty, right_ty, "comparison of incompatible types: '{s}' and '{s}'");
+            }
+            return self.bool_ty;
+        }
+
+        if (b.op == .and_op or b.op == .or_op) {
+            if (!self.typesEqual(left_ty, self.bool_ty)) {
+                self.errorAt(expr_idx, "logical op requires bool operands", .{});
+            }
+            return self.bool_ty;
+        }
+
+        const left_sem = self.type_pool.get(left_ty);
+        const right_sem = self.type_pool.get(right_ty);
+        if (left_sem == .pointer or right_sem == .pointer) {
+            if (b.op != .add and b.op != .sub) {
+                self.errorAt(expr_idx, "operator '{s}' is not defined for pointer operands", .{binaryOpName(b.op)});
+            } else if (left_sem != .pointer or right_sem != .int) {
+                self.errorAt(expr_idx, "pointer arithmetic requires a pointer on the left and an integer offset, got '{s}' and '{s}'", .{
+                    self.typeName(left_ty), self.typeName(right_ty),
+                });
+            }
+            return left_ty;
+        }
+
+        if (!self.typesEqual(left_ty, right_ty)) {
+            self.reportTypeMismatch(expr_idx, left_ty, right_ty, "binary op type mismatch: '{s}' and '{s}'");
+        }
+
+        if (b.op == .range) return self.i32_ty;
+        return left_ty;
+    }
+
+    /// Infer both operands. A surrounding numeric type flows through numeric
+    /// operators; otherwise a literal-only operand adopts its typed sibling's
+    /// numeric type in either source order.
+    fn inferBinaryOperands(self: *TypeChecker, b: anytype, expected: ?TypeIdx) UnifiedPair {
+        if (expected) |expected_ty| {
+            if (binaryPropagatesExpected(b.op) and self.isNumericType(expected_ty)) {
+                const left = self.inferExprTypeExpected(b.left, expected_ty);
+                const right = self.inferExprTypeExpected(b.right, expected_ty);
+                return self.unifyOperands(left, right);
+            }
+        }
+
+        const left_literal = self.isNumericLiteralExpression(b.left);
+        const right_literal = self.isNumericLiteralExpression(b.right);
+        if (left_literal != right_literal) {
+            if (left_literal) {
+                const right = self.inferExprType(b.right);
+                const left = self.inferLiteralSibling(b.left, right);
+                return self.unifyOperands(left, right);
+            }
+            const left = self.inferExprType(b.left);
+            const right = self.inferLiteralSibling(b.right, left);
+            return self.unifyOperands(left, right);
+        }
+
+        const left = self.inferExprType(b.left);
+        const right = self.inferExprType(b.right);
+        return self.unifyOperands(left, right);
+    }
+
+    fn inferLiteralSibling(self: *TypeChecker, literal: NodeIdx, sibling_ty: TypeIdx) TypeIdx {
+        if (self.isNumericType(sibling_ty)) {
+            return self.inferExprTypeExpected(literal, sibling_ty);
+        }
+        return self.inferExprType(literal);
+    }
+
+    fn isNumericType(self: *const TypeChecker, ty: TypeIdx) bool {
+        return switch (self.type_pool.get(ty)) {
+            .int, .float => true,
+            else => false,
+        };
+    }
+
+    /// Whether this expression consists only of numeric literals and operators
+    /// whose result can adopt an expected numeric type. Casts deliberately stop
+    /// the walk: their result type is already explicit.
+    fn isNumericLiteralExpression(self: *const TypeChecker, expr_idx: NodeIdx) bool {
+        return switch (self.arena.get(expr_idx).*) {
+            .int_literal, .float_literal => true,
+            .paren_expr => |inner| self.isNumericLiteralExpression(inner),
+            .unary_op => |u| (u.op == .neg or u.op == .bit_not) and self.isNumericLiteralExpression(u.operand),
+            .binary_op => |b| binaryPropagatesExpected(b.op) and
+                self.isNumericLiteralExpression(b.left) and
+                self.isNumericLiteralExpression(b.right),
+            else => false,
+        };
+    }
+
+    fn reportTypeMismatch(
+        self: *TypeChecker,
+        expr_idx: NodeIdx,
+        left_ty: TypeIdx,
+        right_ty: TypeIdx,
+        comptime fallback_fmt: []const u8,
+    ) void {
+        const left_sem = self.type_pool.get(left_ty);
+        const right_sem = self.type_pool.get(right_ty);
+        if (left_sem == .int and right_sem == .int) {
+            if (left_sem.int.bits != right_sem.int.bits) {
+                self.errorAt(expr_idx, "integer widths differ, use `as` to convert explicitly ('{s}' and '{s}')", .{
+                    self.typeName(left_ty), self.typeName(right_ty),
+                });
+            } else {
+                self.errorAt(expr_idx, "integer signedness differs, use `as` to convert explicitly ('{s}' and '{s}')", .{
+                    self.typeName(left_ty), self.typeName(right_ty),
+                });
+            }
+            return;
+        }
+        self.errorAt(expr_idx, fallback_fmt, .{ self.typeName(left_ty), self.typeName(right_ty) });
     }
 
     fn inferTypeRef(self: *TypeChecker, expr_idx: NodeIdx) TypeIdx {
@@ -3159,24 +3245,55 @@ pub const TypeChecker = struct {
         return true;
     }
 
-    /// Infer `expr_idx` with an expected type, threading it into closure params
-    /// and fixed-length array literals. Other expressions use plain inference
-    /// plus placeholder resolution.
+    /// Infer `expr_idx` with an expected type, threading it into closure params,
+    /// fixed-length array literals, and numeric literal expressions (R53).
+    /// Other expressions use plain inference plus placeholder resolution.
     fn inferExprTypeExpected(self: *TypeChecker, expr_idx: NodeIdx, expected: TypeIdx) TypeIdx {
         if (self.rejectNullForReference(expr_idx, expected)) return expected;
         const prev = self.getNodeType(expr_idx);
         if (prev != self.void_ty) return prev;
 
         const expr = self.arena.get(expr_idx);
+        const expected_sem = self.type_pool.get(expected);
+        if (expr.* == .int_literal and expected_sem == .int) {
+            self.setNodeType(expr_idx, expected);
+            return expected;
+        }
+        if (expr.* == .float_literal and expected_sem == .float) {
+            self.setNodeType(expr_idx, expected);
+            return expected;
+        }
         if (expr.* == .closure) {
             const ty = self.inferClosureType(expr_idx, expr.closure, expected);
             self.setNodeType(expr_idx, ty);
             return ty;
         }
-        if (expr.* == .array_literal and self.type_pool.get(expected) == .array) {
+        if (expr.* == .array_literal and expected_sem == .array) {
             const ty = self.inferArrayLiteral(expr_idx, expr.array_literal, expected);
             self.setNodeType(expr_idx, ty);
             return ty;
+        }
+        switch (expr.*) {
+            .paren_expr => |inner| {
+                const ty = self.inferExprTypeExpected(inner, expected);
+                self.setNodeType(expr_idx, ty);
+                _ = self.localOrigin(expr_idx);
+                return ty;
+            },
+            .unary_op => |u| {
+                if ((u.op == .neg or u.op == .bit_not) and self.isNumericType(expected)) {
+                    const ty = self.inferExprTypeExpected(u.operand, expected);
+                    self.setNodeType(expr_idx, ty);
+                    return ty;
+                }
+            },
+            .binary_op => |b| {
+                const ty = self.inferBinaryType(expr_idx, b, expected);
+                self.setNodeType(expr_idx, ty);
+                _ = self.localOrigin(expr_idx);
+                return ty;
+            },
+            else => {},
         }
         const ty = self.inferExprType(expr_idx);
         if (self.isInferred(ty) and self.isConcrete(expected)) {
@@ -4884,6 +5001,24 @@ fn enumPayloadSlots(arena: *const AstArena, decl_idx: NodeIdx) u64 {
         widest = @max(widest, variant.fields.indices.len);
     }
     return widest;
+}
+
+/// Numeric operators whose operands and result share one expected type.
+fn binaryPropagatesExpected(op: BinaryOp) bool {
+    return switch (op) {
+        .add,
+        .sub,
+        .mul,
+        .div,
+        .mod,
+        .bit_and,
+        .bit_or,
+        .bit_xor,
+        .shift_left,
+        .shift_right,
+        => true,
+        else => false,
+    };
 }
 
 /// The source spelling of a binary operator, for a diagnostic that shows a
@@ -7205,6 +7340,114 @@ test "typecheck: the legal cast matrix is accepted" {
     );
     defer deinitCheck(&res);
     try std.testing.expect(!res.diagnostics.hasErrors());
+}
+
+test "typecheck: integer literals adopt expected types throughout expressions" {
+    var res = try runCheck(std.testing.allocator,
+        \\let global: u64 = 9
+        \\struct Box { value: u16 }
+        \\fn bump(value: u64) -> u64 {
+        \\    mut copy = value
+        \\    copy += 1
+        \\    copy = copy + 2
+        \\    return copy
+        \\}
+        \\fn negative() -> i16 { return -3 }
+        \\fn main() -> i32 {
+        \\    let direct: u64 = 42
+        \\    let expression: u64 = 1 + 2
+        \\    let nested: i16 = (-4)
+        \\    let box = Box{ .value = 7 }
+        \\    if bump(40) != 43 { return 1 }
+        \\    if 3 + direct != 45 { return 2 }
+        \\    if direct + (1 + 2) != 45 { return 3 }
+        \\    if expression != 3 { return 4 }
+        \\    if nested + negative() != -7 { return 5 }
+        \\    if box.value != 7 { return 6 }
+        \\    if global != 9 { return 7 }
+        \\    return 0
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(!res.diagnostics.hasErrors());
+}
+
+test "typecheck: mixed integer widths require as and report a location" {
+    var res = try runCheck(std.testing.allocator,
+        \\fn main() {
+        \\    let small: i32 = 1
+        \\    let large: i64 = 2
+        \\    let sum = small + large
+        \\    let less = small < large
+        \\}
+    );
+    defer deinitCheck(&res);
+
+    var width_errors: usize = 0;
+    var found_sum = false;
+    var found_comparison = false;
+    for (res.diagnostics.items.items) |item| {
+        if (std.mem.indexOf(u8, item.message, "integer widths differ, use `as`") == null) continue;
+        width_errors += 1;
+        const loc = item.location orelse return error.MissingDiagnosticLocation;
+        if (loc.line == 4) found_sum = true;
+        if (loc.line == 5) found_comparison = true;
+    }
+    try std.testing.expectEqual(@as(usize, 2), width_errors);
+    try std.testing.expect(found_sum);
+    try std.testing.expect(found_comparison);
+}
+
+test "typecheck: explicit casts resolve integer width mismatches" {
+    var res = try runCheck(std.testing.allocator,
+        \\fn widen(small: i32, large: i64) -> i64 {
+        \\    return small as i64 + large
+        \\}
+        \\fn narrow(large: i64) -> i32 { return large as i32 }
+        \\fn main() -> i32 {
+        \\    let small: i32 = 3
+        \\    let large: i64 = 4
+        \\    if widen(small, large) != 7 { return 1 }
+        \\    if narrow(large) != 4 { return 2 }
+        \\    return small + 5
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(!res.diagnostics.hasErrors());
+}
+
+test "typecheck: equal-width integers still require matching signedness" {
+    var res = try runCheck(std.testing.allocator,
+        \\fn main() {
+        \\    let signed: i32 = 1
+        \\    let unsigned: u32 = 2
+        \\    let sum = signed + unsigned
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(hasMessage(&res.diagnostics, "integer signedness differs, use `as`"));
+}
+
+test "typecheck: implicit integer narrowing is rejected in returns and assignments" {
+    var res = try runCheck(std.testing.allocator,
+        \\fn badReturn(value: i64) -> i32 { return value }
+        \\fn main() {
+        \\    mut small: i32 = 0
+        \\    let large: i64 = 1
+        \\    small = large
+        \\    small += large
+        \\}
+    );
+    defer deinitCheck(&res);
+
+    var width_errors: usize = 0;
+    for (res.diagnostics.items.items) |item| {
+        if (std.mem.indexOf(u8, item.message, "integer widths differ, use `as`") != null) {
+            width_errors += 1;
+            try std.testing.expect(item.location != null);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 3), width_errors);
 }
 
 test "typecheck: struct casts are rejected" {

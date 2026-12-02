@@ -188,6 +188,14 @@ mut y: f64 = 3.14      // mutable, annotated; `y = 2.71` allowed later
 let z = x + 10         // type inferred: z: i32
 ```
 
+An integer literal defaults to `i32` when no numeric type is expected. An expected integer
+type instead types the literal directly, including through parentheses, unary numeric
+operators, arithmetic expressions, assignment right-hand sides, call arguments, and returns.
+Thus `let wide: u64 = 42` and `wide + 1` need no casts. Once an expression has a typed integer
+value, no conversion is implicit: arithmetic and comparison operands must have the same width
+and signedness, and assignments and returns may not narrow or otherwise convert that value.
+Use `as` explicitly, as in `small as i64 + large` or `large as i32` (R53).
+
 ### 4.7 Control flow
 
 ```
