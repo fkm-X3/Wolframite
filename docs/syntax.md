@@ -262,7 +262,7 @@ Precedence, loosest→tightest. Assumed left-associative except assignment/arrow
 | 12 term | `+` `-` | left |
 | 13 factor | `*` `/` `%` | left |
 | 14 prefix | `-` `!` `~` `&` `&mut` `move` `@name` | — |
-| 15 postfix | call `(...)`, index `[...]`, field `.x`, deref `.*`, `?` | left |
+| 15 postfix | call `(...)`, index `[...]`, field `.x`, deref `.*`, as-cast `expr as T`, `?` | left |
 | 16 primary | literals, identifiers, `(expr)`, `{ block }`, closure | — |
 
 (This mirrors the parser's `Precedence` ladder in `parser.zig`.)
@@ -282,7 +282,8 @@ Precedence, loosest→tightest. Assumed left-associative except assignment/arrow
 <shift_expr>  ::= <term_expr> ( ('<<'|'>>') <term_expr> )*
 <term_expr>   ::= <factor_expr> ( ('+'|'-') <factor_expr> )*
 <factor_expr> ::= <unary_expr> ( ('*'|'/'|'%') <unary_expr> )*
-<unary_expr>  ::= prefix_op <unary_expr> | <postfix_expr>
+<unary_expr>  ::= prefix_op <unary_expr> | <cast_expr>
+<cast_expr>   ::= <postfix_expr> ( 'as' <type_repr> )*
 <postfix_expr>::= <primary> postfix_op*
 <postfix_op>  ::= '(' <arg_list> ')' | '[' <expr> ']' | '.' <identifier> | '.' '*' | '?'
 <primary>     ::= int_literal | float_literal | string_literal | char_literal
@@ -327,6 +328,41 @@ fn addresses(box: Box, p: &mut i32, text: String) {
     let same = &p.*
     let byte = &text[0]
 }
+```
+
+### 4.8.1 `as` cast expressions
+
+```wfr
+<expr> 'as' <type_repr>       -- e.g. `x as i64`, `ratio as u8`, `color as u64`
+```
+
+Infix `as` converts a value explicitly to a target type. It binds at the postfix
+level — tighter than every binary and prefix operator — and chains
+left-associatively, so `-x as u64` is `-(x as u64)` and `x as u64 as u32` is
+`(x as u64) as u32`. The target is a type reference (§4.17): a type name, a
+generic application, or a type constructor.
+
+The legal conversions (docs/semantics.md R52):
+
+- **integer ↔ integer** at any width and signedness: widening sign-extends a
+  signed source and zero-extends an unsigned one, narrowing truncates, and
+  equal widths reinterpret the signedness;
+- **integer ↔ float**: `sitofp`/`fptosi`; float→int truncates toward zero;
+- **float ↔ float**: widening and narrowing between `f16`/`f32`/`f64`;
+- **enum → tag-integer**: reads the variant index the enum aggregate carries.
+
+Everything else is rejected with a diagnostic — struct, `String`, array, slice,
+reference, function, and `bool` values do not cast. Pointer↔integer conversions
+and bit-level reinterpretations are not part of the language yet. A cast
+expression is an rvalue: it cannot be assigned through or address-of'd. A cast
+over compile-time constants folds at compile time, so `1000 as u8` is the
+constant `232`:
+
+```wfr
+let narrow = 1000 as u8        // 232 — truncation wraps modulo the width
+let ratio = 3 as f64           // 3.0
+let whole = 3.75 as i32        // 3 — truncates toward zero
+let tag = color as u64         // the enum variant's index
 ```
 
 Taking the address of a literal, call result, arithmetic result, or other rvalue is
@@ -553,6 +589,10 @@ Explicit move of a value into the target binding (linear/affine ownership):
 
 No lifetime annotations anywhere. References `&T` carry no lifetime
 arguments; the compiler infers region lifetimes.
+
+A type reference also appears as the target of an `as` cast (`x as u64`,
+§4.8.1). Pointer↔integer conversions and bit-level reinterpretations are not
+part of the language yet, so cast targets name value types only.
 
 ### 4.18 Arrays
 

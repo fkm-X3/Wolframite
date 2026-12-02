@@ -1867,6 +1867,7 @@ pub const Lowerer = struct {
             },
             .if_expr => |i| return self.lowerIfExpr(node_idx, i),
             .match_expr => return self.lowerMatchExpr(node_idx),
+            .cast_expr => |c| return self.lowerCast(node_idx, c),
             .try_propagate => |inner| return self.lowerPropagate(node_idx, inner),
             .comptime_block => {
                 const block = node.comptime_block;
@@ -1932,6 +1933,84 @@ pub const Lowerer = struct {
 
         if (has_value) return last_val;
         return self.ctx.buildIntConst(self.i64_ty, 0);
+    }
+
+    /// Lower `operand as T` (docs/semantics.md R52) to the conversion opcodes:
+    /// widening integers sign- or zero-extend by the source's signedness,
+    /// narrowing integers truncate, equal-width re-signed integers go through
+    /// the same extension opcode (a register-level no-op), int↔float converts
+    /// with sitofp/fptosi, and float↔float widens or narrows. An enum operand
+    /// converts to its tag: the variant index in the first slot of its
+    /// aggregate representation.
+    fn lowerCast(self: *Lowerer, node_idx: NodeIdx, c: anytype) !api.Value {
+        const target_ty = self.exprType(node_idx);
+        const target_sem = self.type_pool.get(target_ty);
+        const src_ty = self.exprType(c.operand);
+        const src_sem = self.type_pool.get(src_ty);
+
+        var value = try self.lowerExpr(c.operand);
+        var effective_src = src_sem;
+
+        switch (src_sem) {
+            .enum_type, .applied_enum => {
+                // The aggregate's value representation is its block address;
+                // the tag word at offset 0 is the i64 being converted.
+                value = try self.ctx.buildLoad(self.i64_ty, value);
+                effective_src = .{ .int = .{ .signed = true, .bits = 64 } };
+            },
+            else => {},
+        }
+
+        const target_ir = self.irTypeForSem(target_sem);
+
+        switch (target_sem) {
+            .int => |dst| switch (effective_src) {
+                .int => |src_int| {
+                    if (src_int.bits == dst.bits) {
+                        // Equal widths reinterpret the signedness; the
+                        // destination's signedness defines the slot's
+                        // canonical form, so a re-signed value is re-extended
+                        // for it (a register-level no-op when they match).
+                        if (src_int.signed == dst.signed) return value;
+                        return if (dst.signed)
+                            self.ctx.buildSext(target_ir, value)
+                        else
+                            self.ctx.buildZext(target_ir, value);
+                    }
+                    // Widening reads the source's bits in its own signedness.
+                    if (dst.bits > src_int.bits) {
+                        return if (src_int.signed)
+                            self.ctx.buildSext(target_ir, value)
+                        else
+                            self.ctx.buildZext(target_ir, value);
+                    }
+                    return self.ctx.buildTrunc(target_ir, value);
+                },
+                .float => return self.ctx.buildFptosi(target_ir, value),
+                else => unreachable,
+            },
+            .float => |dst_f| switch (effective_src) {
+                .int => return self.ctx.buildSitofp(target_ir, value),
+                .float => |src_f| {
+                    if (self.irFloatBits(src_f) == self.irFloatBits(dst_f)) return value;
+                    if (self.irFloatBits(dst_f) > self.irFloatBits(src_f)) {
+                        return self.ctx.buildFpext(target_ir, value);
+                    }
+                    return self.ctx.buildFptrunc(target_ir, value);
+                },
+                else => unreachable,
+            },
+            else => unreachable,
+        }
+    }
+
+    /// IR float width behind a semantic float kind: `f16` shares the `f64`
+    /// representation, so both are 64 bits wide in the IR.
+    fn irFloatBits(_: *Lowerer, kind: types_mod.FloatKind) u16 {
+        return switch (kind) {
+            .f32 => 32,
+            .f16, .f64 => 64,
+        };
     }
 
     /// Lower `x?` (R28): load the operand's tag, branch to a propagate block on
@@ -4484,6 +4563,81 @@ test "lower: module constants and mutable globals use static data" {
     try std.testing.expect(std.mem.indexOf(u8, text, "global_addr @table") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "global_addr @counter") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "store") != null);
+}
+
+test "lower: as casts pick the conversion opcode per width and signedness" {
+    var res = try checkLower(std.testing.allocator,
+        \\fn widen_signed(x: i32) -> i64 {
+        \\    return x as i64
+        \\}
+        \\fn widen_unsigned(x: u32) -> u64 {
+        \\    return x as u64
+        \\}
+        \\fn narrow(x: i64) -> i32 {
+        \\    return x as i32
+        \\}
+        \\fn resign(x: i32) -> u32 {
+        \\    return x as u32
+        \\}
+    );
+    defer res.deinit();
+
+    var buf: [32768]u8 = undefined;
+    const text = res.text(&buf);
+    try std.testing.expect(std.mem.indexOf(u8, text, "sext %") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "zext %") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "trunc %") != null);
+}
+
+test "lower: as casts convert between integers and floats" {
+    var res = try checkLower(std.testing.allocator,
+        \\fn to_float(x: i32) -> f64 {
+        \\    return x as f64
+        \\}
+        \\fn to_int(x: f64) -> i32 {
+        \\    return x as i32
+        \\}
+        \\fn narrow_float(x: f64) -> f32 {
+        \\    return x as f32
+        \\}
+        \\fn widen_float(x: f32) -> f64 {
+        \\    return x as f64
+        \\}
+    );
+    defer res.deinit();
+
+    var buf: [32768]u8 = undefined;
+    const text = res.text(&buf);
+    try std.testing.expect(std.mem.indexOf(u8, text, "sitofp %") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "fptosi %") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "fptrunc %") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "fpext %") != null);
+}
+
+test "lower: an enum cast loads the tag word from the aggregate" {
+    var res = try checkLower(std.testing.allocator,
+        \\enum Color { Red, Green, Blue }
+        \\
+        \\fn tag(c: Color) -> u64 {
+        \\    return c as u64
+        \\}
+        \\
+        \\fn main() -> i32 {
+        \\    let t = tag(Green)
+        \\    return t as i32
+        \\}
+    );
+    defer res.deinit();
+
+    var buf: [32768]u8 = undefined;
+    const text = res.text(&buf);
+    // The enum value is its block address; offset 0 holds the variant index,
+    // so the cast loads the tag word before any integer conversion.
+    try std.testing.expect(std.mem.indexOf(u8, text, "load %") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "iconst 1") != null);
+    // The tag is already 64 bits wide, so the conversion to u64 only
+    // reinterprets the signedness and the conversion back to i32 truncates.
+    try std.testing.expect(std.mem.indexOf(u8, text, "trunc %") != null);
 }
 
 test "lower: string global keeps its length and points at interned bytes" {

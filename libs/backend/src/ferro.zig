@@ -1151,7 +1151,7 @@ test "linkObject writes a PE executable whose entry main calls _main" {
     try std.testing.expectEqual(0xc3, exe_bytes[stub_off + 5]); // C3 = ret
 }
 
-test "phase3: linux link of an object referencing a Windows import fails with UndefinedSymbol" {
+test "linux link of an object referencing a Windows import fails with UndefinedSymbol" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const obj_elf = @import("obj_elf.zig");
@@ -1172,7 +1172,7 @@ test "phase3: linux link of an object referencing a Windows import fails with Un
     defer prog_w.deinit();
     const prog_bytes = try prog_w.writeObject(prog_input);
     defer gpa.free(prog_bytes);
-    const prog_path = "phase3_linux_import_prog.o";
+    const prog_path = "linux_import_prog.o";
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = prog_path, .data = prog_bytes });
     defer std.Io.Dir.cwd().deleteFile(std.testing.io, prog_path) catch {};
 
@@ -1191,7 +1191,7 @@ test "phase3: linux link of an object referencing a Windows import fails with Un
     defer rt_w.deinit();
     const rt_bytes = try rt_w.writeObject(rt_input);
     defer gpa.free(rt_bytes);
-    const rt_path = "phase3_linux_import_rt.o";
+    const rt_path = "linux_import_rt.o";
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = rt_path, .data = rt_bytes });
     defer std.Io.Dir.cwd().deleteFile(std.testing.io, rt_path) catch {};
 

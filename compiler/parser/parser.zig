@@ -48,6 +48,10 @@ pub const Parser = struct {
     /// (`docs/syntax.md` §4.13, §4.17). Set while a type reference is parsed so
     /// `x: i32?` is reported instead of silently typing as `i32`.
     in_type_ref: bool = false,
+    /// Set while the target type of an `as` cast is parsed (`docs/syntax.md`
+    /// §4.8). A cast target stops before a following `as` so the chain
+    /// `x as u64 as u32` stays left-associative on the outer expression.
+    in_cast_target: bool = false,
 
     pub fn init(
         allocator: Allocator,
@@ -550,6 +554,19 @@ pub const Parser = struct {
         return .{ .plain = expr };
     }
 
+    /// The target type of an `as` cast (`docs/syntax.md` §4.8): the same type
+    /// grammar as any type reference, parsed so the chain stays on the outer
+    /// expression — the target ends before a following `as` token.
+    fn parseCastTarget(self: *Parser) ?NodeIdx {
+        const saved_type_ref = self.in_type_ref;
+        const saved_cast_target = self.in_cast_target;
+        self.in_type_ref = true;
+        self.in_cast_target = true;
+        defer self.in_type_ref = saved_type_ref;
+        defer self.in_cast_target = saved_cast_target;
+        return self.parseExpr(Precedence.prefix.toInt());
+    }
+
     fn parseField(self: *Parser) ?NodeIdx {
         const name_tok = self.expectFieldName() orelse return null;
         if (self.expect(.colon) == null) return null;
@@ -850,6 +867,17 @@ pub const Parser = struct {
                     left = self.parseStructInitBody(left);
                     continue;
                 }
+                break;
+            }
+
+            // `as` is an infix cast at postfix-tight precedence. Inside a cast
+            // target the chain continues outside: the target type stops at the
+            // next `as` without consuming it. In an ordinary type reference a
+            // trailing `as` is an error, mirroring the `?` rule.
+            if (tok.tag == .as_kw and self.in_type_ref) {
+                if (self.in_cast_target) break;
+                self.errorTok(tok, "'as' casts a value in expression position; it is not part of a type", .{});
+                _ = self.advance();
                 break;
             }
 
@@ -1161,6 +1189,13 @@ pub const Parser = struct {
                 const right = self.parseExpr(prec + 1) orelse return left;
                 return self.appendNode(.{ .pipeline = .{ .lhs = left, .rhs = right } });
             },
+            .as_kw => {
+                // `expr as T` (docs/syntax.md §4.8): the `as` token itself was
+                // already consumed; the target is a type reference parsed so
+                // that a following `as` chains the outer expression.
+                const target = self.parseCastTarget() orelse return left;
+                return self.appendNode(.{ .cast_expr = .{ .operand = left, .target = target } });
+            },
             else => {
                 return left;
             },
@@ -1328,6 +1363,7 @@ pub const Parser = struct {
             .lparen => Precedence.postfix.toInt(),
             .lbracket => Precedence.postfix.toInt(),
             .dot => Precedence.postfix.toInt(),
+            .as_kw => Precedence.postfix.toInt(),
             else => null,
         };
     }
@@ -2804,6 +2840,106 @@ test "parser: propagation is rejected in type positions" {
     , "not part of a type");
     try expectParseErrorContaining(std.testing.allocator,
         \\fn f() { let g: fn(i32) -> i32? = h }
+    , "not part of a type");
+}
+
+test "parser: as cast expression" {
+    var res = try runTest(std.testing.allocator,
+        \\fn main() -> u64 {
+        \\    return 42 as u64
+        \\}
+    );
+    defer res.arena.deinit();
+    const body = res.arena.get(declAt(&res, 0).fn_decl.body);
+    const ret = res.arena.get(body.block.stmts.indices[0]);
+    const cast = res.arena.get(ret.return_stmt.value orelse return error.TestUnexpectedNull);
+    try std.testing.expectEqual(@as(std.meta.Tag(Node), .cast_expr), tagOf(cast));
+    const operand = res.arena.get(cast.cast_expr.operand);
+    try std.testing.expectEqual(@as(std.meta.Tag(Node), .int_literal), tagOf(operand));
+    const target = res.arena.get(cast.cast_expr.target);
+    try std.testing.expectEqual(@as(std.meta.Tag(Node), .identifier), tagOf(target));
+    try std.testing.expectEqualStrings("u64", target.identifier.slice(res.source));
+}
+
+test "parser: as casts chain left-associatively" {
+    var res = try runTest(std.testing.allocator,
+        \\fn main() -> u32 {
+        \\    return x as u64 as u32
+        \\}
+    );
+    defer res.arena.deinit();
+    const body = res.arena.get(declAt(&res, 0).fn_decl.body);
+    const ret = res.arena.get(body.block.stmts.indices[0]);
+    const outer = res.arena.get(ret.return_stmt.value orelse return error.TestUnexpectedNull);
+    try std.testing.expectEqual(@as(std.meta.Tag(Node), .cast_expr), tagOf(outer));
+    const outer_target = res.arena.get(outer.cast_expr.target);
+    try std.testing.expectEqualStrings("u32", outer_target.identifier.slice(res.source));
+    const inner = res.arena.get(outer.cast_expr.operand);
+    try std.testing.expectEqual(@as(std.meta.Tag(Node), .cast_expr), tagOf(inner));
+    const inner_target = res.arena.get(inner.cast_expr.target);
+    try std.testing.expectEqualStrings("u64", inner_target.identifier.slice(res.source));
+}
+
+test "parser: as binds tighter than arithmetic and looser than field access" {
+    var res = try runTest(std.testing.allocator,
+        \\fn main() -> i32 {
+        \\    return a + b as i64
+        \\}
+    );
+    defer res.arena.deinit();
+    const body = res.arena.get(declAt(&res, 0).fn_decl.body);
+    const ret = res.arena.get(body.block.stmts.indices[0]);
+    const add = res.arena.get(ret.return_stmt.value orelse return error.TestUnexpectedNull);
+    try std.testing.expectEqual(@as(std.meta.Tag(Node), .binary_op), tagOf(add));
+    const right = res.arena.get(add.binary_op.right);
+    try std.testing.expectEqual(@as(std.meta.Tag(Node), .cast_expr), tagOf(right));
+    const left = res.arena.get(add.binary_op.left);
+    try std.testing.expectEqual(@as(std.meta.Tag(Node), .identifier), tagOf(left));
+
+    var postfix = try runTest(std.testing.allocator,
+        \\fn main() -> i32 {
+        \\    return pair.field as i64
+        \\}
+    );
+    defer postfix.arena.deinit();
+    const pbody = postfix.arena.get(declAt(&postfix, 0).fn_decl.body);
+    const pret = postfix.arena.get(pbody.block.stmts.indices[0]);
+    const pcast = postfix.arena.get(pret.return_stmt.value orelse return error.TestUnexpectedNull);
+    try std.testing.expectEqual(@as(std.meta.Tag(Node), .cast_expr), tagOf(pcast));
+    const poperand = postfix.arena.get(pcast.cast_expr.operand);
+    try std.testing.expectEqual(@as(std.meta.Tag(Node), .field_access), tagOf(poperand));
+}
+
+test "parser: as cast target accepts type constructors" {
+    var res = try runTest(std.testing.allocator,
+        \\fn main() {
+        \\    let a = x as [4]i32
+        \\    let b = y as Option[i32]
+        \\}
+    );
+    defer res.arena.deinit();
+    const body = res.arena.get(declAt(&res, 0).fn_decl.body);
+    const stmt_a = res.arena.get(body.block.stmts.indices[0]);
+    const cast_a = res.arena.get(stmt_a.let_stmt.init_expr orelse return error.TestUnexpectedNull);
+    try std.testing.expectEqual(@as(std.meta.Tag(Node), .cast_expr), tagOf(cast_a));
+    const target_a = res.arena.get(cast_a.cast_expr.target);
+    try std.testing.expectEqual(@as(std.meta.Tag(Node), .array_type), tagOf(target_a));
+
+    const stmt_b = res.arena.get(body.block.stmts.indices[1]);
+    const cast_b = res.arena.get(stmt_b.let_stmt.init_expr orelse return error.TestUnexpectedNull);
+    try std.testing.expectEqual(@as(std.meta.Tag(Node), .cast_expr), tagOf(cast_b));
+    // A one-argument application shares the index-access shape; the type
+    // position passes read it as the generic application `Option[i32]`.
+    const target_b = res.arena.get(cast_b.cast_expr.target);
+    try std.testing.expectEqual(@as(std.meta.Tag(Node), .index_access), tagOf(target_b));
+}
+
+test "parser: as is rejected in type positions" {
+    try expectParseErrorContaining(std.testing.allocator,
+        \\fn f() { let x: i32 as u64 = 1 }
+    , "not part of a type");
+    try expectParseErrorContaining(std.testing.allocator,
+        \\fn f(x: i32 as u8) { }
     , "not part of a type");
 }
 

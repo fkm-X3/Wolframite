@@ -16,15 +16,15 @@ const ferro = @import("ferro.zig");
 
 pub const CoffMachineAmd64: u16 = 0x8664; // IMAGE_FILE_MACHINE_AMD64
 
-pub const CoffRelocRel32: u16 = 4;  // IMAGE_REL_AMD64_REL32
+pub const CoffRelocRel32: u16 = 4; // IMAGE_REL_AMD64_REL32
 pub const CoffRelocAddr64: u16 = 1; // IMAGE_REL_AMD64_ADDR64
 
-pub const ScnCntCode: u32 = 0x00000020;        // IMAGE_SCN_CNT_CODE
+pub const ScnCntCode: u32 = 0x00000020; // IMAGE_SCN_CNT_CODE
 pub const ScnCntInitializedData: u32 = 0x00000040; // IMAGE_SCN_CNT_INITIALIZED_DATA
 pub const ScnCntUninitializedData: u32 = 0x00000080; // IMAGE_SCN_CNT_UNINITIALIZED_DATA
-pub const ScnMemExecute: u32 = 0x20000000;     // IMAGE_SCN_MEM_EXECUTE
-pub const ScnMemRead: u32 = 0x40000000;        // IMAGE_SCN_MEM_READ
-pub const ScnMemWrite: u32 = 0x80000000;       // IMAGE_SCN_MEM_WRITE
+pub const ScnMemExecute: u32 = 0x20000000; // IMAGE_SCN_MEM_EXECUTE
+pub const ScnMemRead: u32 = 0x40000000; // IMAGE_SCN_MEM_READ
+pub const ScnMemWrite: u32 = 0x80000000; // IMAGE_SCN_MEM_WRITE
 
 pub const SymClassExternal: u8 = 2; // IMAGE_SYM_CLASS_EXTERNAL
 pub const SymTypeNull: u16 = 0;
@@ -85,9 +85,14 @@ pub const Writer = struct {
 
     pub fn init(gpa: Allocator) Writer {
         return .{
-            .gpa = gpa, .buf = .empty, .strtab = .empty,
-            .sec_name_offsets = .empty, .sec_characteristics = .empty,
-            .sec_size = .empty, .sec_reloc_count = .empty, .sec_reloc_offset = .empty,
+            .gpa = gpa,
+            .buf = .empty,
+            .strtab = .empty,
+            .sec_name_offsets = .empty,
+            .sec_characteristics = .empty,
+            .sec_size = .empty,
+            .sec_reloc_count = .empty,
+            .sec_reloc_offset = .empty,
         };
     }
 
@@ -158,13 +163,13 @@ pub const Writer = struct {
         var pos: u64 = 0;
 
         // --- COFF file header (20 bytes) ---
-        try putU16(final_buf, &pos, CoffMachineAmd64);       // machine
-        try putU16(final_buf, &pos, SectionCount);           // number_of_sections
-        try putU32(final_buf, &pos, 0);                      // time_date_stamp
+        try putU16(final_buf, &pos, CoffMachineAmd64); // machine
+        try putU16(final_buf, &pos, SectionCount); // number_of_sections
+        try putU32(final_buf, &pos, 0); // time_date_stamp
         try putU32(final_buf, &pos, @intCast(symtab_file_off)); // pointer_to_symbol_table
-        try putU32(final_buf, &pos, @intCast(sym_count));    // number_of_symbols
-        try putU16(final_buf, &pos, 0);                      // size_of_optional_header
-        try putU16(final_buf, &pos, 0x0001);                 // characteristics (RELOCS_STRIPPED)
+        try putU32(final_buf, &pos, @intCast(sym_count)); // number_of_symbols
+        try putU16(final_buf, &pos, 0); // size_of_optional_header
+        try putU16(final_buf, &pos, 0x0001); // characteristics (RELOCS_STRIPPED)
 
         // --- Section table (3 x 40 bytes) ---
         const sec_names = [_][]const u8{ ".text", ".data", ".bss" };
@@ -185,25 +190,31 @@ pub const Writer = struct {
             for (0..8) |k| {
                 try putU8(final_buf, &pos, if (k < name.len) name[k] else 0);
             }
-            try putU32(final_buf, &pos, @intCast(sec_sizes[si]));            // virtual_size
+            try putU32(final_buf, &pos, @intCast(sec_sizes[si])); // virtual_size
             try putU32(final_buf, &pos, @intCast(if (sec_file_offs[si] == 0) 0 else sec_file_offs[si] - section_data_start)); // virtual_address
-            try putU32(final_buf, &pos, @intCast(sec_sizes[si]));            // size_of_raw_data
+            try putU32(final_buf, &pos, @intCast(sec_sizes[si])); // size_of_raw_data
             try putU32(final_buf, &pos, if (sec_sizes[si] == 0) 0 else @intCast(sec_file_offs[si])); // pointer_to_raw_data
             try putU32(final_buf, &pos, if (sec_reloc_counts[si] == 0) 0 else @intCast(sec_reloc_offs[si])); // pointer_to_relocations
-            try putU32(final_buf, &pos, 0);                                  // pointer_to_line_numbers
-            try putU16(final_buf, &pos, @intCast(sec_reloc_counts[si]));     // number_of_relocations
-            try putU16(final_buf, &pos, 0);                                  // number_of_line_numbers
-            try putU32(final_buf, &pos, sec_characteristics[si]);            // characteristics
+            try putU32(final_buf, &pos, 0); // pointer_to_line_numbers
+            try putU16(final_buf, &pos, @intCast(sec_reloc_counts[si])); // number_of_relocations
+            try putU16(final_buf, &pos, 0); // number_of_line_numbers
+            try putU32(final_buf, &pos, sec_characteristics[si]); // characteristics
         }
 
         // --- Section raw data (.text, .data) ---
         {
             var dst = text_file_off;
-            for (input.text) |b| { final_buf[dst] = b; dst += 1; }
+            for (input.text) |b| {
+                final_buf[dst] = b;
+                dst += 1;
+            }
         }
         {
             var dst = data_file_off;
-            for (input.data) |b| { final_buf[dst] = b; dst += 1; }
+            for (input.data) |b| {
+                final_buf[dst] = b;
+                dst += 1;
+            }
         }
 
         // --- Relocation tables (.text then .data) ---
@@ -226,27 +237,31 @@ pub const Writer = struct {
         while (si < SectionCount) : (si += 1) {
             const name = sec_names[si];
             var sym_name: [8]u8 = undefined;
-            for (0..8) |k| { sym_name[k] = if (k < name.len) name[k] else 0; }
+            for (0..8) |k| {
+                sym_name[k] = if (k < name.len) name[k] else 0;
+            }
             // symbol entry: name(8) + value(4) + section_number(2) + type(2) + storage_class(1) + aux_count(1)
-            for (0..8) |k| { try putU8(final_buf, &pos, sym_name[k]); }
-            try putU32(final_buf, &pos, 0);                                   // value
-            try putI16(final_buf, &pos, @intCast(section_number));            // section_number
-            try putU16(final_buf, &pos, SymTypeNull);                         // type
-            try putU8(final_buf, &pos, SymClassExternal);                     // storage_class
-            try putU8(final_buf, &pos, 1);                                    // number_of_aux_symbols
-            _ = try sym_index_map.put(name, @as(u32, @intCast(section_number)));    // symbol index = section_number
+            for (0..8) |k| {
+                try putU8(final_buf, &pos, sym_name[k]);
+            }
+            try putU32(final_buf, &pos, 0); // value
+            try putI16(final_buf, &pos, @intCast(section_number)); // section_number
+            try putU16(final_buf, &pos, SymTypeNull); // type
+            try putU8(final_buf, &pos, SymClassExternal); // storage_class
+            try putU8(final_buf, &pos, 1); // number_of_aux_symbols
+            _ = try sym_index_map.put(name, @as(u32, @intCast(section_number))); // symbol index = section_number
             section_number += 1;
 
             // aux section record.
-            try putU32(final_buf, &pos, @intCast(sec_sizes[si]));             // size
-            try putU16(final_buf, &pos, @intCast(sec_reloc_counts[si]));      // number_of_relocations
-            try putU16(final_buf, &pos, 0);                                   // number_of_line_numbers
-            try putU32(final_buf, &pos, 0);                                   // checksum
-            try putU16(final_buf, &pos, 0);                                   // number
-            try putU8(final_buf, &pos, 0);                                    // selection
-            try putU8(final_buf, &pos, 0);                                    // pad0
-            try putU8(final_buf, &pos, 0);                                    // pad1
-            try putU8(final_buf, &pos, 0);                                    // pad2
+            try putU32(final_buf, &pos, @intCast(sec_sizes[si])); // size
+            try putU16(final_buf, &pos, @intCast(sec_reloc_counts[si])); // number_of_relocations
+            try putU16(final_buf, &pos, 0); // number_of_line_numbers
+            try putU32(final_buf, &pos, 0); // checksum
+            try putU16(final_buf, &pos, 0); // number
+            try putU8(final_buf, &pos, 0); // selection
+            try putU8(final_buf, &pos, 0); // pad0
+            try putU8(final_buf, &pos, 0); // pad1
+            try putU8(final_buf, &pos, 0); // pad2
         }
 
         // Input symbols.
@@ -262,7 +277,9 @@ pub const Writer = struct {
             var use_strtab = false;
             var strtab_name_off: u64 = 0;
             if (sym.name.len <= 8) {
-                for (0..8) |k| { sym_name[k] = if (k < sym.name.len) sym.name[k] else 0; }
+                for (0..8) |k| {
+                    sym_name[k] = if (k < sym.name.len) sym.name[k] else 0;
+                }
             } else {
                 use_strtab = true;
                 // Offset within the string table measured from the string table
@@ -271,9 +288,13 @@ pub const Writer = struct {
                 strtab_name_off = strtab_size;
                 // first 4 bytes of name field = offset with the high bit
                 // (0x80000000) set on the most significant byte; next 4 = 0.
-                for (0..4) |k| { sym_name[k] = @as(u8, @truncate((strtab_name_off >> @intCast(k * 8)) & 0xFF)); }
+                for (0..4) |k| {
+                    sym_name[k] = @as(u8, @truncate((strtab_name_off >> @intCast(k * 8)) & 0xFF));
+                }
                 sym_name[3] = @as(u8, sym_name[3] | 0x80);
-                for (4..8) |k| { sym_name[k] = 0; }
+                for (4..8) |k| {
+                    sym_name[k] = 0;
+                }
                 strtab_size += @as(u64, sym.name.len) + 1;
             }
 
@@ -282,24 +303,26 @@ pub const Writer = struct {
             const defined = sym.section_idx != SectionUndefined;
             const aux_count: u8 = if (defined) 1 else 0;
 
-            for (0..8) |k| { try putU8(final_buf, &pos, sym_name[k]); }
-            try putU32(final_buf, &pos, @intCast(sym.value));                  // value
-            try putI16(final_buf, &pos, @intCast(sec_num));                    // section_number
-            try putU16(final_buf, &pos, sym_type);                             // type
-            try putU8(final_buf, &pos, SymClassExternal);                      // storage_class
-            try putU8(final_buf, &pos, aux_count);                             // number_of_aux_symbols
+            for (0..8) |k| {
+                try putU8(final_buf, &pos, sym_name[k]);
+            }
+            try putU32(final_buf, &pos, @intCast(sym.value)); // value
+            try putI16(final_buf, &pos, @intCast(sec_num)); // section_number
+            try putU16(final_buf, &pos, sym_type); // type
+            try putU8(final_buf, &pos, SymClassExternal); // storage_class
+            try putU8(final_buf, &pos, aux_count); // number_of_aux_symbols
 
             if (defined) {
                 // aux symbol record.
-                try putU32(final_buf, &pos, @intCast(sym.size));               // size
-                try putU16(final_buf, &pos, 0);                                // number_of_relocations
-                try putU16(final_buf, &pos, 0);                                // number_of_line_numbers
-                try putU32(final_buf, &pos, 0);                                // checksum
-                try putU16(final_buf, &pos, 0);                                // number
-                try putU8(final_buf, &pos, 0);                                 // selection
-                try putU8(final_buf, &pos, 0);                                 // pad0
-                try putU8(final_buf, &pos, 0);                                 // pad1
-                try putU8(final_buf, &pos, 0);                                 // pad2
+                try putU32(final_buf, &pos, @intCast(sym.size)); // size
+                try putU16(final_buf, &pos, 0); // number_of_relocations
+                try putU16(final_buf, &pos, 0); // number_of_line_numbers
+                try putU32(final_buf, &pos, 0); // checksum
+                try putU16(final_buf, &pos, 0); // number
+                try putU8(final_buf, &pos, 0); // selection
+                try putU8(final_buf, &pos, 0); // pad0
+                try putU8(final_buf, &pos, 0); // pad1
+                try putU8(final_buf, &pos, 0); // pad2
             }
         }
 
@@ -311,7 +334,9 @@ pub const Writer = struct {
         // write long names (>8 bytes).
         for (input.symbols) |sym| {
             if (sym.name.len > 8) {
-                for (sym.name) |b| { try putU8(final_buf, &pos, b); }
+                for (sym.name) |b| {
+                    try putU8(final_buf, &pos, b);
+                }
                 try putU8(final_buf, &pos, 0);
             }
         }
@@ -335,9 +360,9 @@ pub const Writer = struct {
             };
             // For PE/COFF, addend is implicit at the site; r.addend is ignored.
             var reloc_cursor = if (r.section_idx == 1) text_reloc_cursor else data_reloc_cursor;
-            try putU32(final_buf, &reloc_cursor, @as(u32, @intCast(r.offset)));   // virtual_address
-            try putU32(final_buf, &reloc_cursor, sym_index);             // symbol_table_index
-            try putU16(final_buf, &reloc_cursor, r_type);                // type
+            try putU32(final_buf, &reloc_cursor, @as(u32, @intCast(r.offset))); // virtual_address
+            try putU32(final_buf, &reloc_cursor, sym_index); // symbol_table_index
+            try putU16(final_buf, &reloc_cursor, r_type); // type
             if (r.section_idx == 1) {
                 text_reloc_cursor += CoffRelocSize;
             } else {
@@ -440,10 +465,7 @@ fn readU16(bytes: []const u8, off: usize) u16 {
 }
 
 fn readU32(bytes: []const u8, off: usize) u32 {
-    return @as(u32, bytes[off])
-        | (@as(u32, bytes[off + 1]) << 8)
-        | (@as(u32, bytes[off + 2]) << 16)
-        | (@as(u32, bytes[off + 3]) << 24);
+    return @as(u32, bytes[off]) | (@as(u32, bytes[off + 1]) << 8) | (@as(u32, bytes[off + 2]) << 16) | (@as(u32, bytes[off + 3]) << 24);
 }
 
 fn readU64(bytes: []const u8, off: usize) u64 {
@@ -468,12 +490,9 @@ test "writeObject round-trip: sections, symbols, and relocations parse back" {
     const data_bytes = [_]u8{ 'h', 'e', 'l', 'l', 'o', 0 };
 
     const symbols = &.{
-        Symbol{ .name = "_main", .section_idx = 1, .value = 0, .size = 4,
-            .binding = .global, .is_func = true },
-        Symbol{ .name = "__g0", .section_idx = 2, .value = 0, .size = 6,
-            .binding = .global, .is_func = false },
-        Symbol{ .name = "puts", .section_idx = SectionUndefined, .value = 0, .size = 0,
-            .binding = .global, .is_func = false },
+        Symbol{ .name = "_main", .section_idx = 1, .value = 0, .size = 4, .binding = .global, .is_func = true },
+        Symbol{ .name = "__g0", .section_idx = 2, .value = 0, .size = 6, .binding = .global, .is_func = false },
+        Symbol{ .name = "puts", .section_idx = SectionUndefined, .value = 0, .size = 0, .binding = .global, .is_func = false },
     };
 
     const relocs = &.{
@@ -515,7 +534,7 @@ test "writeObject round-trip: sections, symbols, and relocations parse back" {
     // --- Section raw data ---
     const text_off = readU32(bytes, sh_text_off + 20);
     try std.testing.expectEqual(20 + 40 * 3, text_off);
-    try std.testing.expectEqualSlices(u8, bytes[text_off..text_off + 4], &[_]u8{ 0x48, 0x89, 0xf8, 0xc3 });
+    try std.testing.expectEqualSlices(u8, bytes[text_off .. text_off + 4], &[_]u8{ 0x48, 0x89, 0xf8, 0xc3 });
 
     // --- Symbol table ---
     // Layout: null(0), .text sym(1)+aux(2), .data sym(3)+aux(4), .bss sym(5)+aux(6),

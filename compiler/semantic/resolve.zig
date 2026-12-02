@@ -578,6 +578,10 @@ pub const Resolver = struct {
                 }
             },
             .try_propagate, .move_expr, .deref => |inner| try self.resolveAt(.value, inner),
+            .cast_expr => |c| {
+                try self.resolveAt(.value, c.operand);
+                try self.resolveTypeRef(c.target);
+            },
             .region_expr => |r| {
                 if (r.allocator) |alloc_ty| {
                     try self.resolveTypeRef(alloc_ty);

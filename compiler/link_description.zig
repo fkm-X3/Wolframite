@@ -81,7 +81,7 @@ const required_fields = [_][]const u8{
 /// Strip the surrounding double-quotes from a string-literal lexeme.
 /// The lexer guarantees the literal is properly terminated, so this is safe.
 fn unquoteStringLiteral(s: []const u8) []const u8 {
-    if (s.len >= 2 and s[0] == '"' and s[s.len - 1] == '"') return s[1..s.len - 1];
+    if (s.len >= 2 and s[0] == '"' and s[s.len - 1] == '"') return s[1 .. s.len - 1];
     return s;
 }
 
@@ -123,7 +123,7 @@ pub fn extractLinkDescription(
     arena: *AstArena,
     source: []const u8,
     module_node: NodeIdx,
-) LinkDescriptionError !ferro.LinkDescription {
+) LinkDescriptionError!ferro.LinkDescription {
     const mod = arena.get(module_node);
     if (mod.* != .module) return error.NotALinkDescription;
 
@@ -220,7 +220,7 @@ pub fn extractLinkDescription(
 /// Convert an extracted `LinkDescription` into validated `LinkOptions`, ready
 /// to pass to `Tungsten.ferro.linkObject`. This is the "compile Wolframite →
 /// feed Ferro" mapping.
-pub fn linkDescriptionToOptions(desc: ferro.LinkDescription) ferro.LinkDescriptionError !ferro.LinkOptions {
+pub fn linkDescriptionToOptions(desc: ferro.LinkDescription) ferro.LinkDescriptionError!ferro.LinkOptions {
     return try ferro.linkOptionsFromDescription(desc);
 }
 
@@ -234,7 +234,7 @@ pub fn linkDescriptionToOptions(desc: ferro.LinkDescription) ferro.LinkDescripti
 pub fn compileLinkDescription(
     arena: Allocator,
     source: []const u8,
-) LinkDescriptionError !ferro.LinkDescription {
+) LinkDescriptionError!ferro.LinkDescription {
     var arena_obj = ast.AstArena.init(arena);
     var diag = diagnostics_mod.Diagnostics.init(arena);
     diag.owns_messages = true;

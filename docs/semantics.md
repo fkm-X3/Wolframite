@@ -30,7 +30,7 @@ Implementation targets, per layer:
 | `compiler/semantic/scope.zig` | `SymbolKind` (no `class_type`/`interface_type`), fn-name-as-value symbols |
 | `compiler/semantic/resolve.zig` | capture-env inference, generic instance registration, fn-value resolution |
 | `compiler/semantic/definite_init.zig` | flow-sensitive delayed-binding checks and closure-capture initialization (R46) |
-| `compiler/semantic/typecheck.zig` | typing rules R4–R50, `?` rules R26–R29, constraint eval ordering |
+| `compiler/semantic/typecheck.zig` | typing rules R4–R52, `?` rules R26–R29, constraint eval ordering |
 | `libs/backend/src/ir.zig` + `api.zig` | `function_value` IR type, env-placed direct calls, call-through-ptr with env |
 | `compiler/codegen/lower.zig` | closure lifting + env record construction, hidden-env-param ABI, `?` branch-to-return, monomorphized function emission |
 
@@ -850,6 +850,23 @@ runtime-only fn writing `x` + newline to stdout:
   their address as their value representation. Reads and writes through indices and fields
   use the same checked access paths as locals. A global mutable value persists across
   function calls in one execution.
+- **R52 (`as` casts — explicit numeric conversions).** `expr as T` converts the operand
+  to the target type `T` explicitly; there are no implicit conversions between differing
+  integer widths or signednesses (widths are tightened further in a later rule). The legal
+  matrix: integer↔integer at any width and signedness — widening sign-extends a signed
+  source and zero-extends an unsigned source, narrowing truncates, and equal widths
+  reinterpret the signedness with the destination's signedness defining the value's
+  canonical form; integer↔float — the conversion treats the integer source as signed, so
+  unsigned values above 2⁶³ convert through their signed interpretation; float↔float
+  between `f16`, `f32`, and `f64`; and enum→tag-integer, which reads the variant index the
+  enum aggregate carries in its first slot (the only direction — an integer never becomes
+  an enum). Every other operand/target pair is a compile-time error: struct, `String`,
+  array, slice, reference, function, and `bool` values do not cast, and no cast may
+  reinterpret aggregates. `as` binds at postfix-tight precedence (tighter than every
+  binary and prefix operator) and chains left-associatively; the result is an rvalue, so
+  it cannot be assigned through or address-of'd. A cast over compile-time-known constants
+  folds at compile time with target-width wrapping, making a numeric cast a legal static
+  initializer (R51a); enum tags do not fold.
 
 ## 11. Conformance checklist
 
@@ -878,6 +895,7 @@ Each `docs/syntax.md` surface construct and its binding rule:
 | typed pointer arithmetic, address comparison, computed-pointer safety | R49–R49a |
 | `unsafe { ... }` blocks, the computed-pointer dereference opt-out | R49a, R50 |
 | module-level constants, mutable globals, and checked global access | R51–R51d |
+| `as` cast expressions and the legal conversion matrix | R52 |
 | `?` on `Result`/`Option` | R26–R29 |
 | `match` exhaustiveness with `?` | R28b |
 | comptime generics `first[T]` | R19–R25 |
@@ -889,8 +907,8 @@ Each `docs/syntax.md` surface construct and its binding rule:
 
 A semantic pass or lowering change is complete when:
 1. every rule in the sections that layer owns is implemented and mirrored by a test
-   (compiler tests for R4–R29 and R40–R50; backend tests for R3/R16/R42; lowerer tests for R13–R18,
-   R28, R31, R40–R50); and
+   (compiler tests for R4–R29 and R40–R52; backend tests for R3/R16/R42; lowerer tests for R13–R18,
+   R28, R31, R40–R52); and
 2. `examples/closures.wfr`, `composition.wfr`, `result_errors.wfr`, `pipeline.wfr`,
    and the generic examples all type-check and lower to IR with **zero**
    vtable/`fn_array`/hidden-`this` artifacts.

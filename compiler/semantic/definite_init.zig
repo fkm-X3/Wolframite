@@ -328,6 +328,10 @@ const Analyzer = struct {
             .move_expr,
             .comptime_expr,
             => |inner| self.checkExpr(inner),
+            .cast_expr => |c| {
+                self.checkExpr(c.operand);
+                self.checkExpr(c.target);
+            },
             .call => |c| {
                 self.checkExpr(c.func);
                 for (c.args.indices) |arg| self.checkExpr(arg);

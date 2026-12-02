@@ -1,0 +1,57 @@
+enum Color {
+    Red,
+    Green,
+    Blue,
+}
+
+fn tag(c: Color) -> u64 {
+    return c as u64
+}
+
+fn main() -> i32 {
+    let two31 = 2147483647 as i64
+    let wide = two31 + two31 + 3 as i64
+    let low = wide as i32
+    if low != 1 {
+        return 1
+    }
+    let ratio = low as f64
+    if ratio != 1.0 {
+        return 2
+    }
+    let whole = 3.75 as i32
+    if whole != 3 {
+        return 3
+    }
+    let negative = (-2.5) as i32
+    if negative != -2 {
+        return 4
+    }
+    let shifted = 2147483647 as u32
+    let bumped = shifted + 1 as u32
+    let widened = bumped as u64
+    if widened != shifted as u64 + 1 as u64 {
+        return 5
+    }
+    let reinterpreted = shifted as i32
+    if reinterpreted != 2147483647 {
+        return 6
+    }
+    if 1000 as u8 != 232 as u8 {
+        return 7
+    }
+    if tag(Red) != 0 as u64 {
+        return 8
+    }
+    if tag(Green) != 1 as u64 {
+        return 9
+    }
+    if tag(Blue) != 2 as u64 {
+        return 10
+    }
+    if Blue as u64 != 2 as u64 {
+        return 11
+    }
+    print("casts ok")
+    return 0
+}

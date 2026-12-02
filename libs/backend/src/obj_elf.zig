@@ -166,7 +166,7 @@ pub const Writer = struct {
     }
 
     fn build(self: *Writer, input: ObjectInput) !void {
-        // ---- Phase 1: build string tables and symbol entries in memory ----
+        // ---- Step 1: build string tables and symbol entries in memory ----
         try self.strtab.append(self.gpa, 0); // index 0 = NUL
         try self.shstrtab.append(self.gpa, 0); // index 0 = NUL
 
@@ -186,7 +186,7 @@ pub const Writer = struct {
             try self.strtab.append(self.gpa, 0);
         }
 
-        // ---- Phase 2: count relocs per target section ----
+        // ---- Step 2: count relocs per target section ----
         var num_text_relocs: u32 = 0;
         var num_data_relocs: u32 = 0;
         for (input.relocs) |r| {
@@ -200,7 +200,7 @@ pub const Writer = struct {
         const sym_count = input.symbols.len;
         const symtab_size: u64 = 24 * @as(u64, @intCast(1 + sym_count));
 
-        // ---- Phase 3: register all section metas (indices 0..8) ----
+        // ---- Step 3: register all section metas (indices 0..8) ----
         // Section index 0 is the ELF NULL section (SHT_NULL).
         const S_TEXT: u16 = 1;
         const S_DATA: u16 = 2;
@@ -233,7 +233,7 @@ pub const Writer = struct {
         try self.addSecMeta(.strtab, 0,
             0, shstrtab_size, 0, 0, 1, 0);      // 8: .shstrtab
 
-        // ---- Phase 4: assign sequential file offsets ----
+        // ---- Step 4: assign sequential file offsets ----
         var cursor: u64 = 64; // after ELF header
         var i: usize = 0;
         while (i < self.sec_offset.items.len) : (i += 1) {
@@ -241,7 +241,7 @@ pub const Writer = struct {
             cursor += self.sec_size.items[i];
         }
 
-        // ---- Phase 5: write section contents in order ----
+        // ---- Step 5: write section contents in order ----
         // .text
         try self.buf.appendSlice(self.gpa, input.text);
         // .data
@@ -258,7 +258,7 @@ pub const Writer = struct {
         // .shstrtab content
         try self.buf.appendSlice(self.gpa, self.shstrtab.items);
 
-        // ---- Phase 6: section header array ----
+        // ---- Step 6: section header array ----
         var j: usize = 0;
         while (j < self.sec_type.items.len) : (j += 1) {
             try self.writeSectionHeader(j, shstr_offsets[@intCast(j)]);

@@ -555,6 +555,11 @@ const Fmt = struct {
                 try self.fmtExprWrapped(inner, 15);
                 try self.write("?");
             },
+            .cast_expr => |c| {
+                try self.fmtExprWrapped(c.operand, 15);
+                try self.write(" as ");
+                try self.fmtExpr(c.target);
+            },
             .region_expr => |r| try self.fmtRegion(r),
             .move_expr => |inner| {
                 try self.write("move ");
@@ -596,6 +601,7 @@ const Fmt = struct {
             .pipeline => 1,
             .unary_op => 14,
             .move_expr => 14,
+            .cast_expr => 15,
             .try_propagate, .deref => 15,
             .call, .field_access, .index_access, .generic_app => 15,
             else => 16,

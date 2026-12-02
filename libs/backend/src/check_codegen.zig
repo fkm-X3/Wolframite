@@ -741,3 +741,64 @@ test "check_codegen: conversion opcodes emit decodable machine code (ELF64)" {
     try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0xf3, 0x0f, 0x5a, 0xc0 }) != null); // cvtss2sd
     try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0xf3, 0x0f, 0x11, 0x85 }) != null); // movss store
 }
+
+test "check_codegen: float compares emit ucomis with an ordered-result mask" {
+    const gpa = std.testing.allocator;
+
+    var module = ir.Module.empty;
+    defer module.deinit(gpa);
+    var builder = ir.Builder.init(gpa, &module);
+    const f32_ty = try builder.addFloatType(.f32);
+    const f64_ty = try builder.addFloatType(.f64);
+
+    const func = try builder.addFunction("fcmp_all", f64_ty, 0);
+    builder.setCurrentFunction(func);
+    const entry = try builder.appendBlock();
+    builder.setCurrentBlock(entry);
+
+    const a = try builder.buildFloatConst(f64_ty, 1.5);
+    const b = try builder.buildFloatConst(f64_ty, 2.5);
+    _ = try builder.buildFCmp(.fcmp_oeq, f64_ty, a, b); // ucomisd + sete
+    _ = try builder.buildFCmp(.fcmp_ogt, f64_ty, a, b); // ucomisd + seta
+    const c = try builder.buildFptrunc(f32_ty, a);
+    const d = try builder.buildFptrunc(f32_ty, b);
+    _ = try builder.buildFCmp(.fcmp_olt, f32_ty, c, d); // ucomiss + setb
+    _ = try builder.buildFAdd(f64_ty, a, b); // addsd xmm0, xmm1 (modrm c1)
+    _ = try builder.buildRet(a);
+
+    var cg = codegen.CodeGen.init(gpa, &module);
+    defer cg.deinit();
+    const input = try cg.emitObjectModule();
+    var w = obj_elf.Writer.init(gpa);
+    defer w.deinit();
+    const bytes = try w.writeObject(input);
+    defer gpa.free(bytes);
+
+    const path = "check_codegen_fcmp_test.o";
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = bytes });
+    var object = try ferro.readObject(std.testing.io, gpa, path);
+    defer {
+        object.deinit(gpa);
+        std.Io.Dir.cwd().deleteFile(std.testing.io, path) catch {};
+    }
+
+    var report = try checkObject(gpa, &object);
+    defer report.deinit(gpa);
+    for (report.violations.items) |v| {
+        std.debug.print("violation in {s} at {d}: {s}\n", .{ v.function, v.offset, v.message });
+    }
+    try std.testing.expectEqual(0, report.violations.items.len);
+
+    const text_sec = for (object.sections.items) |*sec| {
+        if (std.mem.eql(u8, sec.name, ".text")) break sec;
+    } else return error.NoTextSection;
+    const text = text_sec.content;
+    try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0x66, 0x0f, 0x2e, 0x85 }) != null); // ucomisd xmm0, [rbp+d]
+    try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0x0f, 0x2f, 0x85 }) != null); // ucomiss xmm0, [rbp+d]
+    try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0x0f, 0x94, 0xc0 }) != null); // sete al
+    try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0x0f, 0x97, 0xc0 }) != null); // seta al
+    try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0x0f, 0x92, 0xc0 }) != null); // setb al
+    try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0x0f, 0x9b, 0xc2 }) != null); // setnp dl
+    try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0x22, 0xc2 }) != null); // and al, dl
+    try std.testing.expect(std.mem.indexOf(u8, text, &[_]u8{ 0xf2, 0x0f, 0x58, 0xc1 }) != null); // addsd xmm0, xmm1
+}

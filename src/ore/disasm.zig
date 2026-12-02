@@ -47,7 +47,7 @@ pub fn cmdDisasm(gpa: Allocator, io: Io, args: []const []const u8) !u8 {
                 hex[hi * 2] = if (hi_nib < 10) '0' + @as(u8, hi_nib) else 'a' + @as(u8, hi_nib - 10);
                 hex[hi * 2 + 1] = if (lo_nib < 10) '0' + @as(u8, lo_nib) else 'a' + @as(u8, lo_nib - 10);
             }
-            printOut(io, "  {x} {s}  {s}", .{ l.offset, hex[0..hi * 2], l.text });
+            printOut(io, "  {x} {s}  {s}", .{ l.offset, hex[0 .. hi * 2], l.text });
             if (l.annotation.len > 0) {
                 printOut(io, "   ; {s}", .{l.annotation});
             }

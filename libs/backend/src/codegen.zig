@@ -432,7 +432,11 @@ pub const CodeGen = struct {
                 try self.o8(0x48);
                 try self.o8(0xb8);
                 try self.emitI64(@bitCast(bits));
-                // movq xmm0, rax
+                // movq xmm0, rax — the 64-bit form needs the operand-size
+                // and REX.W prefixes; without them 0f 6e is the 32-bit movd,
+                // which drops the high half of the float's bit pattern.
+                try self.o8(0x66);
+                try self.o8(0x48);
                 try self.o8(0x0f);
                 try self.o8(0x6e);
                 try self.o8(0xc0);
@@ -567,11 +571,12 @@ pub const CodeGen = struct {
                 try self.o8(0x10);
                 try self.o8(0x8d);
                 try self.emitI32(b);
-                // {mn} xmm0, xmm1 (modrm 0xc0 = mod=11, reg=xmm0, r/m=xmm1)
+                // {mn} xmm0, xmm1 (modrm 0xc1 = mod=11, reg=xmm0, r/m=xmm1;
+                // 0xc0 would name xmm0 twice and double the left operand)
                 try self.o8(mv);
                 try self.o8(0x0f);
                 try self.o8(mn);
-                try self.o8(0xc0);
+                try self.o8(0xc1);
                 // {mv} [rbp + r], xmm0 (modrm 0x85)
                 try self.o8(mv);
                 try self.o8(0x0f);
@@ -610,6 +615,63 @@ pub const CodeGen = struct {
                 try self.o8(0x0f);
                 try self.o8(sc);
                 try self.o8(0xc0);
+                // movzx eax, al
+                try self.o8(0x0f);
+                try self.o8(0xb6);
+                try self.o8(0xc0);
+                // mov [rbp + r], rax
+                try self.o8(0x48);
+                try self.o8(0x89);
+                try self.o8(0x85);
+                try self.emitI32(r);
+            },
+            .fcmp_oeq, .fcmp_one, .fcmp_olt, .fcmp_ole, .fcmp_ogt, .fcmp_oge => |cond| {
+                const r = try self.valueOffsetOf(value_idx);
+                const a = try self.valueOff(ops[0]);
+                const b = try self.valueOff(ops[1]);
+                const float = switch (self.module.getIrType(inst.type_idx)) {
+                    .float => |f| f,
+                    else => unreachable,
+                };
+                const mv: u8 = if (float == .f64) 0xf2 else 0xf3; // movsd/movss prefix
+                const sc: u8 = switch (cond) {
+                    .fcmp_oeq => 0x94, // sete
+                    .fcmp_one => 0x95, // setne
+                    .fcmp_olt => 0x92, // setb
+                    .fcmp_ole => 0x96, // setbe
+                    .fcmp_ogt => 0x97, // seta
+                    .fcmp_oge => 0x93, // setae
+                    else => unreachable,
+                };
+                // {mv} xmm0, [rbp + a] (modrm 0x85 = mod=10, reg=xmm0, r/m=rbp)
+                try self.o8(mv);
+                try self.o8(0x0f);
+                try self.o8(0x10);
+                try self.o8(0x85);
+                try self.emitI32(a);
+                // ucomisd/ucomiss xmm0, [rbp + b]: the ordered comparison.
+                if (float == .f64) {
+                    try self.o8(0x66);
+                    try self.o8(0x0f);
+                    try self.o8(0x2e);
+                } else {
+                    try self.o8(0x0f);
+                    try self.o8(0x2f);
+                }
+                try self.o8(0x85);
+                try self.emitI32(b);
+                // {sc} al: the comparison flag.
+                try self.o8(0x0f);
+                try self.o8(sc);
+                try self.o8(0xc0);
+                // setnp dl: PF clear only when the operands were ordered, so
+                // an unordered pair (NaN) compares false for every operator.
+                try self.o8(0x0f);
+                try self.o8(0x9b);
+                try self.o8(0xc2);
+                // and al, dl
+                try self.o8(0x22);
+                try self.o8(0xc2);
                 // movzx eax, al
                 try self.o8(0x0f);
                 try self.o8(0xb6);
@@ -1029,6 +1091,22 @@ pub const CodeGen = struct {
         };
     }
 
+    /// SSE prefix for a conversion's *source* operand. Slot loads are typed
+    /// by their 8-byte slot (i64) even when they carry a float's bit pattern,
+    /// so any non-float source falls back to the canonical f64 form — the
+    /// same fallback `sourceIntBits` makes for integer widths.
+    fn sourceFloatPrefix(self: *@This(), src_type: ?ir.TypeIdx) !u8 {
+        const t = src_type orelse return 0xf2;
+        return switch (self.module.getIrType(t)) {
+            .float => |f| switch (f) {
+                .f64 => @as(u8, 0xf2),
+                .f32 => @as(u8, 0xf3),
+                else => error.UnsupportedFloatType,
+            },
+            else => 0xf2,
+        };
+    }
+
     /// Source width in bits for an integer conversion operand; unknown types
     /// (parameters) are treated as full 64-bit values, matching the slot
     /// model (narrow ints live extended to 64 bits per their signedness).
@@ -1173,8 +1251,8 @@ pub const CodeGen = struct {
                 try self.storeRaxToFrame(res_off);
             },
             .fptosi => {
-                const src_type = self.sourceTypeOf(func, src_value) orelse return error.UnsupportedConversion;
-                const prefix = try self.floatPrefix(src_type);
+                const src_type = self.sourceTypeOf(func, src_value);
+                const prefix = try self.sourceFloatPrefix(src_type);
                 try self.loadXmm0FromFrame(prefix, src_off);
                 // cvttsd2si/cvttss2si rax, xmm0 (truncate toward zero)
                 try self.o8(prefix);
@@ -1196,13 +1274,13 @@ pub const CodeGen = struct {
                 try self.storeXmm0ToFrame(prefix, res_off);
             },
             .fptrunc, .fpext => {
-                const src_type = self.sourceTypeOf(func, src_value) orelse return error.UnsupportedConversion;
-                const src_prefix = try self.floatPrefix(src_type);
+                const src_type = self.sourceTypeOf(func, src_value);
+                const src_prefix = try self.sourceFloatPrefix(src_type);
                 const dst_prefix = try self.floatPrefix(dst_type_idx);
-                const src_bits: u16 = switch (self.module.getIrType(src_type)) {
+                const src_bits: u16 = if (src_type) |t| switch (self.module.getIrType(t)) {
                     .float => |ft| @backingInt(ft),
                     else => 64,
-                };
+                } else 64;
                 const dst_bits: u16 = switch (self.module.getIrType(dst_type_idx)) {
                     .float => |ft| @backingInt(ft),
                     else => 64,
@@ -1704,7 +1782,7 @@ test "object emission: initialized data global with an intra-data ADDR64 relocat
     try std.testing.expect(found_data_reloc);
 }
 
-test "phase3: closure+prelude program has only wfr_std_ undefined symbols (ELF64)" {
+test "closure+prelude program has only wfr_std_ undefined symbols (ELF64)" {
     const api = @import("api.zig");
     const ctx = try api.Context.init(std.testing.allocator, .linux_x86_64);
     defer ctx.deinit();

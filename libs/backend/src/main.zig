@@ -21,8 +21,8 @@ pub fn main(init: std.process.Init) !void {
     const entry = try builder.appendBlock();
     builder.setCurrentBlock(entry);
 
-    const a = @as(ir.Value, @enumFromInt(0));
-    const b = @as(ir.Value, @enumFromInt(1));
+    const a = @as(ir.Value, @fromBackingInt(@intCast(0)));
+    const b = @as(ir.Value, @fromBackingInt(@intCast(1)));
     const sum = try builder.buildAdd(i32_type, a, b);
     _ = try builder.buildRet(sum);
 

@@ -47,7 +47,7 @@ const Interpreter = struct {
     }
 
     fn slotValue(values: std.AutoArrayHashMapUnmanaged(Value, i64), v: u32) !i64 {
-        return values.get(@enumFromInt(v)) orelse error.MissingValue;
+        return values.get(@fromBackingInt(@intCast(v))) orelse error.MissingValue;
     }
 
     fn allocaBytes(self: *Interpreter, size: u32) !i64 {
@@ -79,18 +79,18 @@ const Interpreter = struct {
         self.depth += 1;
         defer self.depth -= 1;
 
-        const func = &self.module.functions.items[@intFromEnum(func_idx)];
+        const func = &self.module.functions.items[@backingInt(func_idx)];
         if (args.len != func.param_count) return error.ArityMismatch;
 
         var values: std.AutoArrayHashMapUnmanaged(Value, i64) = .{};
         defer values.deinit(self.gpa);
         for (args, 0..) |arg, i| {
-            try values.put(self.gpa, @enumFromInt(@as(u32, @intCast(i))), arg);
+            try values.put(self.gpa, @fromBackingInt(@intCast(@as(u32, @intCast(i)))), arg);
         }
 
         for (func.instructions.items, 0..) |inst, idx| {
             const ops = func.getOperands(inst.operands);
-            const dst: Value = @enumFromInt(func.param_count + @as(u32, @intCast(idx)));
+            const dst: Value = @fromBackingInt(@intCast(func.param_count + @as(u32, @intCast(idx))));
             switch (inst.opcode) {
                 .iconst => {
                     const bits: u64 = (@as(u64, ops[1]) << 32) | ops[0];
@@ -141,13 +141,13 @@ const Interpreter = struct {
                         count += 1;
                     }
                     const ret = if (inst.opcode == .call)
-                        try self.call(@enumFromInt(ops[0]), call_args[0..count])
+                        try self.call(@fromBackingInt(@intCast(ops[0])), call_args[0..count])
                     else blk: {
                         // fn_ptr is stored at record+0; func_addr encoded it
                         // as `FunctionIdx + 1` so 0 stays a null marker.
                         const fn_ptr = try self.readInt(record);
                         if (fn_ptr == 0) return error.NullFnPointer;
-                        break :blk try self.call(@enumFromInt(@as(u32, @intCast(fn_ptr - 1))), call_args[0..count]);
+                        break :blk try self.call(@fromBackingInt(@intCast(@as(u32, @intCast(fn_ptr - 1)))), call_args[0..count]);
                     };
                     try values.put(self.gpa, dst, ret);
                 },

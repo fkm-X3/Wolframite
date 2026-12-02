@@ -122,6 +122,10 @@ pub const Node = union(enum) {
     region_expr: struct { name: StringRef, allocator: ?NodeIdx, body: NodeIdx },
     /// `move expr` explicit move into a binding.
     move_expr: NodeIdx,
+    /// `operand as Target` — an explicit conversion. `target` is a type
+    /// expression node (a type name, generic application, or type
+    /// constructor) interpreted by the type position passes.
+    cast_expr: struct { operand: NodeIdx, target: NodeIdx },
     /// `@name(args)` comptime builtin call.
     comptime_call: struct { name: StringRef, args: NodeList },
 
@@ -377,6 +381,11 @@ fn cloneNode(
         .move_expr => |inner| {
             const operand = try cloneNode(arena, inner, map);
             return appendClone(arena, idx, map, .{ .move_expr = operand });
+        },
+        .cast_expr => |c| {
+            const operand = try cloneNode(arena, c.operand, map);
+            const target = try cloneNode(arena, c.target, map);
+            return appendClone(arena, idx, map, .{ .cast_expr = .{ .operand = operand, .target = target } });
         },
         .let_stmt => |l| {
             const ty = if (l.ty) |t| try cloneNode(arena, t, map) else null;

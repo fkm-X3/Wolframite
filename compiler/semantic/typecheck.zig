@@ -493,6 +493,9 @@ pub const TypeChecker = struct {
                 }
                 break :blk true;
             },
+            // A numeric cast folds at compile time (R52), so a cast over a
+            // static initializer is itself a static initializer.
+            .cast_expr => |c| self.isGlobalInitializer(c.operand),
             .comptime_call => true,
             else => false,
         };
@@ -1192,6 +1195,7 @@ pub const TypeChecker = struct {
             .paren_expr => |p| return self.evalComptime(p),
             .unary_op => |u| return self.evalComptimeUnary(u),
             .binary_op => |b| return self.evalComptimeBinary(b),
+            .cast_expr => |c| return self.evalComptimeCast(node_idx, c),
             .comptime_expr => |inner| return self.evalComptime(inner),
             .comptime_call => {
                 // An evaluated builtin keeps its value, so it is never
@@ -1289,6 +1293,51 @@ pub const TypeChecker = struct {
             },
             else => return ComptimeValue{ .none = {} },
         }
+    }
+
+    /// The comptime value of a cast over a comptime operand (R52): the same
+    /// conversion the runtime `as` performs, applied at compile time. Only the
+    /// exact numeric conversions fold — int↔int with target-width wrapping and
+    /// int→float; float↔float narrowing and enum tags stay runtime conversions.
+    fn evalComptimeCast(self: *TypeChecker, node_idx: NodeIdx, c: anytype) ComptimeValue {
+        const operand = self.evalComptime(c.operand);
+        if (operand == .none) return ComptimeValue{ .none = {} };
+        var target_ty = self.getNodeType(node_idx);
+        if (target_ty == self.void_ty) target_ty = self.inferTypeRef(c.target);
+        switch (self.type_pool.get(target_ty)) {
+            .int => |dst| {
+                switch (operand) {
+                    .int => |v| return ComptimeValue{ .int = self.wrapComptimeInt(v, dst.signed, dst.bits) },
+                    .float => |v| {
+                        if (v >= 9223372036854775808.0 or v < -9223372036854775808.0) return ComptimeValue{ .none = {} };
+                        return ComptimeValue{ .int = self.wrapComptimeInt(@intFromFloat(v), dst.signed, dst.bits) };
+                    },
+                    else => return ComptimeValue{ .none = {} },
+                }
+            },
+            .float => {
+                switch (operand) {
+                    .int => |v| return ComptimeValue{ .float = @floatFromInt(v) },
+                    else => return ComptimeValue{ .none = {} },
+                }
+            },
+            else => return ComptimeValue{ .none = {} },
+        }
+    }
+
+    /// Reinterpret an i64 comptime value through a target integer's width and
+    /// signedness: truncate to `bits`, then sign-extend when the target is
+    /// signed — the comptime mirror of the runtime trunc/sext conversion.
+    fn wrapComptimeInt(_: *TypeChecker, value: i64, signed: bool, bits: u16) i64 {
+        const raw: u64 = @bitCast(value);
+        if (bits >= 64) return @bitCast(raw);
+        const shift: u6 = @intCast(64 - bits);
+        const kept: u64 = raw << shift;
+        if (signed) {
+            const extended: i64 = @bitCast(kept);
+            return extended >> shift;
+        }
+        return @bitCast(kept >> shift);
     }
 
     /// A `comptime if`: the condition is evaluated at compile time and only
@@ -1699,6 +1748,11 @@ pub const TypeChecker = struct {
             .move_expr => |inner| {
                 self.appendTo(buf, len, "move ");
                 self.renderComptimeExprInto(inner, buf, len);
+            },
+            .cast_expr => |c| {
+                self.renderComptimeExprInto(c.operand, buf, len);
+                self.appendTo(buf, len, " as ");
+                self.renderComptimeExprInto(c.target, buf, len);
             },
             .fn_type => |ft| {
                 self.appendTo(buf, len, "fn(");
@@ -2305,6 +2359,7 @@ pub const TypeChecker = struct {
             },
             .try_propagate => |inner| return self.inferPropagate(expr_idx, inner),
             .move_expr => |inner| return self.inferExprType(inner),
+            .cast_expr => |c| return self.inferCast(expr_idx, c),
             .region_expr => |r| {
                 if (r.allocator) |alloc_ty| {
                     _ = self.inferExprType(alloc_ty);
@@ -2474,6 +2529,45 @@ pub const TypeChecker = struct {
         }
         const return_type: TypeIdx = if (f.return_type) |ret| self.inferTypeRef(ret) else self.void_ty;
         return self.functionType(params, return_type);
+    }
+
+    // ========================================================================
+    // Casts (`expr as T`, docs/semantics.md R52)
+    // ========================================================================
+
+    /// Type `operand as Target`: the result is the target type, checked against
+    /// the legal conversion matrix. An unresolved operand (a closure
+    /// placeholder) is accepted permissively, mirroring R11b comparisons.
+    fn inferCast(self: *TypeChecker, expr_idx: NodeIdx, c: anytype) TypeIdx {
+        const operand_ty = self.inferExprType(c.operand);
+        const target_ty = self.inferTypeRef(c.target);
+        const operand_sem = self.type_pool.get(operand_ty);
+        // An unresolved operand or target stays permissive (R11b): the cast
+        // produces the target type and the unification resolve the rest.
+        if (operand_sem == .inferred or self.type_pool.get(target_ty) == .inferred) return target_ty;
+
+        if (!self.castIsLegal(operand_ty, target_ty)) {
+            self.errorAt(expr_idx, "invalid cast from '{s}' to '{s}': only integer, float, and enum-tag conversions are legal", .{
+                self.typeName(operand_ty), self.typeName(target_ty),
+            });
+        }
+        return target_ty;
+    }
+
+    /// The legal cast matrix (R52): int↔int at any width and signedness,
+    /// int↔float, float↔float, enum→tag-integer, and the no-op identity cast.
+    fn castIsLegal(self: *TypeChecker, operand_ty: TypeIdx, target_ty: TypeIdx) bool {
+        if (self.typesEqual(operand_ty, target_ty)) return true;
+        const operand_sem = self.type_pool.get(operand_ty);
+        const target_sem = self.type_pool.get(target_ty);
+        const operand_is_num = operand_sem == .int or operand_sem == .float;
+        const target_is_num = target_sem == .int or target_sem == .float;
+        if (operand_is_num and target_is_num) return true;
+        // An enum value converts to its tag: a plain integer type reads the
+        // variant index the aggregate carries in its first slot.
+        const operand_is_enum = operand_sem == .enum_type or operand_sem == .applied_enum;
+        if (operand_is_enum and target_sem == .int) return true;
+        return false;
     }
 
     // ========================================================================
@@ -3458,6 +3552,10 @@ pub const TypeChecker = struct {
                 self.walkCaptures(p.rhs, cs);
             },
             .try_propagate, .move_expr, .deref => |inner| self.walkCaptures(inner, cs),
+            .cast_expr => |c| {
+                self.walkCaptures(c.operand, cs);
+                self.walkCaptures(c.target, cs);
+            },
             .region_expr => |r| {
                 if (r.allocator) |a| self.walkCaptures(a, cs);
                 self.walkCaptures(r.body, cs);
@@ -7079,4 +7177,113 @@ test "typecheck: Self is not a usable type" {
     defer deinitCheck(&res);
     try std.testing.expect(res.diagnostics.hasErrors());
     try std.testing.expect(hasMessage(&res.diagnostics, "undefined identifier 'Self'"));
+}
+
+test "typecheck: the legal cast matrix is accepted" {
+    var res = try runCheck(std.testing.allocator,
+        \\enum Color { Red, Green, Blue }
+        \\
+        \\fn tag(c: Color) -> u64 {
+        \\    return c as u64
+        \\}
+        \\
+        \\fn main() -> i32 {
+        \\    let narrow = 1000 as i32
+        \\    let widen: u64 = 7 as u32 as u64
+        \\    let to_float = narrow as f64
+        \\    let to_int: i32 = 3.75 as i32
+        \\    let narrow_float: f32 = 2.5 as f32
+        \\    let widen_float = narrow_float as f64
+        \\    let resign: u32 = narrow as u32
+        \\    let same = narrow as i32
+        \\    let tag_value = tag(Green)
+        \\    if tag_value != 2 as u64 { return 1 }
+        \\    if to_float != 1000.0 { return 2 }
+        \\    if to_int != 3 { return 3 }
+        \\    return same
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(!res.diagnostics.hasErrors());
+}
+
+test "typecheck: struct casts are rejected" {
+    var res = try runCheck(std.testing.allocator,
+        \\struct Vec2 { x: i32, y: i32 }
+        \\
+        \\fn main() -> i32 {
+        \\    let v = Vec2 { x: 1, y: 2 }
+        \\    let n = v as i32
+        \\    return n
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(res.diagnostics.hasErrors());
+    try std.testing.expect(hasMessage(&res.diagnostics, "invalid cast from 'Vec2' to 'i32'"));
+}
+
+test "typecheck: string and integer casts are rejected in both directions" {
+    var to_int = try runCheck(std.testing.allocator,
+        \\fn main() -> i32 {
+        \\    let s = "hello"
+        \\    return s as i32
+        \\}
+    );
+    defer deinitCheck(&to_int);
+    try std.testing.expect(hasMessage(&to_int.diagnostics, "invalid cast from 'String' to 'i32'"));
+
+    var to_string = try runCheck(std.testing.allocator,
+        \\fn main() {
+        \\    let n = 42 as String
+        \\}
+    );
+    defer deinitCheck(&to_string);
+    try std.testing.expect(hasMessage(&to_string.diagnostics, "invalid cast from 'i32' to 'String'"));
+}
+
+test "typecheck: int-to-enum and bool casts are rejected" {
+    var to_enum = try runCheck(std.testing.allocator,
+        \\enum Color { Red, Green, Blue }
+        \\
+        \\fn main() {
+        \\    let c = 1 as Color
+        \\}
+    );
+    defer deinitCheck(&to_enum);
+    try std.testing.expect(hasMessage(&to_enum.diagnostics, "invalid cast from 'i32' to 'Color'"));
+
+    var from_bool = try runCheck(std.testing.allocator,
+        \\fn main() -> i32 {
+        \\    let flag = true
+        \\    return flag as i32
+        \\}
+    );
+    defer deinitCheck(&from_bool);
+    try std.testing.expect(hasMessage(&from_bool.diagnostics, "invalid cast from 'bool' to 'i32'"));
+}
+
+test "typecheck: a cast result is an rvalue" {
+    var res = try runCheck(std.testing.allocator,
+        \\fn main() {
+        \\    let p = &(5 as i64)
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(res.diagnostics.hasErrors());
+    try std.testing.expect(hasMessage(&res.diagnostics, "cannot take the address of an rvalue"));
+}
+
+test "typecheck: a numeric cast folds inside a global initializer" {
+    var res = try runCheck(std.testing.allocator,
+        \\let limit: u8 = 1000 as u8
+        \\let scale: f64 = 3 as f64
+        \\
+        \\fn main() -> i32 {
+        \\    if limit != 232 as u8 { return 1 }
+        \\    if scale != 3.0 { return 2 }
+        \\    return 0
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(!res.diagnostics.hasErrors());
 }
