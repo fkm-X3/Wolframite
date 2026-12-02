@@ -24,6 +24,7 @@ pub fn isBuiltinTypeName(name: []const u8) bool {
         std.mem.eql(u8, name, "i32") or std.mem.eql(u8, name, "i64") or
         std.mem.eql(u8, name, "u8") or std.mem.eql(u8, name, "u16") or
         std.mem.eql(u8, name, "u32") or std.mem.eql(u8, name, "u64") or
+        std.mem.eql(u8, name, "usize") or std.mem.eql(u8, name, "isize") or
         std.mem.eql(u8, name, "f32") or std.mem.eql(u8, name, "f64") or
         std.mem.eql(u8, name, "bool") or std.mem.eql(u8, name, "String") or
         std.mem.eql(u8, name, "void");

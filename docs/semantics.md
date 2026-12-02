@@ -804,23 +804,25 @@ runtime-only fn writing `x` + newline to stdout:
   `<`, `>`, `<=`, and `>=`; relational comparisons use unsigned address order. Arithmetic and
   comparison do not access memory or check allocation bounds, and computed pointers may cross
   parameter and return boundaries as ordinary reference values.
-- **R49a (computed-pointer dereference).** Dereferencing a pointer produced by R49 arithmetic
-  requires an `unsafe` block (R50). Parentheses and local aliases preserve this classification;
-  assignment to a local binding marks it conservatively even if a later assignment would
-  replace the computed value. Safe code accesses arrays and slices through R47a/R48a checked
-  indexing instead. R44 storage origins propagate through pointer arithmetic, so arithmetic
-  cannot make a reference to local storage legal to return or otherwise escape.
+- **R49a (computed/raw-pointer dereference).** Dereferencing a pointer produced by R49 arithmetic
+  or by the integer-to-pointer and pointer-to-pointer conversions of R52a requires an `unsafe`
+  block (R50). Parentheses and local aliases preserve this classification; assignment to a local
+  binding marks it conservatively even if a later assignment would replace the computed or raw
+  value. Safe code accesses arrays and slices through R47a/R48a checked indexing instead. R44
+  storage origins propagate through pointer arithmetic, so arithmetic cannot make a reference to
+  local storage legal to return or otherwise escape.
 - **R50 (`unsafe` blocks — the single escape hatch).** `unsafe { ... }` is a block expression
   that evaluates its body in a context where the unsafe-only memory operations are permitted.
   It is the language's only opt-out: there are no attributes and no per-function annotations,
   so unsafe code remains a greppable review surface. Inside an unsafe block the R49a
-  computed-pointer dereference is permitted (pointer↔integer casts and bitcasts join it
-  once those casts exist). Every check that is not unsafe-gated still applies inside: R43 mutability, R44
+  computed/raw-pointer dereference and the R52a pointer conversions and bitcasts are permitted.
+  Every check that is not unsafe-gated still applies inside: R43 mutability, R44
   storage escape, R45 borrows, R46 definite initialization, and R47a/R48a bounds checks are
   unchanged, and the block is an ordinary scope for name resolution and borrows (R45a). The
   block's value is its trailing expression, or unit when it has none; nesting is legal and
-  redundant. The permission is lexical and does not transfer: a computed pointer carried out
-  of an unsafe block stays classified by R49a, so dereferencing it outside still errors.
+  redundant. The permission is lexical and does not transfer: a computed or raw pointer
+  carried out of an unsafe block stays classified by R49a, so dereferencing it outside still
+  errors.
   Unsafe blocks have no runtime representation: lowering emits the inner block unchanged,
   and no IR, ABI, or object state records them.
 - **R51 (module-level constants and mutable globals).** A top-level `let name = init`
@@ -852,21 +854,44 @@ runtime-only fn writing `x` + newline to stdout:
   function calls in one execution.
 - **R52 (`as` casts — explicit numeric conversions).** `expr as T` converts the operand
   to the target type `T` explicitly; there are no implicit conversions between differing
-  integer widths or signednesses (R53). The legal
-  matrix: integer↔integer at any width and signedness — widening sign-extends a signed
-  source and zero-extends an unsigned source, narrowing truncates, and equal widths
-  reinterpret the signedness with the destination's signedness defining the value's
-  canonical form; integer↔float — the conversion treats the integer source as signed, so
-  unsigned values above 2⁶³ convert through their signed interpretation; float↔float
-  between `f16`, `f32`, and `f64`; and enum→tag-integer, which reads the variant index the
-  enum aggregate carries in its first slot (the only direction — an integer never becomes
-  an enum). Every other operand/target pair is a compile-time error: struct, `String`,
-  array, slice, reference, function, and `bool` values do not cast, and no cast may
-  reinterpret aggregates. `as` binds at postfix-tight precedence (tighter than every
-  binary and prefix operator) and chains left-associatively; the result is an rvalue, so
-  it cannot be assigned through or address-of'd. A cast over compile-time-known constants
-  folds at compile time with target-width wrapping, making a numeric cast a legal static
-  initializer (R51a); enum tags do not fold.
+  integer widths or signednesses (R53). The ordinary numeric matrix is: integer↔integer
+  at any width and signedness — widening sign-extends a signed source and zero-extends an
+  unsigned source, narrowing truncates, and equal widths reinterpret the signedness with
+  the destination's signedness defining the value's canonical form; integer↔float, except
+  equal-width `f32`/`f64` pairs — the conversion treats the integer source as signed, so
+  unsigned values above 2⁶³ convert through their signed interpretation; float↔float between
+  `f16`, `f32`, and `f64`; and enum→tag-integer, which reads the variant index the enum
+  aggregate carries in its first slot (the only direction — an integer never becomes an
+  enum). Equal-width `f32`/`f64` and integer pairs instead belong to R52a and reinterpret
+  their bits; `f16` integer conversions remain numeric. Every other
+  operand/target pair outside R52a is a compile-time error: struct, `String`, array, slice,
+  function, and `bool` values do not cast, and no cast may reinterpret aggregates. `as`
+  binds at postfix-tight precedence (tighter than every binary and prefix operator) and
+  chains left-associatively; the result is an rvalue, so it cannot be assigned through or
+  address-of'd. An ordinary numeric cast over compile-time-known constants folds at compile
+  time with target-width wrapping, making it a legal static initializer (R51a); enum tags
+  and R52a bitcasts do not fold.
+- **R52a (unsafe pointer interop and bitcasts).** Inside `unsafe` (R50), a reference may be
+  cast to `usize` or `isize` with `ptrtoint`, and a `usize` or `isize` may be cast to any
+  reference type with `inttoptr`. Other integer types do not participate in pointer↔integer
+  conversion even when their representation happens to have the same width. Two differently
+  typed references may be cast with `bitcast`, preserving their address bits and the target's
+  reference mutability; this includes conversion to a byte reference for allocator and
+  storage code. An `f32` or `f64` and an integer of equal width may also be cast with
+  `bitcast` (`f64 ↔ u64`, `f64 ↔ i64`, `f32 ↔ u32`, and `f32 ↔ i32`): the bits are preserved rather
+  than numerically converted. Every R52a cast outside `unsafe` is a semantic error naming
+  the required escape hatch. Integer-to-pointer and pointer-to-pointer results are raw
+  pointers whose dereference remains unsafe-gated by R49a even after they leave the creating
+  block. These operations do not validate addresses, allocation provenance, alignment, or
+  floating-point values; the unsafe block is the programmer's assertion that those invariants
+  hold. All non-unsafe-gated checks remain active.
+- **R52b (pointer-width integer aliases).** `usize` and `isize` are the unsigned and signed
+  integer aliases whose width is the selected target's pointer width. All currently supported
+  targets are x86-64, so they respectively have the representation and arithmetic rules of
+  `u64` and `i64`. They are ordinary integer types for literal inference, arithmetic, array
+  and slice indices, `@sizeOf`/`@alignOf` results, and generic type arguments. Only these
+  aliases, not every same-width integer spelling, are the integer side
+  of R52a pointer conversions.
 - **R53 (strict integer widths and literal inference).** Integer types differ when their
   widths or signednesses differ. There is no implicit conversion of an already-typed integer
   expression: widening, narrowing, and signedness changes all require `as`. Arithmetic,
@@ -909,9 +934,9 @@ Each `docs/syntax.md` surface construct and its binding rule:
 | fixed-length array types, literals, value copies, checked indexing | R47–R47a |
 | slice views, read-only `.len`, checked indexing/ranges, iteration | R48–R48b |
 | typed pointer arithmetic, address comparison, computed-pointer safety | R49–R49a |
-| `unsafe { ... }` blocks, the computed-pointer dereference opt-out | R49a, R50 |
+| `unsafe { ... }` blocks, computed/raw-pointer and cast opt-outs | R49a, R50, R52a |
 | module-level constants, mutable globals, and checked global access | R51–R51d |
-| `as` cast expressions and the legal conversion matrix | R52 |
+| `as` casts, pointer interop, bitcasts, and pointer-width aliases | R52–R52b |
 | strict integer widths and expected-type literal inference | R53–R53a |
 | `?` on `Result`/`Option` | R26–R29 |
 | `match` exhaustiveness with `?` | R28b |

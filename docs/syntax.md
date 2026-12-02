@@ -196,6 +196,11 @@ value, no conversion is implicit: arithmetic and comparison operands must have t
 and signedness, and assignments and returns may not narrow or otherwise convert that value.
 Use `as` explicitly, as in `small as i64 + large` or `large as i32` (R53).
 
+`usize` and `isize` are respectively the unsigned and signed integer aliases whose width
+matches the target pointer width. On every currently supported x86-64 target they are
+`u64` and `i64`; they can be used anywhere an ordinary integer type is accepted, including
+array indices, sizes, arithmetic, and pointer roundtrips inside `unsafe` (R52a/R52b).
+
 ### 4.7 Control flow
 
 ```
@@ -350,27 +355,44 @@ left-associatively, so `-x as u64` is `-(x as u64)` and `x as u64 as u32` is
 `(x as u64) as u32`. The target is a type reference (§4.17): a type name, a
 generic application, or a type constructor.
 
-The legal conversions (docs/semantics.md R52):
+The ordinary numeric conversions (docs/semantics.md R52) are:
 
 - **integer ↔ integer** at any width and signedness: widening sign-extends a
   signed source and zero-extends an unsigned one, narrowing truncates, and
   equal widths reinterpret the signedness;
-- **integer ↔ float**: `sitofp`/`fptosi`; float→int truncates toward zero;
+- **integer ↔ float**, except equal-width `f32`/`f64` pairs: `sitofp`/`fptosi`;
+  float→int truncates toward zero;
 - **float ↔ float**: widening and narrowing between `f16`/`f32`/`f64`;
 - **enum → tag-integer**: reads the variant index the enum aggregate carries.
 
-Everything else is rejected with a diagnostic — struct, `String`, array, slice,
-reference, function, and `bool` values do not cast. Pointer↔integer conversions
-and bit-level reinterpretations are not part of the language yet. A cast
-expression is an rvalue: it cannot be assigned through or address-of'd. A cast
-over compile-time constants folds at compile time, so `1000 as u8` is the
-constant `232`:
+The following reinterpretations are legal only inside `unsafe` (R52a):
+
+- **reference → `usize`/`isize`** with `ptrtoint`, and the reverse with
+  `inttoptr`; other integer types are not pointer-interop targets;
+- **reference → differently typed reference** with a same-width `bitcast`,
+  including casts to byte references such as `&i32 as &u8`;
+- **`f32`/`f64` ↔ integer of the same width** with `bitcast`, such as
+  `f64 ↔ u64`. This preserves the bits rather than converting the numeric value.
+  Use a different-width numeric conversion when value conversion is intended;
+  `f16` integer conversions remain numeric.
+
+A pointer created from an integer or by a pointer-to-pointer bitcast is raw:
+dereferencing it also requires `unsafe`, even when the pointer is carried out of
+the block that created it. Everything outside the matrices above is rejected —
+in particular struct, `String`, array, slice, function, and `bool` values cannot
+be reinterpreted. A cast expression is an rvalue: it cannot be assigned through
+or address-of'd. An ordinary numeric cast over compile-time constants folds at
+compile time, so `1000 as u8` is the constant `232`; unsafe bitcasts do not fold:
 
 ```wfr
 let narrow = 1000 as u8        // 232 — truncation wraps modulo the width
 let ratio = 3 as f64           // 3.0
 let whole = 3.75 as i32        // 3 — truncates toward zero
 let tag = color as u64         // the enum variant's index
+let bits = unsafe { 1.0 as u64 }       // 0x3ff0000000000000
+let restored = unsafe { bits as f64 }  // 1.0
+let address = unsafe { pointer as usize }
+let same_pointer = unsafe { address as &i32 }
 ```
 
 Taking the address of a literal, call result, arithmetic result, or other rvalue is
@@ -422,9 +444,10 @@ access memory or check allocation bounds, and computed pointers may be passed an
 returned as ordinary reference values.
 
 Dereferencing a pointer produced by arithmetic requires an `unsafe` block. Local
-aliases and assignments conservatively retain that requirement. Safe code uses
-array or slice indexing for memory access, retaining the corresponding bounds
-checks. See `docs/semantics.md` R49.
+aliases and assignments conservatively retain that requirement, as they do for raw
+pointers created by the integer/pointer conversions and pointer bitcasts in §4.8.1.
+Safe code uses array or slice indexing for memory access, retaining the corresponding
+bounds checks. See `docs/semantics.md` R49/R52a.
 
 ### 4.9 Struct initializers
 
@@ -599,8 +622,9 @@ No lifetime annotations anywhere. References `&T` carry no lifetime
 arguments; the compiler infers region lifetimes.
 
 A type reference also appears as the target of an `as` cast (`x as u64`,
-§4.8.1). Pointer↔integer conversions and bit-level reinterpretations are not
-part of the language yet, so cast targets name value types only.
+§4.8.1), including a reference target for the unsafe pointer conversions.
+`usize` and `isize` name the target-pointer-width unsigned and signed integer
+aliases (64 bits on all current x86-64 targets).
 
 ### 4.18 Arrays
 
@@ -684,12 +708,13 @@ rule while producing one byte as an `i32` character.
 `unsafe { ... }` is a block expression that evaluates its body in a context where the
 unsafe-only memory operations are permitted. It is the language's **only** opt-out:
 there are no attributes and no per-function annotations, so unsafe code stays a
-greppable review surface. Inside an unsafe block a computed pointer (R49 arithmetic)
-may be dereferenced with `.*`; the identical dereference outside an unsafe block is a
-semantic error. Every always-on check is unchanged inside: reference mutability (R43),
-storage-escape checks (R44), borrows (R45), definite initialization (R46), and bounds
-checks (R47a/R48a) all still apply, and the block is an ordinary scope for names and
-borrows.
+greppable review surface. Inside an unsafe block a computed or raw pointer may be
+dereferenced with `.*`; pointer↔`usize`/`isize` conversions, pointer-to-pointer
+bitcasts, and same-width float/integer bitcasts are also permitted (R52a). The
+identical operations outside an unsafe block are semantic errors. Every always-on
+check is unchanged inside: reference mutability (R43), storage-escape checks (R44),
+borrows (R45), definite initialization (R46), and bounds checks (R47a/R48a) all still
+apply, and the block is an ordinary scope for names and borrows.
 
 ```wfr
 fn walkSum(data: &i32, count: i32) -> i32 {
@@ -706,8 +731,9 @@ fn walkSum(data: &i32, count: i32) -> i32 {
 The block's value is its trailing expression, or unit when it has none. Nesting
 `unsafe` blocks is legal but redundant. The permission is lexical and does not
 transfer: a computed pointer carried out of an unsafe block stays classified by R49a,
-so dereferencing it outside still errors. An unsafe block has no runtime
-representation — it lowers exactly as its inner block.
+and a raw pointer created by R52a stays raw, so dereferencing either outside still
+errors. An unsafe block has no runtime representation — it lowers exactly as its
+inner block.
 
 ## 5. Removed constructs → replacements
 
@@ -828,6 +854,7 @@ The grammar above is the target for every rewritten example:
 | `pipeline.wfr` (new) | `\|>`, chained pipelines, hole `_` |
 | `pointers.wfr` | references, dereference, address-of, pointer arithmetic and comparison |
 | `unsafe.wfr` (new) | `unsafe { ... }` blocks, computed-pointer dereference inside `unsafe`, checked indexing beside unsafe code |
+| `casts.wfr` | numeric and enum casts, unsafe pointer-width roundtrips, pointer and `f64`/`u64` bitcasts, `usize`/`isize` |
 
 ## 8. Grammar notes / edge cases
 

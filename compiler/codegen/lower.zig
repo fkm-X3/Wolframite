@@ -1935,13 +1935,9 @@ pub const Lowerer = struct {
         return self.ctx.buildIntConst(self.i64_ty, 0);
     }
 
-    /// Lower `operand as T` (docs/semantics.md R52) to the conversion opcodes:
-    /// widening integers sign- or zero-extend by the source's signedness,
-    /// narrowing integers truncate, equal-width re-signed integers go through
-    /// the same extension opcode (a register-level no-op), int↔float converts
-    /// with sitofp/fptosi, and float↔float widens or narrows. An enum operand
-    /// converts to its tag: the variant index in the first slot of its
-    /// aggregate representation.
+    /// Lower `operand as T` (docs/semantics.md R52/R52a) to the conversion
+    /// opcodes. Numeric conversions preserve values, while pointer conversions
+    /// and equal-width scalar bitcasts preserve their raw slot bits.
     fn lowerCast(self: *Lowerer, node_idx: NodeIdx, c: anytype) !api.Value {
         const target_ty = self.exprType(node_idx);
         const target_sem = self.type_pool.get(target_ty);
@@ -1950,18 +1946,25 @@ pub const Lowerer = struct {
 
         var value = try self.lowerExpr(c.operand);
         var effective_src = src_sem;
+        const target_ir = self.irTypeForSem(target_sem);
 
-        switch (src_sem) {
-            .enum_type, .applied_enum => {
+        switch (self.checker.castKind(src_ty, target_ty)) {
+            .identity => return value,
+            .ptr_to_int => return self.ctx.buildPtrToInt(target_ir, value),
+            .int_to_ptr => return self.ctx.buildIntToPtr(target_ir, value),
+            .bitcast => return self.ctx.buildBitcast(target_ir, value),
+            .enum_tag => {
                 // The aggregate's value representation is its block address;
                 // the tag word at offset 0 is the i64 being converted.
                 value = try self.ctx.buildLoad(self.i64_ty, value);
                 effective_src = .{ .int = .{ .signed = true, .bits = 64 } };
             },
-            else => {},
+            .numeric => {},
+            .invalid => {
+                self.codegenError(node_idx, "invalid cast cannot be lowered", .{});
+                return value;
+            },
         }
-
-        const target_ir = self.irTypeForSem(target_sem);
 
         switch (target_sem) {
             .int => |dst| switch (effective_src) {
@@ -4612,6 +4615,31 @@ test "lower: as casts convert between integers and floats" {
     try std.testing.expect(std.mem.indexOf(u8, text, "fptosi %") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "fptrunc %") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "fpext %") != null);
+}
+
+test "lower: unsafe pointer interop and scalar reinterpretation use raw conversions" {
+    var res = try checkLower(std.testing.allocator,
+        \\fn roundTrip(p: &i32) -> &i32 {
+        \\    let address = unsafe { p as usize }
+        \\    return unsafe { address as &i32 }
+        \\}
+        \\fn hash(value: f64) -> u64 {
+        \\    return unsafe { value as u64 }
+        \\}
+        \\fn unhash(bits: u64) -> f64 {
+        \\    return unsafe { bits as f64 }
+        \\}
+        \\fn bytes(p: &i32) -> &u8 {
+        \\    return unsafe { p as &u8 }
+        \\}
+    );
+    defer res.deinit();
+
+    var buf: [32768]u8 = undefined;
+    const text = res.text(&buf);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "ptrtoint %"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "inttoptr %"));
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, text, "bitcast %"));
 }
 
 test "lower: an enum cast loads the tag word from the aggregate" {

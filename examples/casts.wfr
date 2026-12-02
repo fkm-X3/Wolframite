@@ -8,6 +8,28 @@ fn tag(c: Color) -> u64 {
     return c as u64
 }
 
+fn hash64(value: f64) -> u64 {
+    return unsafe { value as u64 }
+}
+
+fn unhash64(bits: u64) -> f64 {
+    return unsafe { bits as f64 }
+}
+
+fn pointerRoundTrip(p: &i32) -> &i32 {
+    let address = unsafe { p as usize }
+    return unsafe { address as &i32 }
+}
+
+fn signedPointerRoundTrip(p: &i32) -> &i32 {
+    let address = unsafe { p as isize }
+    return unsafe { address as &i32 }
+}
+
+fn bytePointer(p: &i32) -> &u8 {
+    return unsafe { p as &u8 }
+}
+
 fn main() -> i32 {
     let two31 = 2147483647 as i64
     let wide = two31 + two31 + 3 as i64
@@ -52,6 +74,42 @@ fn main() -> i32 {
     if Blue as u64 != 2 as u64 {
         return 11
     }
+
+    let oneBits = hash64(1.0)
+    let expectedOneBits: u64 = 4607182418800017408
+    if oneBits != expectedOneBits {
+        return 12
+    }
+    if unhash64(oneBits) != 1.0 {
+        return 13
+    }
+
+    let original = 91
+    if pointerRoundTrip(&original) != &original {
+        return 14
+    }
+    if signedPointerRoundTrip(&original) != &original {
+        return 15
+    }
+    let bytes = bytePointer(&original)
+    if unsafe { bytes.* } != 91 as u8 {
+        return 16
+    }
+
+    let values: [2]usize = [3, 7]
+    let index: usize = 1
+    if values[index] != 7 {
+        return 17
+    }
+    let size: usize = @sizeOf(i64)
+    if size != 8 {
+        return 18
+    }
+    let signedSize: isize = 2
+    if signedSize + 1 != 3 {
+        return 19
+    }
+
     print("casts ok")
     return 0
 }

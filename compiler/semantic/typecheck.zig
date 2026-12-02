@@ -25,6 +25,18 @@ const ComptimeValue = generics_mod.ComptimeValue;
 /// What an inferred type placeholder stands for, for diagnostics.
 const PendingKind = enum { param, closure_ret };
 
+/// The conversion selected for an `as` expression. Pointer conversions and
+/// bitcasts are distinct because they are the unsafe-only part of the matrix.
+pub const CastKind = enum {
+    identity,
+    numeric,
+    enum_tag,
+    ptr_to_int,
+    int_to_ptr,
+    bitcast,
+    invalid,
+};
+
 /// An unresolved type (R11b, "unification only"). A closure parameter or a
 /// closure's inferred return type registers a per-binder `placeholder`
 /// `TypeIdx`; `resolved` fills in the first time a concrete type is unified
@@ -151,8 +163,8 @@ pub const TypeChecker = struct {
     /// Distinguishes `&T` in type position from address-of in value position.
     in_type_ref: bool = false,
     /// Number of `unsafe` blocks enclosing the expression being typed (R50).
-    /// Unsafe-only operations — currently the computed-pointer dereference of
-    /// R49a — are rejected unless this is nonzero.
+    /// Computed/raw-pointer dereferences, pointer-width integer conversions,
+    /// and bitcasts are rejected unless this is nonzero.
     unsafe_depth: u32 = 0,
 
     /// Lexical depth of every local or parameter's own storage.
@@ -220,6 +232,9 @@ pub const TypeChecker = struct {
     u16_ty: TypeIdx,
     u32_ty: TypeIdx,
     u64_ty: TypeIdx,
+    /// Pointer-width aliases. All currently supported targets are x86-64.
+    usize_ty: TypeIdx,
+    isize_ty: TypeIdx,
     f32_ty: TypeIdx,
     f64_ty: TypeIdx,
     string_ty: TypeIdx,
@@ -249,6 +264,8 @@ pub const TypeChecker = struct {
         const f64_ty = type_pool.add(.{ .float = .f64 }) catch @panic("OOM");
         const string_ty = type_pool.add(.string_type) catch @panic("OOM");
         const type_value_ty = type_pool.add(.type_value) catch @panic("OOM");
+        const usize_ty = type_pool.add(.{ .int = .{ .signed = false, .bits = 64 } }) catch @panic("OOM");
+        const isize_ty = type_pool.add(.{ .int = .{ .signed = true, .bits = 64 } }) catch @panic("OOM");
 
         var node_types: std.ArrayListUnmanaged(TypeIdx) = .empty;
         node_types.append(allocator, void_ty) catch @panic("OOM");
@@ -296,6 +313,8 @@ pub const TypeChecker = struct {
             .u16_ty = u16_ty,
             .u32_ty = u32_ty,
             .u64_ty = u64_ty,
+            .usize_ty = usize_ty,
+            .isize_ty = isize_ty,
             .f32_ty = f32_ty,
             .f64_ty = f64_ty,
             .string_ty = string_ty,
@@ -314,6 +333,8 @@ pub const TypeChecker = struct {
         if (std.mem.eql(u8, name, "u16")) return self.u16_ty;
         if (std.mem.eql(u8, name, "u32")) return self.u32_ty;
         if (std.mem.eql(u8, name, "u64")) return self.u64_ty;
+        if (std.mem.eql(u8, name, "usize")) return self.usize_ty;
+        if (std.mem.eql(u8, name, "isize")) return self.isize_ty;
         if (std.mem.eql(u8, name, "f32")) return self.f32_ty;
         if (std.mem.eql(u8, name, "f64")) return self.f64_ty;
         if (std.mem.eql(u8, name, "String")) return self.string_ty;
@@ -1302,6 +1323,10 @@ pub const TypeChecker = struct {
         if (operand == .none) return ComptimeValue{ .none = {} };
         var target_ty = self.getNodeType(node_idx);
         if (target_ty == self.void_ty) target_ty = self.inferTypeRef(c.target);
+        switch (self.castKind(self.getNodeType(c.operand), target_ty)) {
+            .identity, .numeric => {},
+            else => return ComptimeValue{ .none = {} },
+        }
         switch (self.type_pool.get(target_ty)) {
             .int => |dst| {
                 switch (operand) {
@@ -2629,31 +2654,54 @@ pub const TypeChecker = struct {
         const target_ty = self.inferTypeRef(c.target);
         const operand_sem = self.type_pool.get(operand_ty);
         // An unresolved operand or target stays permissive (R11b): the cast
-        // produces the target type and the unification resolve the rest.
+        // produces the target type and unification resolves the rest.
         if (operand_sem == .inferred or self.type_pool.get(target_ty) == .inferred) return target_ty;
 
-        if (!self.castIsLegal(operand_ty, target_ty)) {
-            self.errorAt(expr_idx, "invalid cast from '{s}' to '{s}': only integer, float, and enum-tag conversions are legal", .{
+        switch (self.castKind(operand_ty, target_ty)) {
+            .invalid => self.errorAt(expr_idx, "invalid cast from '{s}' to '{s}': expected a numeric/enum conversion or an unsafe pointer, pointer-width integer, or same-size scalar bitcast", .{
                 self.typeName(operand_ty), self.typeName(target_ty),
-            });
+            }),
+            .ptr_to_int, .int_to_ptr, .bitcast => if (self.unsafe_depth == 0) {
+                self.errorAt(expr_idx, "cast from '{s}' to '{s}' requires an 'unsafe' block", .{
+                    self.typeName(operand_ty), self.typeName(target_ty),
+                });
+            },
+            else => {},
         }
         return target_ty;
     }
 
-    /// The legal cast matrix (R52): int↔int at any width and signedness,
-    /// int↔float, float↔float, enum→tag-integer, and the no-op identity cast.
-    fn castIsLegal(self: *TypeChecker, operand_ty: TypeIdx, target_ty: TypeIdx) bool {
-        if (self.typesEqual(operand_ty, target_ty)) return true;
+    /// Classify the legal cast matrix (R52/R52a). Equal-width f32/f64 and
+    /// integer conversions are bitcasts rather than numeric conversions;
+    /// differing widths retain ordinary `sitofp`/`fptosi` behavior.
+    pub fn castKind(self: *const TypeChecker, operand_ty: TypeIdx, target_ty: TypeIdx) CastKind {
+        if (self.typesEqual(operand_ty, target_ty)) return .identity;
         const operand_sem = self.type_pool.get(operand_ty);
         const target_sem = self.type_pool.get(target_ty);
+
+        if (operand_sem == .pointer and (target_ty == self.usize_ty or target_ty == self.isize_ty)) {
+            return .ptr_to_int;
+        }
+        if ((operand_ty == self.usize_ty or operand_ty == self.isize_ty) and target_sem == .pointer) {
+            return .int_to_ptr;
+        }
+        if (operand_sem == .pointer and target_sem == .pointer) return .bitcast;
+
         const operand_is_num = operand_sem == .int or operand_sem == .float;
         const target_is_num = target_sem == .int or target_sem == .float;
-        if (operand_is_num and target_is_num) return true;
+        if (operand_is_num and target_is_num) {
+            if (operand_sem == .float and operand_sem.float != .f16 and target_sem == .int and
+                floatBits(operand_sem.float) == target_sem.int.bits) return .bitcast;
+            if (operand_sem == .int and target_sem == .float and target_sem.float != .f16 and
+                operand_sem.int.bits == floatBits(target_sem.float)) return .bitcast;
+            return .numeric;
+        }
+
         // An enum value converts to its tag: a plain integer type reads the
         // variant index the aggregate carries in its first slot.
         const operand_is_enum = operand_sem == .enum_type or operand_sem == .applied_enum;
-        if (operand_is_enum and target_sem == .int) return true;
-        return false;
+        if (operand_is_enum and target_sem == .int) return .enum_tag;
+        return .invalid;
     }
 
     // ========================================================================
@@ -3174,9 +3222,10 @@ pub const TypeChecker = struct {
         return result;
     }
 
-    /// Whether an expression carries a pointer produced by arithmetic. Local
-    /// aliases are tracked flow-insensitively; function boundaries retain the
-    /// ordinary reference type used by parameter and return checking.
+    /// Whether an expression carries a pointer produced by arithmetic or an
+    /// unsafe integer/pointer bitcast. Local aliases are tracked
+    /// flow-insensitively; function boundaries retain the ordinary reference
+    /// type used by parameter and return checking.
     fn isComputedPointer(self: *TypeChecker, expr_idx: NodeIdx) bool {
         const node = self.arena.get(expr_idx);
         return switch (node.*) {
@@ -3186,6 +3235,10 @@ pub const TypeChecker = struct {
             },
             .binary_op => |b| (b.op == .add or b.op == .sub) and
                 self.type_pool.get(self.getNodeType(expr_idx)) == .pointer,
+            .cast_expr => |c| switch (self.castKind(self.getNodeType(c.operand), self.getNodeType(expr_idx))) {
+                .int_to_ptr, .bitcast => self.type_pool.get(self.getNodeType(expr_idx)) == .pointer,
+                else => false,
+            },
             .paren_expr, .move_expr, .comptime_expr, .try_propagate, .unsafe_block => |inner| self.isComputedPointer(inner),
             .if_expr => |i| self.isComputedPointer(i.then_body) or
                 (if (i.else_body) |else_body| self.isComputedPointer(else_body) else false),
@@ -4919,6 +4972,8 @@ pub const TypeChecker = struct {
     }
 
     fn typeName(self: *TypeChecker, idx: TypeIdx) []const u8 {
+        if (idx == self.usize_ty) return "usize";
+        if (idx == self.isize_ty) return "isize";
         const t = self.type_pool.get(idx);
         return switch (t) {
             .int => |i| blk: {
@@ -4972,6 +5027,14 @@ pub const TypeChecker = struct {
         return self.comptime_branches.get(node_idx);
     }
 };
+
+fn floatBits(kind: FloatKind) u16 {
+    return switch (kind) {
+        .f16 => 16,
+        .f32 => 32,
+        .f64 => 64,
+    };
+}
 
 fn tryStd(what: anyerror!void) void {
     what catch @panic("OOM");
@@ -7529,4 +7592,71 @@ test "typecheck: a numeric cast folds inside a global initializer" {
     );
     defer deinitCheck(&res);
     try std.testing.expect(!res.diagnostics.hasErrors());
+}
+
+test "typecheck: pointer-width aliases and unsafe interop casts are accepted" {
+    var res = try runCheck(std.testing.allocator,
+        \\fn read(address: usize) -> i32 {
+        \\    return unsafe { (address as &i32).* }
+        \\}
+        \\fn main() -> i32 {
+        \\    let values: [2]usize = [4, 9]
+        \\    let index: usize = 1
+        \\    if values[index] != 9 { return 1 }
+        \\    let signed: isize = -2
+        \\    if signed + 3 != 1 { return 2 }
+        \\    let bits = unsafe { 1.0 as u64 }
+        \\    let restored_float = unsafe { bits as f64 }
+        \\    if restored_float != 1.0 { return 3 }
+        \\    let address = unsafe { (&values[0]) as usize }
+        \\    let restored = unsafe { address as &usize }
+        \\    if restored != &values[0] { return 4 }
+        \\    let bytes = unsafe { restored as &u8 }
+        \\    let signed_address = unsafe { (&values[0]) as isize }
+        \\    let signed_restored = unsafe { signed_address as &usize }
+        \\    if signed_restored != restored { return 5 }
+        \\    let size: usize = @sizeOf(i64)
+        \\    if size != 8 { return 6 }
+        \\    return unsafe { bytes.* } as i32
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(!res.diagnostics.hasErrors());
+}
+
+test "typecheck: pointer interop and bitcasts require unsafe" {
+    var res = try runCheck(std.testing.allocator,
+        \\fn ptrToInt(p: &i32) -> usize { return p as usize }
+        \\fn intToPtr(address: usize) -> &i32 { return address as &i32 }
+        \\fn hash(value: f64) -> u64 { return value as u64 }
+        \\fn unhash(bits: u64) -> f64 { return bits as f64 }
+        \\fn bytes(p: &i32) -> &u8 { return p as &u8 }
+    );
+    defer deinitCheck(&res);
+    try std.testing.expectEqual(@as(usize, 5), res.diagnostics.count(.@"error"));
+    try std.testing.expect(hasMessage(&res.diagnostics, "requires an 'unsafe' block"));
+}
+
+test "typecheck: pointer interop accepts only pointer-width aliases" {
+    var res = try runCheck(std.testing.allocator,
+        \\fn bad(p: &i32, address: u64) {
+        \\    let wide = unsafe { p as u64 }
+        \\    let restored = unsafe { address as &i32 }
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expectEqual(@as(usize, 2), res.diagnostics.count(.@"error"));
+    try std.testing.expect(hasMessage(&res.diagnostics, "invalid cast from 'shared reference' to 'u64'"));
+    try std.testing.expect(hasMessage(&res.diagnostics, "invalid cast from 'u64' to 'shared reference'"));
+}
+
+test "typecheck: a pointer rebuilt from an integer stays raw outside unsafe" {
+    var res = try runCheck(std.testing.allocator,
+        \\fn read(address: usize) -> i32 {
+        \\    let p = unsafe { address as &i32 }
+        \\    return p.*
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(hasMessage(&res.diagnostics, "dereferencing a computed pointer requires an 'unsafe' block"));
 }
