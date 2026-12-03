@@ -126,8 +126,9 @@ byte storage.
 - **R54b.** Zero initialization follows the same boundary: at most 16 bytes uses direct
   zero stores, while larger storage uses one `wfr_std_memset(dst, 0, size)` extern call.
   This applies to omitted struct fields and compiler-required zeroed aggregate storage.
-- **R54c.** A by-value aggregate parameter is copied into the callee's own storage on
-  function entry. The copy strategy is an implementation detail and does not bypass
+- **R54c.** A by-value aggregate parameter has storage independent of the caller's value.
+  Small aggregates are reconstructed in callee-owned storage, while large aggregates are
+  copied by the caller before their address is passed (R56). Neither strategy bypasses
   bounds, mutability, borrow, escape, or initialization checks.
 
 ### 3.5 Aggregate return ABI — R55
@@ -146,6 +147,31 @@ byte storage.
 - **R55b (extern limitation).** Extern calls retain their scalar or pointer return ABI and
   do not participate in R55's hidden-slot protocol. Large aggregate returns are an internal
   Wolframite ABI feature only.
+
+### 3.6 Aggregate argument ABI — R56
+
+Internal calls classify each visible aggregate argument independently. The hidden env and
+return-slot arguments (R14/R55) retain their positions before the expanded visible list.
+
+- **R56 (eight-byte classes).** An aggregate of at most 16 bytes is passed as one eight-byte
+  argument per eight bytes of storage: one argument for at most 8 bytes and two arguments
+  for 9–16 bytes. Each argument occupies the next integer register or stack slot under the
+  target convention. The callee stores those words into its own aggregate storage before
+  the body reads the parameter.
+- **R56a (large aggregates).** An aggregate larger than 16 bytes occupies one pointer
+  argument. The caller first makes a full, independent copy and passes its address; the
+  callee uses that caller-owned argument copy directly and does not make another entry
+  copy. This preserves by-value mutation semantics without putting the aggregate in
+  registers.
+- **R56b (uniform internal calls).** Direct, generic, lifted, composed, and fn-value calls
+  all use the same classification. Slice descriptors and fn-value records are exactly two
+  eight-byte arguments; fixed-size arrays, Strings, structs, and enums follow their actual
+  aggregate size class. Extern calls are unchanged and continue to use the runtime's C ABI,
+  including pointer-shaped String and slice descriptors where that contract requires them.
+- **R56c (target marshalling).** After lowering to eight-byte arguments, SysV assigns
+  RDI, RSI, RDX, RCX, R8, and R9 before using stack slots. Win64 assigns RCX, RDX, R8,
+  and R9, reserves its required shadow space, and then uses stack slots. Function entry
+  spills and call-site setup use the same expanded parameter list on both paths.
 
 ## 4. Functions and function values
 
@@ -977,8 +1003,9 @@ Each `docs/syntax.md` surface construct and its binding rule:
 | `match` exhaustiveness with `?` | R28b |
 | comptime generics `first[T]` | R19–R25 |
 | `@hasField`/`@sizeOf`/`@field`/`@typeOf`/`@alignOf`/`@assert` constraints | R23 |
-| structs as pure data, aggregates | R1, R17, R18, R54–R55b |
+| structs as pure data, aggregates | R1, R17, R18, R54–R56c |
 | aggregate bulk copies and zero initialization | R54–R54c |
+| aggregate argument register classes and caller-owned large copies | R56–R56c |
 | aggregate return ABI and caller-owned results | R55–R55b |
 | enum sum types | R2 |
 | region / implicit memory model | M1–M6, R10, R12 |
@@ -987,7 +1014,7 @@ Each `docs/syntax.md` surface construct and its binding rule:
 A semantic pass or lowering change is complete when:
 1. every rule in the sections that layer owns is implemented and mirrored by a test
    (compiler tests for R4–R29 and R40–R53; backend tests for R3/R16/R42; lowerer tests for R13–R18,
-   R28, R31, R40–R55); and
+   R28, R31, R40–R56); and
 2. `examples/closures.wfr`, `composition.wfr`, `result_errors.wfr`, `pipeline.wfr`,
    and the generic examples all type-check and lower to IR with **zero**
    vtable/`fn_array`/hidden-`this` artifacts.

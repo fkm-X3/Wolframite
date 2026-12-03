@@ -1,0 +1,75 @@
+struct Single {
+    value: i32,
+}
+
+struct Pair {
+    left: i32,
+    right: i32,
+}
+
+struct Wide {
+    first: i32,
+    second: i32,
+    third: i32,
+}
+
+fn readSingle(value: Single) -> i32 {
+    return value.value
+}
+
+fn sumPair(value: Pair) -> i32 {
+    return value.left + value.right
+}
+
+fn sumWide(value: Wide) -> i32 {
+    return value.first + value.second + value.third
+}
+
+fn makePair(base: i32) -> Pair {
+    return Pair{ .left = base, .right = base + 1 }
+}
+
+fn applyPair(f: fn(Pair) -> i32, value: Pair) -> i32 {
+    return f(value)
+}
+
+fn applyWide(f: fn(Wide) -> i32, value: Wide) -> i32 {
+    return f(value)
+}
+
+fn sumSlice(values: []i32) -> i32 {
+    return values[0] + values[1]
+}
+
+fn identity[T](value: T) -> T {
+    return value
+}
+
+fn main() -> i32 {
+    let single = Single{ .value = 7 }
+    let pair = Pair{ .left = 3, .right = 4 }
+    let wide = Wide{ .first = 5, .second = 6, .third = 7 }
+    let array = [10, 20]
+    let slice: []i32 = array[..]
+
+    if readSingle(single) != 7 { return 1 }
+    if sumPair(pair) != 7 { return 2 }
+    if applyPair(sumPair, pair) != 7 { return 3 }
+
+    let plusOne = |value: Pair| value.left + value.right + 1
+    if applyPair(plusOne, pair) != 8 { return 4 }
+
+    let composed = compose(sumPair, makePair)
+    if composed(5) != 11 { return 5 }
+
+    let pairCopy = identity(pair)
+    if sumPair(pairCopy) != 7 { return 6 }
+
+    let wideCopy = identity(wide)
+    if sumWide(wideCopy) != 18 { return 7 }
+    if applyWide(sumWide, wide) != 18 { return 8 }
+    if sumSlice(slice) != 30 { return 9 }
+
+    print("aggregate arguments ok")
+    return 0
+}
