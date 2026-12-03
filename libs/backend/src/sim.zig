@@ -13,7 +13,8 @@ pub const Simulator = struct {
     // The simulated frame: every value slot is an i64 (8 bytes). Slot index
     // N corresponds to offset -8*(N+1) from the frame base (like codegen's
     // `[rbp + off]`), stored flat for simplicity. Params occupy slots
-    // 0..param_count; instruction results occupy param_count+.
+    // 0..param_count; instruction results occupy param_count+. Memory pointers
+    // hold byte addresses (`slot_index * 8`) so ptr_add has native byte units.
     slots: std.ArrayList(i64),
     /// Whether each slot has been defined (to detect use of uninitialized
     /// slots).
@@ -419,12 +420,13 @@ pub const Simulator = struct {
                 const slots_needed = (size + 7) / 8;
                 const base_index = @as(u32, @intCast(self.slots.items.len));
                 try self.ensureSlot(base_index + slots_needed - 1);
-                try self.writeSlot(result_slot, @intCast(base_index));
-                self.traceInst("alloca", result_slot, @intCast(base_index));
+                const byte_address = base_index * 8;
+                try self.writeSlot(result_slot, @intCast(byte_address));
+                self.traceInst("alloca", result_slot, @intCast(byte_address));
             },
             .load => {
                 const ptr = try self.readSlot(ops[0]);
-                const base_index: u32 = @intCast(@as(u64, @bitCast(ptr)));
+                const base_index: u32 = @intCast(@as(u64, @bitCast(ptr)) / 8);
                 const loaded = try self.readSlot(base_index);
                 try self.writeSlot(result_slot, loaded);
                 self.traceInst("load", result_slot, loaded);
@@ -432,7 +434,7 @@ pub const Simulator = struct {
             .store => {
                 const ptr = try self.readSlot(ops[0]);
                 const val = try self.readSlot(ops[1]);
-                const base_index: u32 = @intCast(@as(u64, @bitCast(ptr)));
+                const base_index: u32 = @intCast(@as(u64, @bitCast(ptr)) / 8);
                 try self.writeSlot(base_index, val);
                 self.traceInst("store", ops[1], val);
             },
@@ -448,8 +450,9 @@ pub const Simulator = struct {
                 const slots_needed = (size + 7) / 8;
                 const base_index = @as(u32, @intCast(self.slots.items.len));
                 try self.ensureSlot(base_index + slots_needed - 1);
-                try self.writeSlot(result_slot, @intCast(base_index));
-                self.traceInst("malloc", result_slot, @intCast(base_index));
+                const byte_address = base_index * 8;
+                try self.writeSlot(result_slot, @intCast(byte_address));
+                self.traceInst("malloc", result_slot, @intCast(byte_address));
             },
             .global_addr => {
                 const gidx = @as(usize, @intCast(ops[0]));
@@ -1009,4 +1012,50 @@ test "sim evaluates inttoptr and ptrtoint as identity" {
     defer sim.deinit();
     try sim.run();
     try std.testing.expectEqual(@as(i64, 0xDEAD_BEEF), sim.retval);
+}
+
+test "sim executes a 64-byte hidden-slot return" {
+    var module = ir.Module.empty;
+    defer module.deinit(std.testing.allocator);
+    var builder = ir.Builder.init(std.testing.allocator, &module);
+    const i64_ty = try builder.addIntType(true, 64);
+    const ptr_ty = try builder.addPointerType(i64_ty);
+
+    // Internal layout: env at parameter 0, hidden return slot at parameter 1.
+    const callee = try builder.addFunction("fill_wide", ptr_ty, 2);
+    builder.setCurrentFunction(callee);
+    const callee_entry = try builder.appendBlock();
+    builder.setCurrentBlock(callee_entry);
+    const sret = @as(ir.Value, @fromBackingInt(@intCast(1)));
+    for (0..8) |i| {
+        const offset = try builder.buildIntConst(i64_ty, @intCast(i * 8));
+        const address = if (i == 0) sret else try builder.buildPtrAdd(ptr_ty, sret, offset);
+        const word = try builder.buildIntConst(i64_ty, @intCast(10 + i));
+        _ = try builder.buildStore(i64_ty, address, word);
+    }
+    _ = try builder.buildRet(sret);
+
+    const caller = try builder.addFunction("caller", i64_ty, 0);
+    builder.setCurrentFunction(caller);
+    const caller_entry = try builder.appendBlock();
+    builder.setCurrentBlock(caller_entry);
+    // Keep aggregate memory above the SSA slots used by the callee's frame.
+    _ = try builder.buildAllocaBytes(ptr_ty, 512);
+    const wide = try builder.buildAllocaBytes(ptr_ty, 64);
+    const null_env = try builder.buildIntConst(i64_ty, 0);
+    const result = try builder.buildCall(callee, ptr_ty, &.{ null_env, wide });
+
+    var total = try builder.buildIntConst(i64_ty, 0);
+    for (0..8) |i| {
+        const offset = try builder.buildIntConst(i64_ty, @intCast(i * 8));
+        const address = if (i == 0) result else try builder.buildPtrAdd(ptr_ty, result, offset);
+        const word = try builder.buildLoad(i64_ty, address);
+        total = try builder.buildAdd(i64_ty, total, word);
+    }
+    _ = try builder.buildRet(total);
+
+    var sim = try Simulator.init(std.testing.allocator, &module, @backingInt(caller));
+    defer sim.deinit();
+    try sim.run();
+    try std.testing.expectEqual(@as(i64, 108), sim.retval);
 }

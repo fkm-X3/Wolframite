@@ -130,6 +130,23 @@ byte storage.
   function entry. The copy strategy is an implementation detail and does not bypass
   bounds, mutability, borrow, escape, or initialization checks.
 
+### 3.5 Aggregate return ABI — R55
+
+- **R55 (large aggregate returns).** An internal function returning an aggregate larger
+  than 16 bytes takes a hidden return-slot pointer to caller-allocated storage of the
+  aggregate's full size. Under R14, the env pointer is parameter 0 and the return slot is
+  parameter 1; `main`, which has no env parameter, uses parameter 0. Every return copies
+  the value into this slot and returns the slot address. Direct, generic, lifted, and
+  fn-value call sites all use this layout, with the slot preceding visible arguments after
+  the implicit or explicit env argument.
+- **R55a (small aggregate returns).** Aggregates of at most 16 bytes do not take a hidden
+  return slot. Their pointer-shaped result is copied immediately into caller-owned storage
+  after the call, before another call can reuse the callee's frame. Thus every aggregate
+  call result has value semantics and remains valid independently of its producing frame.
+- **R55b (extern limitation).** Extern calls retain their scalar or pointer return ABI and
+  do not participate in R55's hidden-slot protocol. Large aggregate returns are an internal
+  Wolframite ABI feature only.
+
 ## 4. Functions and function values
 
 ### 4.1 The semantic fn type — R4
@@ -792,8 +809,8 @@ runtime-only fn writing `x` + newline to stdout:
   fails, and executes `trap` when the guard fails. No array load, store, or address-of may
   bypass this check.
 - **R48 (slice values and views).** `[]T` is a two-word fat pointer containing an element-data
-  pointer followed by a length. It uses the existing 16-byte aggregate argument, return, and
-  sret path; copying a slice copies only this descriptor and preserves its element-storage
+  pointer followed by a length. It uses the existing 16-byte aggregate argument and
+  small-aggregate return path (R55a); copying a slice copies only this descriptor and preserves its element-storage
   alias. `array[..]` creates a view of the whole array, and `array[start..end]` creates a view
   of the half-open range. Creating a view directly from an array requires an lvalue with
   storage, while an existing slice may be subsliced. R44 storage-escape checks apply to the
@@ -960,8 +977,9 @@ Each `docs/syntax.md` surface construct and its binding rule:
 | `match` exhaustiveness with `?` | R28b |
 | comptime generics `first[T]` | R19–R25 |
 | `@hasField`/`@sizeOf`/`@field`/`@typeOf`/`@alignOf`/`@assert` constraints | R23 |
-| structs as pure data, aggregates | R1, R17, R18, R54 |
+| structs as pure data, aggregates | R1, R17, R18, R54–R55b |
 | aggregate bulk copies and zero initialization | R54–R54c |
+| aggregate return ABI and caller-owned results | R55–R55b |
 | enum sum types | R2 |
 | region / implicit memory model | M1–M6, R10, R12 |
 | no `impl`/`interface`/`Self`/vtable | R6, R17, R18, R38 |
@@ -969,7 +987,7 @@ Each `docs/syntax.md` surface construct and its binding rule:
 A semantic pass or lowering change is complete when:
 1. every rule in the sections that layer owns is implemented and mirrored by a test
    (compiler tests for R4–R29 and R40–R53; backend tests for R3/R16/R42; lowerer tests for R13–R18,
-   R28, R31, R40–R54); and
+   R28, R31, R40–R55); and
 2. `examples/closures.wfr`, `composition.wfr`, `result_errors.wfr`, `pipeline.wfr`,
    and the generic examples all type-check and lower to IR with **zero**
    vtable/`fn_array`/hidden-`this` artifacts.

@@ -1,0 +1,73 @@
+struct Wide {
+    a: i32,
+    b: i32,
+    c: i32,
+    d: i32,
+    e: i32,
+    f: i32,
+    g: i32,
+    h: i32,
+}
+
+fn make(base: i32) -> Wide {
+    return Wide{
+        .a = base,
+        .b = base + 1,
+        .c = base + 2,
+        .d = base + 3,
+        .e = base + 4,
+        .f = base + 5,
+        .g = base + 6,
+        .h = base + 7,
+    }
+}
+
+fn widen(value: Wide) -> Wide {
+    return Wide{
+        .a = value.a + 1,
+        .b = value.b + 1,
+        .c = value.c + 1,
+        .d = value.d + 1,
+        .e = value.e + 1,
+        .f = value.f + 1,
+        .g = value.g + 1,
+        .h = value.h + 1,
+    }
+}
+
+fn choose(value: Wide, increment: bool) -> Wide {
+    if increment {
+        return widen(value)
+    }
+    return value
+}
+
+fn apply(factory: fn(i32) -> Wide, base: i32) -> Wide {
+    return factory(base)
+}
+
+fn identity[T](value: T) -> T {
+    return value
+}
+
+fn total(value: Wide) -> i32 {
+    return value.a + value.b + value.c + value.d + value.e + value.f + value.g + value.h
+}
+
+fn main() -> i32 {
+    let first = choose(make(3), true)
+    let second = choose(make(10), false)
+    let third = apply(make, 1)
+    let fourth = identity(make(4))
+    let factory = |base: i32| make(base)
+    let fifth = factory(2)
+
+    if total(first) != 60 { return 1 }
+    if total(second) != 108 { return 2 }
+    if total(third) != 36 { return 3 }
+    if total(fourth) != 60 { return 4 }
+    if total(fifth) != 44 { return 5 }
+
+    print("aggregate returns ok")
+    return 0
+}

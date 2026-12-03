@@ -12,9 +12,10 @@
 //!
 //! Known simplifications:
 //! - All integer math runs in 64-bit slots; narrow types are not truncated.
-//! - A returned struct/enum/String value is the address of the callee's
-//!   stack block; the caller must consume it before the frame is reused, so
-//!   aggregates do not yet survive their producing frame.
+//!
+//! Aggregate returns always produce caller-owned storage. Values larger than
+//! 16 bytes use a hidden return-slot parameter; smaller values are copied out
+//! of the callee's returned storage immediately after the call.
 
 const std = @import("std");
 const api = @import("Tungsten").api;
@@ -75,6 +76,8 @@ const DirectFn = struct {
     fidx: api.FunctionIdx,
     /// The IR type of the callee's result.
     ret: api.TypeIdx,
+    /// The semantic result type, which determines the hidden return-slot ABI.
+    ret_ty: TypeIdx,
     /// The IR `function_value` type of the callee — the type of the fn
     /// value a call to it produces.
     fv_ty: api.TypeIdx,
@@ -94,6 +97,8 @@ const Operand = union(enum) {
         fv_ty: api.TypeIdx,
         /// The IR type of the callee's result.
         ret: api.TypeIdx,
+        /// The semantic result type, which determines the hidden return-slot ABI.
+        ret_ty: TypeIdx,
     },
 };
 
@@ -110,6 +115,8 @@ const Capture = union(enum) {
         fv_ty: api.TypeIdx,
         /// The IR type of the captured fn's result.
         ret: api.TypeIdx,
+        /// The semantic result type, which determines the hidden return-slot ABI.
+        ret_ty: TypeIdx,
     },
     /// A plain value: 8 bytes inline in the env record. The payload is the
     /// IR type of the captured value.
@@ -158,6 +165,8 @@ const CompositionBody = union(enum) {
         h: Capture,
         /// The IR type of `h(a)(b)`'s result.
         ret: api.TypeIdx,
+        /// The semantic type of `h(a)(b)`'s result.
+        ret_ty: TypeIdx,
     },
 };
 
@@ -198,6 +207,8 @@ const Materialized = union(enum) {
         fidx: api.FunctionIdx,
         /// The IR type of the call's result.
         ret: api.TypeIdx,
+        /// The semantic result type, which determines the hidden return-slot ABI.
+        ret_ty: TypeIdx,
         /// The inner closure's env record.
         env: api.Value,
     },
@@ -275,9 +286,9 @@ pub const Lowerer = struct {
 
     block_terminated: bool = false,
     current_block: api.BasicBlockIdx = @fromBackingInt(@intCast(0)),
-    /// The hidden sret parameter slot for the current function, when it
-    /// returns an aggregate by value. Set in `lowerFunctionBody` and read by
-    /// `lowerReturn`/`defaultRet` (docs/semantics.md §6.3 R17).
+    /// The hidden return-slot parameter for the current function when its
+    /// aggregate result is larger than 16 bytes. Set during body setup and
+    /// read by `lowerReturn`/`defaultRet` (docs/semantics.md §3.5 R55).
     sret_slot: ?api.Value = null,
     /// The return type of the current function when sret is active.
     sret_ty: ?TypeIdx = null,
@@ -547,14 +558,12 @@ pub const Lowerer = struct {
         const ret_ir = self.irTypeFor(ret_ty);
         // R14: every lowered function carries a leading hidden env parameter so
         // it can also be called through a fn value with no thunk; `main` is
-        // exempt (R15).
+        // exempt (R15). A large aggregate's return slot follows the env slot.
         const env_hole: u32 = if (std.mem.eql(u8, name, "main")) 0 else 1;
         const sret: bool = self.needsSret(ret_ty);
-        // sret pointer occupies slot `env_hole`; visible params shift by one.
-        const sret_ret_ir = if (sret) self.void_ty else ret_ir;
         var param_count: u32 = @as(u32, @intCast(f.params.indices.len)) + env_hole;
         if (sret) param_count += 1;
-        const fidx = try self.ctx.addFunction(name, sret_ret_ir, param_count);
+        const fidx = try self.ctx.addFunction(name, ret_ir, param_count);
         try self.fn_by_node.put(self.gpa, decl_idx, fidx);
         try self.all_functions.append(self.gpa, .{ .body = .{ .decl = decl_idx }, .idx = fidx });
         return fidx;
@@ -577,12 +586,11 @@ pub const Lowerer = struct {
         const clone = self.arena.get(inst.clone).fn_decl;
         const ret_ir = self.irTypeFor(inst.return_type);
         const sret: bool = self.needsSret(inst.return_type);
-        const sret_ret_ir = if (sret) self.void_ty else ret_ir;
         var param_count: u32 = @as(u32, @intCast(clone.params.indices.len)) + 1;
         if (sret) param_count += 1;
         const fidx = try self.ctx.addFunction(
             inst.mangled,
-            sret_ret_ir,
+            ret_ir,
             param_count,
         );
         try self.fn_by_node.put(self.gpa, inst.clone, fidx);
@@ -600,6 +608,7 @@ pub const Lowerer = struct {
         self.pending_materialized = null;
         self.block_terminated = false;
         self.sret_slot = null;
+        self.sret_ty = null;
 
         const entry = try self.ctx.appendBlock();
         self.setBlock(entry);
@@ -622,17 +631,13 @@ pub const Lowerer = struct {
                 const f = self.arena.get(decl_idx).fn_decl;
                 const ret_ty = self.checker.nodeType(decl_idx);
                 const sret: bool = self.needsSret(ret_ty);
-                // R14: visible parameters sit after the hidden env parameter
-                // (`main` is exempt and keeps parameter 0 as its first
-                // visible parameter). When the function returns an aggregate
-                // by value, a hidden sret pointer occupies slot `env_hole`
-                // and visible params shift by one (R17).
+                // Visible parameters follow the hidden env parameter (`main`
+                // is exempt). A large aggregate's hidden return slot comes
+                // next, keeping direct and fn-value calls on the same layout.
                 const env_hole: u32 = if (std.mem.eql(u8, self.nameSlice(f.name), "main")) 0 else 1;
                 var visible_start: u32 = env_hole;
                 if (sret) {
-                    // sret occupies slot 0, env shifts to slot 1, visible
-                    // params start at slot 2.
-                    self.sret_slot = @fromBackingInt(@intCast(0));
+                    self.sret_slot = self.ctx.getParam(env_hole);
                     self.sret_ty = ret_ty;
                     visible_start += 1;
                 }
@@ -761,17 +766,21 @@ pub const Lowerer = struct {
     }
 
     /// Emit the fallthrough return for a body that did not terminate: a void
-    /// function returns nothing, anything else returns a zero value (aggregates
-    /// are pointer-shaped, so a null block pointer is a valid zero).
+    /// function returns nothing, a large aggregate zeroes its caller-provided
+    /// slot, and anything else returns a zero value.
     fn defaultRet(self: *Lowerer, ret_ty: TypeIdx) !void {
         if (self.block_terminated) return;
         if (self.sret_slot) |sret| {
-            // Aggregate return: zero-init the sret buffer and return its
-            // pointer in rax (R17).
+            // Large aggregate return: zero the caller's slot and return its
+            // pointer in rax (R55).
             try self.zeroAggregate(sret, ret_ty);
             _ = try self.ctx.buildRet(sret);
         } else if (self.type_pool.get(ret_ty) == .void) {
             _ = try self.ctx.buildRetVoid();
+        } else if (self.isAggregateValue(ret_ty)) {
+            const zero = try self.allocVarSlot(ret_ty);
+            try self.zeroAggregate(zero, ret_ty);
+            _ = try self.ctx.buildRet(zero);
         } else {
             _ = try self.ctx.buildRet(try self.ctx.buildIntConst(self.i64_ty, 0));
         }
@@ -786,11 +795,13 @@ pub const Lowerer = struct {
     /// words, so it is copied back out into a fresh 16-byte record.
     fn lowerLiftedBody(self: *Lowerer, closure_node: NodeIdx) !void {
         const cl = self.arena.get(closure_node).closure;
+        const ret_ty = self.type_pool.get(self.exprType(closure_node)).function.return_type;
+        const visible_start = try self.configureLiftedReturn(ret_ty);
 
         for (cl.params.indices, 0..) |param_idx, i| {
             const param = self.arena.get(param_idx);
             const param_ty = self.checker.nodeType(param_idx);
-            var param_value = self.ctx.getParam(@intCast(i + 1));
+            var param_value = self.ctx.getParam(@intCast(visible_start + i));
             if (self.isAggregateValue(param_ty)) {
                 const source = param_value;
                 param_value = try self.allocVarSlot(param_ty);
@@ -831,7 +842,6 @@ pub const Lowerer = struct {
         }
 
         const body = cl.body;
-        const ret_ty = self.type_pool.get(self.exprType(closure_node)).function.return_type;
         if (self.arena.get(body).* == .block) {
             const val = try self.lowerBlockValue(self.arena.get(body).block);
             if (!self.block_terminated) {
@@ -844,9 +854,9 @@ pub const Lowerer = struct {
                     // expression in lowerBlockValue and returns the success
                     // payload value, so re-wrap it like the expression form.
                     const wrapped = try self.lowerVariantInitValues(svi, &.{val});
-                    _ = try self.ctx.buildRet(wrapped);
+                    try self.returnValue(wrapped, ret_ty);
                 } else {
-                    _ = try self.ctx.buildRet(val);
+                    try self.returnValue(val, ret_ty);
                 }
                 self.terminated();
             }
@@ -864,9 +874,9 @@ pub const Lowerer = struct {
                     // enum's success variant. The error path of `?` already
                     // returned the rebuilt enum itself.
                     const wrapped = try self.lowerVariantInitValues(svi, &.{val});
-                    _ = try self.ctx.buildRet(wrapped);
+                    try self.returnValue(wrapped, ret_ty);
                 } else {
-                    _ = try self.ctx.buildRet(val);
+                    try self.returnValue(val, ret_ty);
                 }
                 self.terminated();
             }
@@ -1104,13 +1114,11 @@ pub const Lowerer = struct {
         };
     }
 
-    /// Whether a value of type `ty` is returned through a hidden sret pointer
-    /// rather than in `rax` (docs/semantics.md §6.3 R17).
+    /// Large aggregates are returned through caller-owned hidden storage.
+    /// Smaller aggregates retain the pointer-shaped return and are copied into
+    /// caller-owned storage immediately after the call.
     fn needsSret(self: *Lowerer, ty: TypeIdx) bool {
-        return switch (self.type_pool.get(ty)) {
-            .struct_type, .applied_struct, .enum_type, .applied_enum, .string_type, .function, .array, .slice => true,
-            else => false,
-        };
+        return self.isAggregateValue(ty) and self.aggregateByteSize(ty) > inline_aggregate_limit;
     }
 
     fn allocVarSlot(self: *Lowerer, ty: TypeIdx) !api.Value {
@@ -1181,18 +1189,75 @@ pub const Lowerer = struct {
         }
     }
 
+    /// Give every aggregate call result storage owned by the caller. Large
+    /// results already occupy the hidden slot; small results arrive as a
+    /// pointer into the callee's frame and must be copied before another call
+    /// can reuse that frame.
+    fn ownCallResult(self: *Lowerer, value: api.Value, ret_ty: TypeIdx) !api.Value {
+        if (!self.isAggregateValue(ret_ty) or self.needsSret(ret_ty)) return value;
+        const owned = try self.allocVarSlot(ret_ty);
+        try self.copyAggregate(owned, value, ret_ty);
+        return owned;
+    }
+
+    /// Call an internal function with its explicit env argument, if it has one.
+    /// The hidden return slot follows env and precedes all visible arguments.
+    fn buildInternalCall(
+        self: *Lowerer,
+        fidx: api.FunctionIdx,
+        ret_ty: TypeIdx,
+        env: ?api.Value,
+        args: []const api.Value,
+    ) !api.Value {
+        var vals = std.ArrayList(api.Value).empty;
+        defer vals.deinit(self.gpa);
+        if (env) |value| try vals.append(self.gpa, value);
+        if (self.needsSret(ret_ty)) {
+            try vals.append(self.gpa, try self.allocVarSlot(ret_ty));
+        }
+        try vals.appendSlice(self.gpa, args);
+        const result = try self.ctx.buildCall(fidx, self.irTypeFor(ret_ty), vals.items);
+        return self.ownCallResult(result, ret_ty);
+    }
+
+    /// Call a fn value. `call_ptr` supplies env as argument zero, so its first
+    /// explicit argument is the hidden return slot when one is required.
+    fn buildIndirectCall(self: *Lowerer, callee: api.Value, ret_ty: TypeIdx, args: []const api.Value) !api.Value {
+        var vals = std.ArrayList(api.Value).empty;
+        defer vals.deinit(self.gpa);
+        if (self.needsSret(ret_ty)) {
+            try vals.append(self.gpa, try self.allocVarSlot(ret_ty));
+        }
+        try vals.appendSlice(self.gpa, args);
+        const result = try self.ctx.buildCallPtr(self.irTypeFor(ret_ty), callee, vals.items);
+        return self.ownCallResult(result, ret_ty);
+    }
+
+    /// Set up the hidden return slot of a lifted function and return the first
+    /// visible parameter index. Lifted functions always have env at slot zero.
+    fn configureLiftedReturn(self: *Lowerer, ret_ty: TypeIdx) !u32 {
+        if (!self.needsSret(ret_ty)) return 1;
+        self.sret_slot = self.ctx.getParam(1);
+        self.sret_ty = ret_ty;
+        return 2;
+    }
+
+    /// Return a non-void value through the current function's ABI.
+    fn returnValue(self: *Lowerer, value: api.Value, ret_ty: TypeIdx) !void {
+        if (self.sret_slot) |sret| {
+            try self.copyAggregate(sret, value, ret_ty);
+            _ = try self.ctx.buildRet(sret);
+        } else {
+            _ = try self.ctx.buildRet(value);
+        }
+    }
+
     fn lowerReturn(self: *Lowerer, r: anytype) !void {
         // Deferred expressions run before the function leaves, innermost first.
         try self.flushDefersFrom(0);
         if (r.value) |val_idx| {
             const val = try self.lowerExpr(val_idx);
-            if (self.sret_slot) |sret| {
-                // Return an aggregate by value through the caller's storage.
-                try self.copyAggregate(sret, val, self.sret_ty.?);
-                _ = try self.ctx.buildRet(sret);
-            } else {
-                _ = try self.ctx.buildRet(val);
-            }
+            try self.returnValue(val, self.sret_ty orelse self.exprType(val_idx));
         } else {
             _ = try self.ctx.buildRetVoid();
         }
@@ -2403,29 +2468,14 @@ pub const Lowerer = struct {
                     return self.ctx.buildIntConst(self.i64_ty, 0);
                 };
                 const ret_ty = self.checker.nodeType(sym.decl_node);
-                const ret_ir = self.irTypeFor(ret_ty);
                 var vals = try self.lowerArgs(args, piped, hole);
                 defer vals.deinit(self.gpa);
-                // R14a: the callee carries a hidden env parameter; a direct
-                // named call passes a null env. `main` is exempt (R15).
-                // R17: if the callee returns an aggregate by value, pass a
-                // caller-allocated sret pointer as the hidden argument.
-                if (self.needsSret(ret_ty)) {
-                    const size = @as(u32, @intCast(self.aggregateByteSize(ret_ty)));
-                    const sret_ptr = try self.ctx.buildAllocaBytes(self.ptr_ty, size);
-                    if (!std.mem.eql(u8, name, "main")) {
-                        // sret at slot 0, env at slot 1
-                        try vals.insert(self.gpa, 0, sret_ptr);
-                        const null_env = try self.ctx.buildIntConst(self.i64_ty, 0);
-                        try vals.insert(self.gpa, 1, null_env);
-                    } else {
-                        try vals.insert(self.gpa, 0, sret_ptr);
-                    }
-                } else if (!std.mem.eql(u8, name, "main")) {
-                    const null_env = try self.ctx.buildIntConst(self.i64_ty, 0);
-                    try vals.insert(self.gpa, 0, null_env);
-                }
-                return self.ctx.buildCall(fidx, ret_ir, vals.items);
+                // R14a: direct named calls pass a null env; `main` is exempt.
+                const env: ?api.Value = if (std.mem.eql(u8, name, "main"))
+                    null
+                else
+                    try self.ctx.buildIntConst(self.i64_ty, 0);
+                return self.buildInternalCall(fidx, ret_ty, env, vals.items);
             },
             .field_access => {
                 // A struct field of fn type is an ordinary fn value; anything
@@ -2468,21 +2518,8 @@ pub const Lowerer = struct {
         };
         var vals = try self.lowerArgs(args, piped, hole);
         defer vals.deinit(self.gpa);
-        const ret_ty = inst.return_type;
-        const ret_ir = self.irTypeFor(ret_ty);
-        // Instances are never `main`. If sret: slot 0 = sret, slot 1 = env.
-        // Otherwise: slot 0 = env.
-        if (self.needsSret(ret_ty)) {
-            const size = @as(u32, @intCast(self.aggregateByteSize(ret_ty)));
-            const sret_ptr = try self.ctx.buildAllocaBytes(self.ptr_ty, size);
-            try vals.insert(self.gpa, 0, sret_ptr);
-            const null_env = try self.ctx.buildIntConst(self.i64_ty, 0);
-            try vals.insert(self.gpa, 1, null_env);
-        } else {
-            const null_env = try self.ctx.buildIntConst(self.i64_ty, 0);
-            try vals.insert(self.gpa, 0, null_env);
-        }
-        return self.ctx.buildCall(fidx, ret_ir, vals.items);
+        const null_env = try self.ctx.buildIntConst(self.i64_ty, 0);
+        return self.buildInternalCall(fidx, inst.return_type, null_env, vals.items);
     }
 
     /// Lower a call through a fn value: the callee expression is a `{ fn_ptr,
@@ -2507,8 +2544,7 @@ pub const Lowerer = struct {
         const callee = try self.lowerExpr(func);
         var vals = try self.lowerArgs(args, piped, hole);
         defer vals.deinit(self.gpa);
-        const ret_ir = self.irTypeFor(sem.function.return_type);
-        return self.ctx.buildCallPtr(ret_ir, callee, vals.items);
+        return self.buildIndirectCall(callee, sem.function.return_type, vals.items);
     }
 
     /// Lower a bare function name in value position (the resolver rewrote it
@@ -2547,14 +2583,17 @@ pub const Lowerer = struct {
             return self.ctx.buildIntConst(self.i64_ty, 0);
         }
         const fv_ty = try self.fnValueTypeForFn(fn_sem);
-        const ret_ir = self.irTypeFor(fn_sem.function.return_type);
+        const ret_ty = fn_sem.function.return_type;
+        const ret_ir = self.irTypeFor(ret_ty);
 
         // Lift the body into its own function; pass 2 lowers it after the
         // current body (the all_functions list is walked by index).
         const name = try std.fmt.allocPrint(self.gpa, "closure_{d}", .{self.closure_counter});
         defer self.gpa.free(name);
         self.closure_counter += 1;
-        const fidx = try self.ctx.addFunction(name, ret_ir, @as(u32, @intCast(cl.params.indices.len)) + 1);
+        var param_count: u32 = @as(u32, @intCast(cl.params.indices.len)) + 1;
+        if (self.needsSret(ret_ty)) param_count += 1;
+        const fidx = try self.ctx.addFunction(name, ret_ir, param_count);
         try self.all_functions.append(self.gpa, .{ .body = .{ .closure = node_idx }, .idx = fidx });
 
         // Env record: one slot per capture, each copied by value at the site
@@ -2816,13 +2855,7 @@ pub const Lowerer = struct {
             .curry_inner => |d| {
                 var vals = try self.lowerArgValues(effective);
                 defer vals.deinit(self.gpa);
-                var call_args = std.ArrayList(api.Value).empty;
-                defer call_args.deinit(self.gpa);
-                // The lifted function takes its env record as hidden
-                // argument 0 (R14a).
-                try call_args.append(self.gpa, d.env);
-                for (vals.items) |v| try call_args.append(self.gpa, v);
-                return self.ctx.buildCall(d.fidx, d.ret, call_args.items);
+                return self.buildInternalCall(d.fidx, d.ret_ty, d.env, vals.items);
             },
         }
     }
@@ -2981,7 +3014,7 @@ pub const Lowerer = struct {
             self.codegenError(NodeIdx.none, "a composition result is not a function", .{});
             return self.ctx.buildIntConst(self.i64_ty, 0);
         }
-        return self.ctx.buildCallPtr(self.irTypeFor(sem.function.return_type), callee, args);
+        return self.buildIndirectCall(callee, sem.function.return_type, args);
     }
 
     /// Classify a composition operand that is applied to arguments.
@@ -2999,6 +3032,7 @@ pub const Lowerer = struct {
                     return .{ .direct = .{
                         .fidx = fidx,
                         .ret = self.irTypeFor(self.checker.nodeType(decl)),
+                        .ret_ty = self.checker.nodeType(decl),
                         .fv_ty = try self.fnValueTypeForDecl(decl),
                     } };
                 }
@@ -3011,6 +3045,7 @@ pub const Lowerer = struct {
                 .value = try self.ctx.buildIntConst(self.i64_ty, 0),
                 .fv_ty = self.i64_ty,
                 .ret = self.i64_ty,
+                .ret_ty = self.checker.void_ty,
             } };
         }
         const value = try self.lowerExpr(node_idx);
@@ -3018,6 +3053,7 @@ pub const Lowerer = struct {
             .value = value,
             .fv_ty = try self.fnValueTypeForFn(sem),
             .ret = self.irTypeFor(sem.function.return_type),
+            .ret_ty = sem.function.return_type,
         } };
     }
 
@@ -3025,16 +3061,11 @@ pub const Lowerer = struct {
     fn callOperand(self: *Lowerer, op: Operand, args: []const api.Value) !api.Value {
         switch (op) {
             .direct => |d| {
-                var vals = std.ArrayList(api.Value).empty;
-                defer vals.deinit(self.gpa);
-                // R14a: the callee carries a hidden env parameter; a direct
-                // named call passes a null env.
-                try vals.append(self.gpa, try self.ctx.buildIntConst(self.i64_ty, 0));
-                for (args) |a| try vals.append(self.gpa, a);
-                return self.ctx.buildCall(d.fidx, d.ret, vals.items);
+                const null_env = try self.ctx.buildIntConst(self.i64_ty, 0);
+                return self.buildInternalCall(d.fidx, d.ret_ty, null_env, args);
             },
             .fn_value => |fv| {
-                return self.ctx.buildCallPtr(fv.ret, fv.value, args);
+                return self.buildIndirectCall(fv.value, fv.ret_ty, args);
             },
         }
     }
@@ -3092,7 +3123,15 @@ pub const Lowerer = struct {
     fn captureOf(op: Operand) Capture {
         return switch (op) {
             .direct => |d| .{ .direct = d },
-            .fn_value => |fv| .{ .fn_value = .{ .fv_ty = fv.fv_ty, .ret = fv.ret } },
+            .fn_value => |fv| .{ .fn_value = .{ .fv_ty = fv.fv_ty, .ret = fv.ret, .ret_ty = fv.ret_ty } },
+        };
+    }
+
+    fn captureReturnType(self: *Lowerer, cap: Capture) TypeIdx {
+        return switch (cap) {
+            .direct => |d| d.ret_ty,
+            .fn_value => |fv| fv.ret_ty,
+            .value => self.checker.void_ty,
         };
     }
 
@@ -3113,6 +3152,7 @@ pub const Lowerer = struct {
                 return .{ .fn_value = .{
                     .fv_ty = try self.fnValueTypeForFn(sem),
                     .ret = self.irTypeFor(f.return_type),
+                    .ret_ty = f.return_type,
                 } };
             },
             else => {},
@@ -3189,11 +3229,14 @@ pub const Lowerer = struct {
         const f_capture = captureOf(f);
         const g_capture = captureOf(g);
         const sem = self.chainType(chain);
-        const ret: api.TypeIdx = if (sem == .function) self.irTypeFor(sem.function.return_type) else self.i64_ty;
+        const ret_ty = if (sem == .function) sem.function.return_type else self.checker.void_ty;
+        const ret = self.irTypeFor(ret_ty);
 
         const name = try self.compositionName("compose");
         defer self.gpa.free(name);
-        const fidx = try self.ctx.addFunction(name, ret, 2);
+        var param_count: u32 = 2;
+        if (self.needsSret(ret_ty)) param_count += 1;
+        const fidx = try self.ctx.addFunction(name, ret, param_count);
         try self.all_functions.append(self.gpa, .{
             .body = .{ .composition = .{ .compose = .{ .f = f_capture, .g = g_capture } } },
             .idx = fidx,
@@ -3223,15 +3266,15 @@ pub const Lowerer = struct {
         const a_capture = try self.argumentCapture(self.curryArgType(chain));
         const inner_fv_ty = try self.curryInnerFvType(chain);
         const inner_sem = self.type_pool.get(self.curryInnerType(chain));
-        const inner_ret: api.TypeIdx = if (inner_sem == .function)
-            self.irTypeFor(inner_sem.function.return_type)
-        else
-            self.i64_ty;
+        const inner_ret_ty = if (inner_sem == .function) inner_sem.function.return_type else self.checker.void_ty;
+        const inner_ret = self.irTypeFor(inner_ret_ty);
 
         // The inner closure `|b| f(a, b)`.
         const inner_name = try self.compositionName("curry_inner");
         defer self.gpa.free(inner_name);
-        const inner_fidx = try self.ctx.addFunction(inner_name, inner_ret, 2);
+        var inner_param_count: u32 = 2;
+        if (self.needsSret(inner_ret_ty)) inner_param_count += 1;
+        const inner_fidx = try self.ctx.addFunction(inner_name, inner_ret, inner_param_count);
         try self.all_functions.append(self.gpa, .{
             .body = .{ .composition = .{ .curry_inner = .{ .f = f_capture, .a = a_capture } } },
             .idx = inner_fidx,
@@ -3274,14 +3317,14 @@ pub const Lowerer = struct {
         const a_capture = try self.argumentCapture(self.curryArgType(chain));
         const inner_fv_ty = try self.curryInnerFvType(chain);
         const inner_sem = self.type_pool.get(self.curryInnerType(chain));
-        const inner_ret: api.TypeIdx = if (inner_sem == .function)
-            self.irTypeFor(inner_sem.function.return_type)
-        else
-            self.i64_ty;
+        const inner_ret_ty = if (inner_sem == .function) inner_sem.function.return_type else self.checker.void_ty;
+        const inner_ret = self.irTypeFor(inner_ret_ty);
 
         const name = try self.compositionName("curry_inner");
         defer self.gpa.free(name);
-        const fidx = try self.ctx.addFunction(name, inner_ret, 2);
+        var param_count: u32 = 2;
+        if (self.needsSret(inner_ret_ty)) param_count += 1;
+        const fidx = try self.ctx.addFunction(name, inner_ret, param_count);
         try self.all_functions.append(self.gpa, .{
             .body = .{ .composition = .{ .curry_inner = .{ .f = f_capture, .a = a_capture } } },
             .idx = fidx,
@@ -3300,7 +3343,7 @@ pub const Lowerer = struct {
         // The binding that holds this value knows the composition, so an
         // application of it is a direct call to the lifted inner function
         // (R31b).
-        self.pending_materialized = .{ .curry_inner = .{ .fidx = fidx, .ret = inner_ret, .env = env } };
+        self.pending_materialized = .{ .curry_inner = .{ .fidx = fidx, .ret = inner_ret, .ret_ty = inner_ret_ty, .env = env } };
         return self.ctx.buildFnValue(inner_fv_ty, fn_addr, env);
     }
 
@@ -3309,13 +3352,16 @@ pub const Lowerer = struct {
     fn materializeUncurry(self: *Lowerer, h: Operand, chain: CompositionChain) !api.Value {
         const h_capture = captureOf(h);
         const sem = self.chainType(chain);
-        const ret: api.TypeIdx = if (sem == .function) self.irTypeFor(sem.function.return_type) else self.i64_ty;
+        const ret_ty = if (sem == .function) sem.function.return_type else self.checker.void_ty;
+        const ret = self.irTypeFor(ret_ty);
 
         const name = try self.compositionName("uncurry");
         defer self.gpa.free(name);
-        const fidx = try self.ctx.addFunction(name, ret, 3);
+        var param_count: u32 = 3;
+        if (self.needsSret(ret_ty)) param_count += 1;
+        const fidx = try self.ctx.addFunction(name, ret, param_count);
         try self.all_functions.append(self.gpa, .{
-            .body = .{ .composition = .{ .uncurry = .{ .h = h_capture, .ret = ret } } },
+            .body = .{ .composition = .{ .uncurry = .{ .h = h_capture, .ret = ret, .ret_ty = ret_ty } } },
             .idx = fidx,
         });
 
@@ -3346,11 +3392,13 @@ pub const Lowerer = struct {
 
     /// `compose(f, g)`: `|x| f(g(x))`. The env record holds `f` and `g`.
     fn lowerComposeBody(self: *Lowerer, c: anytype) !void {
+        const ret_ty = self.captureReturnType(c.f);
+        const visible_start = try self.configureLiftedReturn(ret_ty);
         const env = self.ctx.getParam(0);
-        const x = self.ctx.getParam(1);
+        const x = self.ctx.getParam(visible_start);
         const gx = try self.callCapture(c.g, env, captureSize(c.f), &.{x});
         const result = try self.callCapture(c.f, env, 0, &.{gx});
-        _ = try self.ctx.buildRet(result);
+        try self.returnValue(result, ret_ty);
         self.terminated();
     }
 
@@ -3384,22 +3432,25 @@ pub const Lowerer = struct {
 
     /// `curry(f)(a)`: `|b| f(a, b)`. The env record holds `f` and `a`.
     fn lowerCurryInnerBody(self: *Lowerer, c: anytype) !void {
+        const ret_ty = self.captureReturnType(c.f);
+        const visible_start = try self.configureLiftedReturn(ret_ty);
         const env = self.ctx.getParam(0);
-        const b = self.ctx.getParam(1);
+        const b = self.ctx.getParam(visible_start);
         const a = try self.loadCapture(env, captureSize(c.f), c.a);
         const result = try self.callCapture(c.f, env, 0, &.{ a, b });
-        _ = try self.ctx.buildRet(result);
+        try self.returnValue(result, ret_ty);
         self.terminated();
     }
 
     /// `uncurry(h)`: `|a, b| h(a)(b)`. The env record holds `h`.
     fn lowerUncurryBody(self: *Lowerer, c: anytype) !void {
+        const visible_start = try self.configureLiftedReturn(c.ret_ty);
         const env = self.ctx.getParam(0);
-        const a = self.ctx.getParam(1);
-        const b = self.ctx.getParam(2);
+        const a = self.ctx.getParam(visible_start);
+        const b = self.ctx.getParam(visible_start + 1);
         const inner = try self.callCapture(c.h, env, 0, &.{a});
-        const result = try self.ctx.buildCallPtr(c.ret, inner, &.{b});
-        _ = try self.ctx.buildRet(result);
+        const result = try self.buildIndirectCall(inner, c.ret_ty, &.{b});
+        try self.returnValue(result, c.ret_ty);
         self.terminated();
     }
 
@@ -3443,15 +3494,12 @@ pub const Lowerer = struct {
     ) !api.Value {
         switch (cap) {
             .direct => |d| {
-                var vals = std.ArrayList(api.Value).empty;
-                defer vals.deinit(self.gpa);
-                try vals.append(self.gpa, try self.ctx.buildIntConst(self.i64_ty, 0));
-                for (args) |a| try vals.append(self.gpa, a);
-                return self.ctx.buildCall(d.fidx, d.ret, vals.items);
+                const null_env = try self.ctx.buildIntConst(self.i64_ty, 0);
+                return self.buildInternalCall(d.fidx, d.ret_ty, null_env, args);
             },
             .fn_value => |fv| {
                 const record = try self.loadCapture(env, offset, cap);
-                return self.ctx.buildCallPtr(fv.ret, record, args);
+                return self.buildIndirectCall(record, fv.ret_ty, args);
             },
             .value => {
                 self.codegenError(NodeIdx.none, "a plain value is not callable", .{});
@@ -4052,6 +4100,14 @@ fn checkLower(allocator: Allocator, source: []const u8) !TestResult {
     return res;
 }
 
+fn findTestFunction(res: *TestResult, name: []const u8) api.FunctionIdx {
+    for (0..res.ctx.getFunctionCount()) |i| {
+        const fidx: api.FunctionIdx = @fromBackingInt(@intCast(i));
+        if (std.mem.eql(u8, res.ctx.getFunctionName(fidx), name)) return fidx;
+    }
+    unreachable;
+}
+
 test "lower: int return" {
     var res = try checkLower(std.testing.allocator,
         \\fn main() -> i32 {
@@ -4377,6 +4433,103 @@ test "lower: large aggregate copies and zero-init use runtime bulk operations" {
     try std.testing.expect(std.mem.indexOf(u8, text, "iconst 24") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "extern_call wfr_std_memcpy(") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "extern_call wfr_std_memset(") != null);
+}
+
+test "lower: large aggregate returns use hidden caller slots" {
+    var res = try checkLower(std.testing.allocator,
+        \\struct Wide {
+        \\    a: i32
+        \\    b: i32
+        \\    c: i32
+        \\    d: i32
+        \\    e: i32
+        \\    f: i32
+        \\    g: i32
+        \\    h: i32
+        \\}
+        \\struct Pair { x: i32, y: i32 }
+        \\fn makeWide() -> Wide {
+        \\    return Wide{ .a = 1, .b = 2, .c = 3, .d = 4, .e = 5, .f = 6, .g = 7, .h = 8 }
+        \\}
+        \\fn makePair() -> Pair {
+        \\    return Pair{ .x = 10, .y = 20 }
+        \\}
+        \\fn main() -> i32 {
+        \\    let wide = makeWide()
+        \\    let pair = makePair()
+        \\    return wide.a + pair.x
+        \\}
+    );
+    defer res.deinit();
+
+    const wide_fidx = findTestFunction(&res, "makeWide");
+    const pair_fidx = findTestFunction(&res, "makePair");
+    const main_fidx = findTestFunction(&res, "main");
+    const wide_fn = res.ctx.getFunction(wide_fidx);
+    const main_fn = res.ctx.getFunction(main_fidx);
+
+    // env + hidden return slot for Wide; only env for the 16-byte Pair.
+    try std.testing.expectEqual(@as(u32, 2), wide_fn.param_count);
+    try std.testing.expectEqual(@as(u32, 1), res.ctx.getFunction(pair_fidx).param_count);
+
+    var saw_wide_return = false;
+    var saw_wide_call = false;
+    var saw_pair_call = false;
+    for (wide_fn.instructions.items) |inst| {
+        if (inst.opcode != .ret) continue;
+        const ops = wide_fn.getOperands(inst.operands);
+        try std.testing.expectEqual(@as(u32, 1), ops[0]);
+        saw_wide_return = true;
+    }
+    for (main_fn.instructions.items) |inst| {
+        if (inst.opcode != .call) continue;
+        const ops = main_fn.getOperands(inst.operands);
+        if (ops[0] == @backingInt(wide_fidx)) {
+            // Callee index, null env, then the caller's 64-byte alloca.
+            try std.testing.expectEqual(@as(usize, 3), ops.len);
+            const sret_inst = main_fn.instructions.items[ops[2] - main_fn.param_count];
+            try std.testing.expectEqual(api.Opcode.alloca, sret_inst.opcode);
+            try std.testing.expectEqual(@as(u32, 64), main_fn.getOperands(sret_inst.operands)[0]);
+            saw_wide_call = true;
+        } else if (ops[0] == @backingInt(pair_fidx)) {
+            // A small aggregate has no hidden return-slot argument.
+            try std.testing.expectEqual(@as(usize, 2), ops.len);
+            saw_pair_call = true;
+        }
+    }
+    try std.testing.expect(saw_wide_return);
+    try std.testing.expect(saw_wide_call);
+    try std.testing.expect(saw_pair_call);
+
+    var buf: [32768]u8 = undefined;
+    const text = res.text(&buf);
+    try std.testing.expect(std.mem.indexOf(u8, text, "extern_call wfr_std_memcpy(") != null);
+}
+
+test "lower: small aggregate fallthrough returns zeroed storage" {
+    var res = try checkLower(std.testing.allocator,
+        \\struct Pair { x: i32, y: i32 }
+        \\fn defaultPair() -> Pair {}
+        \\fn main() -> i32 {
+        \\    let pair = defaultPair()
+        \\    return pair.x
+        \\}
+    );
+    defer res.deinit();
+
+    const pair_fn = res.ctx.getFunction(findTestFunction(&res, "defaultPair"));
+    var zero_alloca: ?u32 = null;
+    for (pair_fn.instructions.items, 0..) |inst, i| {
+        if (inst.opcode == .alloca and pair_fn.getOperands(inst.operands)[0] == 16) {
+            zero_alloca = pair_fn.param_count + @as(u32, @intCast(i));
+        }
+        if (inst.opcode == .ret) {
+            const result = pair_fn.getOperands(inst.operands)[0];
+            try std.testing.expect(zero_alloca != null);
+            try std.testing.expectEqual(zero_alloca.?, result);
+        }
+    }
+    try std.testing.expect(zero_alloca != null);
 }
 
 test "lower: aggregate layout has no header preamble" {
