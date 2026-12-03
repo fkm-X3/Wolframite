@@ -12,7 +12,6 @@
 //!
 //! Known simplifications:
 //! - All integer math runs in 64-bit slots; narrow types are not truncated.
-//! - Struct copies share the underlying block (no deep copy).
 //! - A returned struct/enum/String value is the address of the callee's
 //!   stack block; the caller must consume it before the frame is reused, so
 //!   aggregates do not yet survive their producing frame.
@@ -31,6 +30,10 @@ const string_mod = @import("string.zig");
 const slice_data_offset: u64 = 0;
 const slice_len_offset: u64 = 8;
 const slice_size: u32 = 16;
+
+/// Aggregates up to two slots use direct load/store copies. Larger values use
+/// the runtime's bulk-memory operations instead of emitting one copy per slot.
+const inline_aggregate_limit: u64 = 16;
 
 const Allocator = std.mem.Allocator;
 const AstArena = ast.AstArena;
@@ -637,7 +640,7 @@ pub const Lowerer = struct {
                     const param = self.arena.get(param_idx);
                     const param_ty = try self.paramType(param.param.ty);
                     var param_value: api.Value = @fromBackingInt(@intCast(visible_start + i));
-                    if (self.type_pool.get(param_ty) == .array) {
+                    if (self.isAggregateValue(param_ty)) {
                         const source = param_value;
                         param_value = try self.allocVarSlot(param_ty);
                         try self.copyAggregate(param_value, source, param_ty);
@@ -765,17 +768,7 @@ pub const Lowerer = struct {
         if (self.sret_slot) |sret| {
             // Aggregate return: zero-init the sret buffer and return its
             // pointer in rax (R17).
-            const size = @as(u32, @intCast(self.aggregateByteSize(ret_ty)));
-            var offset: u32 = 0;
-            while (offset < size) {
-                const dst_addr = try self.ctx.buildPtrAdd(
-                    self.ptr_ty,
-                    sret,
-                    try self.ctx.buildIntConst(self.i64_ty, @intCast(offset)),
-                );
-                _ = try self.ctx.buildStore(self.i64_ty, dst_addr, try self.ctx.buildIntConst(self.i64_ty, 0));
-                offset += 8;
-            }
+            try self.zeroAggregate(sret, ret_ty);
             _ = try self.ctx.buildRet(sret);
         } else if (self.type_pool.get(ret_ty) == .void) {
             _ = try self.ctx.buildRetVoid();
@@ -796,9 +789,16 @@ pub const Lowerer = struct {
 
         for (cl.params.indices, 0..) |param_idx, i| {
             const param = self.arena.get(param_idx);
+            const param_ty = self.checker.nodeType(param_idx);
+            var param_value = self.ctx.getParam(@intCast(i + 1));
+            if (self.isAggregateValue(param_ty)) {
+                const source = param_value;
+                param_value = try self.allocVarSlot(param_ty);
+                try self.copyAggregate(param_value, source, param_ty);
+            }
             try self.params.put(self.gpa, self.nameSlice(param.param.name), .{
-                .value = self.ctx.getParam(@intCast(i + 1)),
-                .ty = self.checker.nodeType(param_idx),
+                .value = param_value,
+                .ty = param_ty,
             });
         }
 
@@ -1068,29 +1068,11 @@ pub const Lowerer = struct {
             const val = try self.lowerExpr(init_idx);
             materialized = self.pending_materialized;
             self.pending_materialized = null;
-            // For scalars, store the value directly. For aggregates (structs,
-            // enums with payload, strings), the init value is a pointer to
-            // the source data; copy every byte into the destination slot so
-            // the binding owns its own copy (R8c).
+            // Aggregate initializers produce the address of temporary storage;
+            // the binding receives an independent by-value copy (R8c).
             const ty = self.checker.nodeType(node_idx);
-            const size = self.aggregateByteSize(ty);
             if (self.isAggregateValue(ty)) {
-                var offset: u64 = 0;
-                while (offset < size) {
-                    const src_addr = try self.ctx.buildPtrAdd(
-                        self.ptr_ty,
-                        val,
-                        try self.ctx.buildIntConst(self.i64_ty, @intCast(offset)),
-                    );
-                    const loaded = try self.ctx.buildLoad(self.i64_ty, src_addr);
-                    const dst_addr = try self.ctx.buildPtrAdd(
-                        self.ptr_ty,
-                        slot,
-                        try self.ctx.buildIntConst(self.i64_ty, @intCast(offset)),
-                    );
-                    _ = try self.ctx.buildStore(self.i64_ty, dst_addr, loaded);
-                    offset += 8;
-                }
+                try self.copyAggregate(slot, val, ty);
             } else {
                 _ = try self.ctx.buildStore(self.i64_ty, slot, val);
             }
@@ -1149,8 +1131,17 @@ pub const Lowerer = struct {
         return self.ctx.buildAllocaBytes(self.ptr_ty, size);
     }
 
+    /// Copy an aggregate into independent destination storage. Two-slot and
+    /// smaller values stay on the direct slot path; larger values make one
+    /// external runtime call with the full byte length.
     fn copyAggregate(self: *Lowerer, dst: api.Value, src: api.Value, ty: TypeIdx) !void {
         const size = self.aggregateByteSize(ty);
+        if (size > inline_aggregate_limit) {
+            const len = try self.ctx.buildIntConst(self.i64_ty, @intCast(size));
+            _ = try self.ctx.buildExternCall("wfr_std_memcpy", self.i64_ty, &.{ dst, src, len });
+            return;
+        }
+
         var offset: u64 = 0;
         while (offset < size) : (offset += 8) {
             const src_addr = try self.ctx.buildPtrAdd(
@@ -1168,32 +1159,36 @@ pub const Lowerer = struct {
         }
     }
 
+    /// Zero all storage for an aggregate, using the same inline/bulk boundary
+    /// as aggregate copies.
+    fn zeroAggregate(self: *Lowerer, dst: api.Value, ty: TypeIdx) !void {
+        const size = self.aggregateByteSize(ty);
+        if (size > inline_aggregate_limit) {
+            const zero = try self.ctx.buildIntConst(self.i64_ty, 0);
+            const len = try self.ctx.buildIntConst(self.i64_ty, @intCast(size));
+            _ = try self.ctx.buildExternCall("wfr_std_memset", self.i64_ty, &.{ dst, zero, len });
+            return;
+        }
+
+        var offset: u64 = 0;
+        while (offset < size) : (offset += 8) {
+            const dst_addr = try self.ctx.buildPtrAdd(
+                self.ptr_ty,
+                dst,
+                try self.ctx.buildIntConst(self.i64_ty, @intCast(offset)),
+            );
+            _ = try self.ctx.buildStore(self.i64_ty, dst_addr, try self.ctx.buildIntConst(self.i64_ty, 0));
+        }
+    }
+
     fn lowerReturn(self: *Lowerer, r: anytype) !void {
         // Deferred expressions run before the function leaves, innermost first.
         try self.flushDefersFrom(0);
         if (r.value) |val_idx| {
             const val = try self.lowerExpr(val_idx);
             if (self.sret_slot) |sret| {
-                // Return an aggregate by value: copy every byte through the
-                // sret pointer and return the sret pointer in rax (R17).
-                const ret_ty = self.sret_ty.?;
-                const size = @as(u32, @intCast(self.aggregateByteSize(ret_ty)));
-                var offset: u32 = 0;
-                while (offset < size) {
-                    const src_addr = try self.ctx.buildPtrAdd(
-                        self.ptr_ty,
-                        val,
-                        try self.ctx.buildIntConst(self.i64_ty, @intCast(offset)),
-                    );
-                    const loaded = try self.ctx.buildLoad(self.i64_ty, src_addr);
-                    const dst_addr = try self.ctx.buildPtrAdd(
-                        self.ptr_ty,
-                        sret,
-                        try self.ctx.buildIntConst(self.i64_ty, @intCast(offset)),
-                    );
-                    _ = try self.ctx.buildStore(self.i64_ty, dst_addr, loaded);
-                    offset += 8;
-                }
+                // Return an aggregate by value through the caller's storage.
+                try self.copyAggregate(sret, val, self.sret_ty.?);
                 _ = try self.ctx.buildRet(sret);
             } else {
                 _ = try self.ctx.buildRet(val);
@@ -3567,6 +3562,12 @@ pub const Lowerer = struct {
             else => &.{},
         };
 
+        // A large initializer with omitted fields clears the object in one
+        // runtime call. Small objects retain their per-field zero stores.
+        const bulk_zero = si.fields.indices.len < fields.len and
+            self.aggregateByteSize(ty) > inline_aggregate_limit;
+        if (bulk_zero) try self.zeroAggregate(base, ty);
+
         // Each field slot gets its initializer, or zero if omitted.
         for (fields, 0..) |field_idx, i| {
             const field_name = self.nameSlice(self.arena.get(field_idx).field.name);
@@ -3582,7 +3583,7 @@ pub const Lowerer = struct {
             const addr = try self.ctx.buildPtrAdd(self.ptr_ty, base, try self.ctx.buildIntConst(self.i64_ty, @intCast(offset)));
             if (init_val) |v| {
                 _ = try self.ctx.buildStore(self.i64_ty, addr, v);
-            } else {
+            } else if (!bulk_zero) {
                 _ = try self.ctx.buildStore(self.i64_ty, addr, try self.ctx.buildIntConst(self.i64_ty, 0));
             }
         }
@@ -4324,6 +4325,60 @@ test "lower: struct init and field access" {
     try std.testing.expect(std.mem.indexOf(u8, text, "fconst 1") != null);
 }
 
+test "lower: small aggregate copies stay on the inline slot path" {
+    var res = try checkLower(std.testing.allocator,
+        \\struct Pair {
+        \\    x: i32
+        \\    y: i32
+        \\}
+        \\fn sum(value: Pair) -> i32 {
+        \\    return value.x + value.y
+        \\}
+        \\fn main() -> i32 {
+        \\    let original = Pair{ .x = 3, .y = 4 }
+        \\    let copy = original
+        \\    return sum(copy)
+        \\}
+    );
+    defer res.deinit();
+
+    var buf: [16384]u8 = undefined;
+    const text = res.text(&buf);
+    try std.testing.expect(std.mem.indexOf(u8, text, "alloca 16") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "load") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "store") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "wfr_std_memcpy") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "wfr_std_memset") == null);
+}
+
+test "lower: large aggregate copies and zero-init use runtime bulk operations" {
+    var res = try checkLower(std.testing.allocator,
+        \\struct Wide {
+        \\    x: i32
+        \\    y: i32
+        \\    z: i32
+        \\}
+        \\fn sum(value: Wide) -> i32 {
+        \\    return value.x + value.y + value.z
+        \\}
+        \\fn main() -> i32 {
+        \\    let original = Wide{ .x = 3, .z = 5 }
+        \\    let copy = original
+        \\    mut assigned = Wide{ .x = 0, .y = 0, .z = 0 }
+        \\    assigned = copy
+        \\    return sum(assigned)
+        \\}
+    );
+    defer res.deinit();
+
+    var buf: [32768]u8 = undefined;
+    const text = res.text(&buf);
+    try std.testing.expect(std.mem.indexOf(u8, text, "alloca 24") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "iconst 24") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "extern_call wfr_std_memcpy(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "extern_call wfr_std_memset(") != null);
+}
+
 test "lower: aggregate layout has no header preamble" {
     // Structs are plain aggregates (8-byte slots, no header preamble) and
     // enums are tag + payload slots at fixed offsets.
@@ -4832,6 +4887,7 @@ test "lower: array values copy and indexing traps out of bounds" {
     var buf: [32768]u8 = undefined;
     const text = res.text(&buf);
     try std.testing.expect(std.mem.indexOf(u8, text, "alloca 24") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "extern_call wfr_std_memcpy(") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "icmp ult") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "trap") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "mul") != null);
@@ -5165,10 +5221,10 @@ test "lower: a tail `?` closure re-wraps the payload into the return enum" {
 
     var buf: [8192]u8 = undefined;
     const text = res.text(&buf);
-    // Isolate the lifted function. Its error path rebuilds the enum and
-    // returns it; its success path re-wraps the payload — two 16-byte
-    // enum blocks and exactly two `ret` terminators, one per path, with no
-    // fallthrough to the default return.
+    // Isolate the lifted function. Its by-value parameter receives one copy,
+    // its error path rebuilds the enum, and its success path re-wraps the
+    // payload: three 16-byte enum blocks and exactly two `ret` terminators,
+    // one per path, with no fallthrough to the default return.
     const start = std.mem.indexOf(u8, text, "fn @closure_0()").?;
     const rest = text[start..];
     const end = std.mem.indexOf(u8, rest, "\n}\n").?;
@@ -5180,7 +5236,7 @@ test "lower: a tail `?` closure re-wraps the payload into the return enum" {
         allocas += 1;
         idx = pos + 9;
     }
-    try std.testing.expectEqual(@as(usize, 2), allocas);
+    try std.testing.expectEqual(@as(usize, 3), allocas);
     var rets: usize = 0;
     idx = 0;
     while (std.mem.indexOfPos(u8, body, idx, "ret ")) |pos| {

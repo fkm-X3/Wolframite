@@ -112,6 +112,24 @@ The IR represents this as a dedicated type (§6.4). The key consequence: a fn va
 stored in a struct field, an array, a region, or another closure's env — it is just a
 16-byte aggregate.
 
+### 3.4 Aggregate copies and zero initialization — R54
+
+Aggregate initialization, assignment, argument passing, and returns have value semantics:
+the destination owns storage independent of the source aggregate. Reference types remain
+the explicit exception; copying a reference copies its address, not its pointee. Copying a
+slice or String likewise copies its descriptor while preserving the referenced element or
+byte storage.
+
+- **R54a.** Aggregates of at most 16 bytes are copied with direct slot loads and stores.
+  Larger aggregates are copied by one `wfr_std_memcpy(dst, src, size)` extern call whose
+  length is the aggregate's full byte size. The source and destination do not overlap.
+- **R54b.** Zero initialization follows the same boundary: at most 16 bytes uses direct
+  zero stores, while larger storage uses one `wfr_std_memset(dst, 0, size)` extern call.
+  This applies to omitted struct fields and compiler-required zeroed aggregate storage.
+- **R54c.** A by-value aggregate parameter is copied into the callee's own storage on
+  function entry. The copy strategy is an implementation detail and does not bypass
+  bounds, mutability, borrow, escape, or initialization checks.
+
 ## 4. Functions and function values
 
 ### 4.1 The semantic fn type — R4
@@ -942,7 +960,8 @@ Each `docs/syntax.md` surface construct and its binding rule:
 | `match` exhaustiveness with `?` | R28b |
 | comptime generics `first[T]` | R19–R25 |
 | `@hasField`/`@sizeOf`/`@field`/`@typeOf`/`@alignOf`/`@assert` constraints | R23 |
-| structs as pure data, aggregates | R1, R17, R18 |
+| structs as pure data, aggregates | R1, R17, R18, R54 |
+| aggregate bulk copies and zero initialization | R54–R54c |
 | enum sum types | R2 |
 | region / implicit memory model | M1–M6, R10, R12 |
 | no `impl`/`interface`/`Self`/vtable | R6, R17, R18, R38 |
@@ -950,7 +969,7 @@ Each `docs/syntax.md` surface construct and its binding rule:
 A semantic pass or lowering change is complete when:
 1. every rule in the sections that layer owns is implemented and mirrored by a test
    (compiler tests for R4–R29 and R40–R53; backend tests for R3/R16/R42; lowerer tests for R13–R18,
-   R28, R31, R40–R52); and
+   R28, R31, R40–R54); and
 2. `examples/closures.wfr`, `composition.wfr`, `result_errors.wfr`, `pipeline.wfr`,
    and the generic examples all type-check and lower to IR with **zero**
    vtable/`fn_array`/hidden-`this` artifacts.

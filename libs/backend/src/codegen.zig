@@ -291,6 +291,27 @@ pub const CodeGen = struct {
             try self.o8(0x81);
             try self.o8(0xec);
             try self.emitI32(@intCast(frame_size));
+
+            // Windows grows the stack one guard page at a time. Probe from
+            // the old stack pointer toward the new one so no access jumps
+            // over the guard page in an aggregate-heavy function.
+            if (self.module.target != .linux_x86_64 and frame_size >= 4096) {
+                var probe_offset: u32 = frame_size;
+                while (probe_offset > 4096) {
+                    probe_offset -= 4096;
+                    // mov byte ptr [rsp + disp32], 0
+                    try self.o8(0xc6);
+                    try self.o8(0x84);
+                    try self.o8(0x24);
+                    try self.emitI32(@intCast(probe_offset));
+                    try self.o8(0);
+                }
+                try self.o8(0xc6);
+                try self.o8(0x84);
+                try self.o8(0x24);
+                try self.emitI32(0);
+                try self.o8(0);
+            }
         }
 
         if (self.module.target == .linux_x86_64) {
@@ -1585,6 +1606,36 @@ test "object emission: trap emits int3" {
     defer cg.deinit();
     const input = try cg.emitObjectModule();
     try std.testing.expect(std.mem.indexOfScalar(u8, input.text, 0xcc) != null);
+}
+
+test "object emission: Windows large frames probe stack pages downward" {
+    var module = ir.Module.empty;
+    module.target = .windows_x86_64;
+    defer module.deinit(std.testing.allocator);
+
+    var builder = ir.Builder.init(std.testing.allocator, &module);
+    const void_ty = try builder.addVoidType();
+    const i64_ty = try builder.addIntType(true, 64);
+    const ptr_ty = try builder.addPointerType(i64_ty);
+    const func = try builder.addFunction("large_frame", void_ty, 0);
+    builder.setCurrentFunction(func);
+    const entry = try builder.appendBlock();
+    builder.setCurrentBlock(entry);
+    _ = try builder.buildAllocaBytes(ptr_ty, 8192);
+    _ = try builder.buildRetVoid();
+
+    var cg = CodeGen.init(std.testing.allocator, &module);
+    defer cg.deinit();
+    const input = try cg.emitObjectModule();
+
+    // Each instruction is mov byte ptr [rsp + disp32], 0. The displacements
+    // decrease from the old stack pointer toward the new one, ending at zero.
+    const probes = [_]u8{
+        0xc6, 0x84, 0x24, 0x28, 0x10, 0x00, 0x00, 0x00,
+        0xc6, 0x84, 0x24, 0x28, 0x00, 0x00, 0x00, 0x00,
+        0xc6, 0x84, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+    try std.testing.expect(std.mem.indexOf(u8, input.text, &probes) != null);
 }
 
 test "object emission: trivial main returns 42 (ELF64)" {

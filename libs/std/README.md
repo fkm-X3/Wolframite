@@ -21,7 +21,7 @@ The library also builds standalone:
 ```bash
 cd libs/std
 zig build          # wfr_std.lib
-zig build test     # 22 runtime tests
+zig build test     # 23 runtime tests
 ```
 
 Requires Zig **0.17.1**.
@@ -55,6 +55,7 @@ Conventions:
 | `wfr_std_string_eq` | `i32 (*const String, *const String)` | Byte-wise equality, not address equality. |
 | `wfr_std_panic` | `noreturn (*const String)` | `panic: <msg>` to stderr, exit status `1`. |
 | `wfr_std_memcpy` | `i64 ([*]u8, [*]const u8, usize)` | Byte copy, returns the count. |
+| `wfr_std_memset` | `i64 ([*]u8, u8, usize)` | Byte fill, returns the count. |
 
 Only `wfr_std_print` is reachable from the prelude today. The rest exist for a future
 stdlib layer.
@@ -88,7 +89,7 @@ unsupported and fail at comptime.
 ## Tests
 
 `zig build test-std` from the repository root, or `zig build test` in this directory,
-runs 22 tests covering the String ABI, integer/hex/float formatting, short-write and
+runs 23 tests covering the String ABI, integer/hex/float formatting, short-write and
 error paths on rejected handles, and the platform handle layer. The suite compiles
 against both the Windows and Linux code paths under the native target.
 

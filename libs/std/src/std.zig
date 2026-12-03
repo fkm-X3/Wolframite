@@ -195,6 +195,13 @@ export fn wfr_std_memcpy(dst: [*]u8, src: [*]const u8, len: usize) i64 {
     return @intCast(len);
 }
 
+/// Set `len` bytes at `dst` to `value` and return the count.
+export fn wfr_std_memset(dst: [*]u8, value: u8, len: usize) i64 {
+    if (len == 0) return 0;
+    @memset(dst[0..len], value);
+    return @intCast(len);
+}
+
 fn bytesOf(s: *const String) []const u8 {
     return abi.bytesOf(s);
 }
@@ -256,6 +263,13 @@ test "memcpy copies and reports the count" {
     try testing.expectEqual(@as(i64, 5), wfr_std_memcpy(&dst, src, 5));
     try testing.expectEqualStrings("wfr!\x00", &dst);
     try testing.expectEqual(@as(i64, 0), wfr_std_memcpy(&dst, src, 0));
+}
+
+test "memset fills and reports the count" {
+    var dst = [_]u8{ 0, 0, 0, 0, 0 };
+    try testing.expectEqual(@as(i64, 5), wfr_std_memset(&dst, 0xa5, 5));
+    try testing.expectEqualSlices(u8, &[_]u8{ 0xa5, 0xa5, 0xa5, 0xa5, 0xa5 }, &dst);
+    try testing.expectEqual(@as(i64, 0), wfr_std_memset(&dst, 0, 0));
 }
 
 test "integer formatting goes through the runtime, not std.fmt" {
