@@ -58,6 +58,7 @@
 |--------|--------|-------------|
 | `br` | `br bb_target` | Unconditional branch |
 | `cond_br` | `cond_br %c, bb_true, bb_false` | Conditional branch |
+| `table_switch` | `table_switch %v, first, [bb0, bb1, ...]` | Contiguous integer jump table; out-of-range traps |
 | `ret` | `ret %value` | Return |
 | `trap` | `trap` | Terminate execution with a processor trap |
 

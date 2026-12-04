@@ -969,6 +969,15 @@ runtime-only fn writing `x` + newline to stdout:
   expression is a literal-only expression, it adopts the other operand's numeric type in
   either source order. Explicitly typed operands and `as` results never adopt a sibling or
   destination type, so context cannot silently legalize a mixed-width expression.
+- **R57 (dense integer match dispatch).** An integer `match` with at least eight unique,
+  consecutive literal arms and no guards or wildcard may lower to the Tungsten
+  `table_switch` terminator instead of an `icmp` ladder. Source arm order is irrelevant:
+  the table is sorted into value order and maps `scrutinee - first_value` to its target.
+  A scrutinee below or above the contiguous range traps, including in expression matches;
+  wildcard and guarded matches retain their ordinary compare-ladder behavior. Native
+  x86-64 lowering uses a position-independent table of signed 32-bit target offsets and
+  emits `int3` for the out-of-range path. The simulator performs the same bounds check,
+  returns `Trap` on failure, and otherwise transfers directly to the selected block.
 
 ## 11. Conformance checklist
 
@@ -999,6 +1008,7 @@ Each `docs/syntax.md` surface construct and its binding rule:
 | module-level constants, mutable globals, and checked global access | R51–R51d |
 | `as` casts, pointer interop, bitcasts, and pointer-width aliases | R52–R52b |
 | strict integer widths and expected-type literal inference | R53–R53a |
+| dense integer `match` table dispatch and out-of-range trap | R57 |
 | `?` on `Result`/`Option` | R26–R29 |
 | `match` exhaustiveness with `?` | R28b |
 | comptime generics `first[T]` | R19–R25 |
@@ -1014,7 +1024,7 @@ Each `docs/syntax.md` surface construct and its binding rule:
 A semantic pass or lowering change is complete when:
 1. every rule in the sections that layer owns is implemented and mirrored by a test
    (compiler tests for R4–R29 and R40–R53; backend tests for R3/R16/R42; lowerer tests for R13–R18,
-   R28, R31, R40–R56); and
+   R28, R31, R40–R57); and
 2. `examples/closures.wfr`, `composition.wfr`, `result_errors.wfr`, `pipeline.wfr`,
    and the generic examples all type-check and lower to IR with **zero**
    vtable/`fn_array`/hidden-`this` artifacts.

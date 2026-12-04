@@ -361,13 +361,20 @@ fn readCoffObjectFromBytes(gpa: Allocator, path: []const u8, bytes: []const u8) 
             const section_number = @as(u16, readU16(sym_data, @intCast(soff + 12)));
             const storage_class = sym_data[@intCast(soff + 16)];
             const aux_count = sym_data[@intCast(soff + 17)];
+            // Function, object, and section auxiliary records all begin with
+            // the byte size. Preserving it lets disassemblers separate code
+            // and inline data instead of treating every COFF symbol as empty.
+            const symbol_size = if (aux_count > 0 and section_number != CoffSectionUndefined and si + 1 < num_symbols)
+                readU32(sym_data, @intCast(soff + CoffSymSize))
+            else
+                0;
 
             const sec_name = if (section_number == CoffSectionUndefined) null else secNameByIndex(obj.sections, section_number);
             try obj.symbols.append(gpa, .{
                 .name = coffSymName(name_field, strtab),
                 .section = sec_name,
                 .value = value,
-                .size = 0,
+                .size = symbol_size,
                 .binding = if (storage_class == 2) .global else .local, // IMAGE_SYM_CLASS_EXTERNAL
             });
 

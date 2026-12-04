@@ -5,6 +5,16 @@ const obj_pe = @import("obj_pe.zig");
 const ferro = @import("ferro.zig");
 const Allocator = std.mem.Allocator;
 
+pub const table_switch_symbol_prefix = "__wfr_switch_";
+
+const PendingTableSwitch = struct {
+    operands: []const u32,
+    current_block: u32,
+    lea_disp_site: usize,
+    table_offset: usize = 0,
+    stub_offsets: std.ArrayList(u32) = .empty,
+};
+
 const BranchPatch = struct {
     site: usize,
     target: u32,
@@ -24,6 +34,7 @@ pub const CodeGen = struct {
     // branch patch records, used to resolve branch targets and phi nodes.
     block_offsets: std.ArrayList(u32),
     branch_patches: std.ArrayList(BranchPatch),
+    table_switches: std.ArrayList(PendingTableSwitch),
 
     // Object-emission state (only populated when emitting an object file).
     obj_text: std.ArrayList(u8),
@@ -40,6 +51,7 @@ pub const CodeGen = struct {
             .alloca_offsets = .{},
             .block_offsets = .empty,
             .branch_patches = .empty,
+            .table_switches = .empty,
             .obj_text = .empty,
             .obj_data = .empty,
             .obj_relocs = .empty,
@@ -52,6 +64,8 @@ pub const CodeGen = struct {
         self.alloca_offsets.deinit(self.gpa);
         self.block_offsets.deinit(self.gpa);
         self.branch_patches.deinit(self.gpa);
+        self.clearTableSwitches();
+        self.table_switches.deinit(self.gpa);
         self.obj_text.deinit(self.gpa);
         self.obj_data.deinit(self.gpa);
 
@@ -193,6 +207,7 @@ pub const CodeGen = struct {
         self.param_count = func.param_count;
         self.block_offsets.clearRetainingCapacity();
         self.branch_patches.clearRetainingCapacity();
+        self.clearTableSwitches();
 
         const name = self.module.strings.get(func.name);
         self.current_func_name = name;
@@ -363,6 +378,10 @@ pub const CodeGen = struct {
             }
         }
 
+        // Table entries target these stubs rather than the blocks directly so
+        // each edge performs the same phi resolution as an ordinary branch.
+        try self.emitTableSwitchStubs(func);
+
         // Patch recorded branch targets now that all block offsets are known.
         for (self.branch_patches.items) |bp| {
             if (bp.target >= self.block_offsets.items.len) continue;
@@ -385,6 +404,54 @@ pub const CodeGen = struct {
         const func_end = @as(u64, @intCast(self.obj_text.items.len));
         const sym_idx = self.obj_symbols.items.len - 1;
         self.obj_symbols.items[sym_idx].size = func_end - func_start;
+
+        // Keep table bytes outside the function symbol: disassemblers treat
+        // the reserved symbols as data ranges rather than x86 instructions.
+        try self.emitTableSwitchData();
+    }
+
+    fn clearTableSwitches(self: *@This()) void {
+        for (self.table_switches.items) |*table| table.stub_offsets.deinit(self.gpa);
+        self.table_switches.clearRetainingCapacity();
+    }
+
+    fn emitTableSwitchStubs(self: *@This(), func: *const ir.Function) !void {
+        for (self.table_switches.items) |*table| {
+            for (table.operands[4..]) |target| {
+                try table.stub_offsets.append(self.gpa, @intCast(self.obj_text.items.len));
+                try self.emitPhiResolutionObject(func, table.current_block, target);
+                try self.o8(0xe9);
+                const site = self.obj_text.items.len;
+                try self.emitI32(0);
+                try self.branch_patches.append(self.gpa, .{ .site = site, .target = target, .is_je = false });
+            }
+        }
+    }
+
+    fn emitTableSwitchData(self: *@This()) !void {
+        for (self.table_switches.items, 0..) |*table, table_idx| {
+            table.table_offset = self.obj_text.items.len;
+            const table_name = try std.fmt.allocPrint(self.gpa, "{s}{s}_{d}", .{ table_switch_symbol_prefix, self.current_func_name, table_idx });
+            try self.obj_symbols.append(self.gpa, .{
+                .name = table_name,
+                .section_idx = 1,
+                .value = @intCast(table.table_offset),
+                .size = @as(u64, @intCast(table.operands[3])) * 4,
+                .binding = .global,
+                .is_func = false,
+            });
+
+            const table_disp: i64 = @as(i64, @intCast(table.table_offset)) - @as(i64, @intCast(table.lea_disp_site + 4));
+            if (table_disp < std.math.minInt(i32) or table_disp > std.math.maxInt(i32)) return error.TableSwitchOutOfRange;
+            const table_u: u32 = @bitCast(@as(i32, @intCast(table_disp)));
+            for (0..4) |i| self.obj_text.items[table.lea_disp_site + i] = @truncate(table_u >> @intCast(i * 8));
+
+            for (table.stub_offsets.items) |stub_offset| {
+                const target_disp = @as(i64, @intCast(stub_offset)) - @as(i64, @intCast(table.table_offset));
+                if (target_disp < std.math.minInt(i32) or target_disp > std.math.maxInt(i32)) return error.TableSwitchOutOfRange;
+                try self.emitI32(@intCast(target_disp));
+            }
+        }
     }
 
     fn o8(self: *@This(), v: u8) !void {
@@ -434,6 +501,7 @@ pub const CodeGen = struct {
 
         switch (inst.opcode) {
             .trap => try self.o8(0xcc),
+            .table_switch => unreachable,
             .iconst => {
                 const bits: u64 = (@as(u64, ops[1]) << 32) | ops[0];
                 const r = try self.valueOffsetOf(value_idx);
@@ -1493,6 +1561,74 @@ pub const CodeGen = struct {
         }
     }
 
+    fn emitTableSwitchDispatch(self: *@This(), ops: []const u32, current_block: u32) !void {
+        if (ops.len < 4 or ops[3] == 0 or ops.len != 4 + @as(usize, @intCast(ops[3]))) return error.InvalidTableSwitch;
+
+        const scrutinee_off = try self.valueOff(ops[0]);
+        // mov rax, [rbp + scrutinee_off]
+        try self.o8(0x48);
+        try self.o8(0x8b);
+        try self.o8(0x85);
+        try self.emitI32(scrutinee_off);
+        // mov rcx, rax
+        try self.o8(0x48);
+        try self.o8(0x89);
+        try self.o8(0xc1);
+
+        const first_bits = (@as(u64, ops[2]) << 32) | ops[1];
+        if (first_bits != 0) {
+            // mov rdx, first_value; sub rcx, rdx
+            try self.o8(0x48);
+            try self.o8(0xba);
+            try self.emitI64(@bitCast(first_bits));
+            try self.o8(0x48);
+            try self.o8(0x29);
+            try self.o8(0xd1);
+        }
+
+        // Unsigned comparison handles both underflow and values above the
+        // table. Table sizes are bounded by the u16 operand-slice length.
+        try self.o8(0x48);
+        try self.o8(0x81);
+        try self.o8(0xf9);
+        try self.emitI32(@intCast(ops[3] - 1));
+        // ja local_trap
+        try self.o8(0x0f);
+        try self.o8(0x87);
+        const trap_branch_site = self.obj_text.items.len;
+        try self.emitI32(0);
+
+        // lea rdx, [rip + table]
+        try self.o8(0x48);
+        try self.o8(0x8d);
+        try self.o8(0x15);
+        const lea_disp_site = self.obj_text.items.len;
+        try self.emitI32(0);
+        try self.table_switches.append(self.gpa, .{
+            .operands = ops,
+            .current_block = current_block,
+            .lea_disp_site = lea_disp_site,
+        });
+
+        // movsxd rcx, dword [rdx + rcx * 4]
+        try self.o8(0x48);
+        try self.o8(0x63);
+        try self.o8(0x0c);
+        try self.o8(0x8a);
+        // add rdx, rcx; jmp rdx
+        try self.o8(0x48);
+        try self.o8(0x03);
+        try self.o8(0xd1);
+        try self.o8(0xff);
+        try self.o8(0xe2);
+
+        const trap_offset = self.obj_text.items.len;
+        try self.o8(0xcc);
+        const trap_disp: i32 = @intCast(@as(i64, @intCast(trap_offset)) - @as(i64, @intCast(trap_branch_site + 4)));
+        const trap_u: u32 = @bitCast(trap_disp);
+        for (0..4) |i| self.obj_text.items[trap_branch_site + i] = @truncate(trap_u >> @intCast(i * 8));
+    }
+
     fn emitControlFlowObject(self: *@This(), func: *const ir.Function, inst: ir.Instruction, current_block: u32) !void {
         const ops = func.getOperands(inst.operands);
         switch (inst.opcode) {
@@ -1548,6 +1684,7 @@ pub const CodeGen = struct {
                 try self.emitI32(0);
                 try self.branch_patches.append(self.gpa, .{ .site = true_jmp_site, .target = true_target, .is_je = false });
             },
+            .table_switch => try self.emitTableSwitchDispatch(ops, current_block),
             .ret => {
                 const val_off = try self.valueOff(ops[0]);
                 // mov rax, [rbp + val_off] (modrm 0x85)

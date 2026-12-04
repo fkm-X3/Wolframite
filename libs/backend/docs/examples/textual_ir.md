@@ -258,6 +258,7 @@ fn @abs_diff(i32 %a, i32 %b) -> i32 {
 | `icmp` | `%result = icmp cond %lhs, %rhs` | Yes |
 | `br` | `br bb_target` | No |
 | `cond_br` | `cond_br %cond, bb_true, bb_false` | No |
+| `table_switch` | `table_switch %value, first, [bb0, bb1, ...]` | No |
 | `ret` | `ret %value` | No |
 | `trap` | `trap` | No |
 | `call` | `%result = call @fn(args...)` | Yes |

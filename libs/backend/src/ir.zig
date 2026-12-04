@@ -66,6 +66,8 @@ pub const Opcode = enum(u8) {
     // Control flow
     br,
     cond_br,
+    /// Jump through a contiguous integer table. Out-of-range values trap.
+    table_switch,
     ret,
     ret_void,
     /// Terminate execution immediately with a processor trap.
@@ -125,7 +127,7 @@ pub const Instruction = struct {
     /// Returns whether this opcode produces an SSA value.
     pub fn producesValue(self: Instruction) bool {
         return switch (self.opcode) {
-            .br, .cond_br, .ret, .ret_void, .trap, .store, .extern_call => false,
+            .br, .cond_br, .table_switch, .ret, .ret_void, .trap, .store, .extern_call => false,
             .func_addr => true,
             else => true,
         };
@@ -134,7 +136,7 @@ pub const Instruction = struct {
     /// Returns whether this opcode ends a basic block.
     pub fn isTerminator(self: Instruction) bool {
         return switch (self.opcode) {
-            .br, .cond_br, .ret, .ret_void, .trap => true,
+            .br, .cond_br, .table_switch, .ret, .ret_void, .trap => true,
             else => false,
         };
     }
@@ -712,6 +714,28 @@ pub const Builder = struct {
         });
     }
 
+    /// Jump to `targets[scrutinee - first_value]`, trapping when the index is
+    /// outside the table. Targets are contiguous in signed integer value order.
+    pub fn buildTableSwitch(self: *Builder, scrutinee: Value, first_value: i64, targets: []const BasicBlockIdx) !Value {
+        if (targets.len == 0) return error.EmptyTableSwitch;
+        if (targets.len > @as(usize, std.math.maxInt(u16)) - 4) return error.TooManyTableSwitchCases;
+
+        var ops = std.ArrayList(u32).empty;
+        defer ops.deinit(self.gpa);
+        try ops.append(self.gpa, @backingInt(scrutinee));
+        const first_bits: u64 = @bitCast(first_value);
+        try ops.append(self.gpa, @truncate(first_bits));
+        try ops.append(self.gpa, @truncate(first_bits >> 32));
+        try ops.append(self.gpa, @intCast(targets.len));
+        for (targets) |target| try ops.append(self.gpa, @backingInt(target));
+
+        return self.appendInstruction(.{
+            .opcode = .table_switch,
+            .type_idx = @fromBackingInt(@intCast(0)),
+            .operands = try self.appendOperands(ops.items),
+        });
+    }
+
     pub fn buildRet(self: *Builder, val: Value) !Value {
         return self.appendInstruction(.{
             .opcode = .ret,
@@ -1146,6 +1170,15 @@ fn printInstruction(module: *Module, func: Function, inst: Instruction, writer: 
         .fcmp_oge => try w.print("fcmp oge %{d}, %{d}", .{ ops[0], ops[1] }),
         .br => try w.print("br bb{d}", .{ops[0]}),
         .cond_br => try w.print("cond_br %{d}, bb{d}, bb{d}", .{ ops[0], ops[1], ops[2] }),
+        .table_switch => {
+            const first_value: i64 = @bitCast((@as(u64, ops[2]) << 32) | ops[1]);
+            try w.print("table_switch %{d}, {d}, [", .{ ops[0], first_value });
+            for (ops[4..], 0..) |target, i| {
+                if (i > 0) try w.print(", ", .{});
+                try w.print("bb{d}", .{target});
+            }
+            try w.print("]", .{});
+        },
         .ret => try w.print("ret %{d}", .{ops[0]}),
         .ret_void => try w.print("ret_void", .{}),
         .trap => try w.print("trap", .{}),

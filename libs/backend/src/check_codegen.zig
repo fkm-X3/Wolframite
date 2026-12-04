@@ -83,7 +83,8 @@ pub fn checkObject(gpa: Allocator, obj: *const Object) !Report {
     for (obj.symbols.items) |sym| {
         if (sym.section == null) continue;
         if (!std.mem.eql(u8, sym.section.?, ".text")) continue;
-        if (sym.name.len == 0) continue;
+        if (sym.name.len == 0 or sym.name[0] == '.') continue;
+        if (std.mem.startsWith(u8, sym.name, codegen.table_switch_symbol_prefix)) continue;
         const name = try gpa.dupe(u8, sym.name);
         try funcs.append(gpa, .{ .name = name, .offset = sym.value, .size = sym.size });
     }
@@ -96,6 +97,13 @@ pub fn checkObject(gpa: Allocator, obj: *const Object) !Report {
         const func = findFuncAt(funcs.items, pc);
         const func_name = if (func) |f| f.name else "";
         const inst_start = pc;
+
+        if (func == null) {
+            if (tableSizeAt(obj.symbols.items, pc)) |size| {
+                pc += size;
+                continue;
+            }
+        }
 
         const decoded = if (decodeInstruction(text[pc..])) |d| d else |_| {
             // If we can't decode, stop disassembling this function to avoid
@@ -113,6 +121,15 @@ pub fn checkObject(gpa: Allocator, obj: *const Object) !Report {
 
 fn byOffset(_: void, a: FuncInfo, b: FuncInfo) bool {
     return a.offset < b.offset;
+}
+
+fn tableSizeAt(symbols: []const Symbol, offset: u64) ?u64 {
+    for (symbols) |sym| {
+        if (sym.value != offset) continue;
+        if (sym.section == null or !std.mem.eql(u8, sym.section.?, ".text")) continue;
+        if (std.mem.startsWith(u8, sym.name, codegen.table_switch_symbol_prefix)) return sym.size;
+    }
+    return null;
 }
 
 fn findSection(obj: *const Object, name: []const u8) ?*const ferro_types.Section {
@@ -275,8 +292,9 @@ pub fn decodeInstruction(bytes: []const u8) !DecodedInstruction {
             0x8B => true, // mov r/m32 -> r32
             0x89 => true, // mov r32 -> r/m32
             0x8D => true, // lea
-            0x03, 0x2B, 0x23, 0x0B, 0x31 => true, // add/sub/and/or/xor r/m32 -> r32
+            0x03, 0x29, 0x2B, 0x23, 0x0B, 0x31 => true, // add/sub/and/or/xor r/m32 -> r32
             0x3B => true, // cmp
+            0xFF => true, // indirect call/jump
             0x63 => true, // movsxd r64, r/m32
             0x81 => true, // group ops with imm32 (sub rsp, imm32 in prologues)
             0xF7 => true, // idiv/div r/m32
@@ -373,13 +391,13 @@ pub fn decodeInstruction(bytes: []const u8) !DecodedInstruction {
             0x74 => true, // je rel8
             0x81 => true, // group ops with imm32
             0x83 => true, // cmp rax, imm8
-            0xB8 => true, // mov rax, imm64
+            0xB8...0xBF => true, // mov r64, imm64
             else => false,
         },
     };
     if (needs_imm) {
         const imm_size: u8 = switch (opcode) {
-            0xB8 => 8,
+            0xB8...0xBF => 8,
             0xE8, 0xE9, 0x81 => 4,
             0xEB, 0x74, 0x83 => 1,
             else => 4,

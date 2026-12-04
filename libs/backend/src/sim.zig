@@ -40,6 +40,8 @@ pub const Simulator = struct {
 
     /// Return value of the last executed function (i64 bits).
     retval: i64,
+    /// Number of IR instructions executed, including control flow and traps.
+    instructions_executed: u64,
     /// Whether the current function has executed `ret`/`ret_void`.
     halted: bool,
     /// Trace output writer (optional).
@@ -70,6 +72,7 @@ pub const Simulator = struct {
             .block_counts = undefined,
             .value_types = undefined,
             .retval = 0,
+            .instructions_executed = 0,
             .halted = false,
             .trace = null,
             .call_stack = .empty,
@@ -181,6 +184,7 @@ pub const Simulator = struct {
             }
             const inst = func.instructions.items[self.pc];
             const result_slot = @as(u32, @intCast(func.param_count + self.pc));
+            self.instructions_executed += 1;
             const action = try self.executeInstruction(func, inst, result_slot);
             if (self.halted) {
                 if (self.call_stack.items.len == 0) break; // top-level return
@@ -376,6 +380,19 @@ pub const Simulator = struct {
                 } else {
                     try self.jumpToBlock(false_block);
                 }
+                return .set;
+            },
+            .table_switch => {
+                const raw: u64 = @bitCast(try self.readSlot(ops[0]));
+                const first_bits = (@as(u64, ops[2]) << 32) | ops[1];
+                const index = raw -% first_bits;
+                if (index >= ops[3]) {
+                    self.traceInst("table_switch trap", ops[0], @bitCast(raw));
+                    return error.Trap;
+                }
+                const target = ops[4 + @as(usize, @intCast(index))];
+                self.traceInst("table_switch", ops[0], @bitCast(index));
+                try self.jumpToBlock(@intCast(target));
                 return .set;
             },
             .ret => {
@@ -692,6 +709,52 @@ fn signExtendBits(raw_u: u64, bits: u16) i64 {
     return @bitCast(widened);
 }
 
+fn buildDenseSwitchModule(gpa: Allocator, use_table: bool) !ir.Module {
+    var module = ir.Module.empty;
+    errdefer module.deinit(gpa);
+    var builder = ir.Builder.init(gpa, &module);
+    const i64_ty = try builder.addIntType(true, 64);
+    const func = try builder.addFunction("dense", i64_ty, 1);
+    builder.setCurrentFunction(func);
+    const entry = try builder.appendBlock();
+    var bodies: [64]ir.BasicBlockIdx = undefined;
+    var checks: [64]ir.BasicBlockIdx = undefined;
+    if (!use_table) {
+        for (0..64) |i| checks[i] = try builder.appendBlock();
+    }
+    for (0..64) |i| bodies[i] = try builder.appendBlock();
+    const trap_block = if (use_table) null else try builder.appendBlock();
+
+    builder.setCurrentBlock(entry);
+    if (use_table) {
+        _ = try builder.buildTableSwitch(@as(ir.Value, @fromBackingInt(@intCast(0))), -32, &bodies);
+    } else {
+        _ = try builder.buildBr(checks[0]);
+    }
+
+    if (!use_table) {
+        for (0..64) |i| {
+            const value = @as(i64, @intCast(i)) - 32;
+            builder.setCurrentBlock(checks[i]);
+            const case_value = try builder.buildIntConst(i64_ty, value);
+            const equal = try builder.buildIcmp(.icmp_eq, i64_ty, @as(ir.Value, @fromBackingInt(@intCast(0))), case_value);
+            const next = if (i + 1 < checks.len) checks[i + 1] else trap_block.?;
+            _ = try builder.buildCondBr(equal, bodies[i], next);
+        }
+    }
+    for (0..64) |i| {
+        const value = @as(i64, @intCast(i)) - 32;
+        builder.setCurrentBlock(bodies[i]);
+        const result = try builder.buildIntConst(i64_ty, value);
+        _ = try builder.buildRet(result);
+    }
+    if (!use_table) {
+        builder.setCurrentBlock(trap_block.?);
+        _ = try builder.buildTrap();
+    }
+    return module;
+}
+
 test "sim executes add of two params" {
     var module = ir.Module.empty;
     defer module.deinit(std.testing.allocator);
@@ -712,6 +775,34 @@ test "sim executes add of two params" {
     try sim.writeSlot(1, 7);
     try sim.run();
     try std.testing.expectEqual(10, sim.retval);
+}
+
+test "sim table switch traps out of range and executes fewer instructions than a ladder" {
+    var table_module = try buildDenseSwitchModule(std.testing.allocator, true);
+    defer table_module.deinit(std.testing.allocator);
+    var table_sim = try Simulator.init(std.testing.allocator, &table_module, 0);
+    defer table_sim.deinit();
+    try table_sim.writeSlot(0, 31);
+    try table_sim.run();
+    try std.testing.expectEqual(@as(i64, 31), table_sim.retval);
+    try std.testing.expectEqual(@as(u64, 3), table_sim.instructions_executed);
+
+    var ladder_module = try buildDenseSwitchModule(std.testing.allocator, false);
+    defer ladder_module.deinit(std.testing.allocator);
+    var ladder_sim = try Simulator.init(std.testing.allocator, &ladder_module, 0);
+    defer ladder_sim.deinit();
+    try ladder_sim.writeSlot(0, 31);
+    try ladder_sim.run();
+    try std.testing.expectEqual(table_sim.retval, ladder_sim.retval);
+    try std.testing.expectEqual(@as(u64, 195), ladder_sim.instructions_executed);
+    try std.testing.expect(table_sim.instructions_executed < ladder_sim.instructions_executed);
+
+    for ([_]i64{ -33, 32 }) |value| {
+        var sim = try Simulator.init(std.testing.allocator, &table_module, 0);
+        defer sim.deinit();
+        try sim.writeSlot(0, value);
+        try std.testing.expectError(error.Trap, sim.run());
+    }
 }
 
 test "sim reports a hard error on trap" {

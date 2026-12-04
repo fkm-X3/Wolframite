@@ -65,6 +65,12 @@ const Binding = struct {
 
 const LoopControl = enum { break_loop, continue_loop };
 
+const table_switch_min_arms = 8;
+const DenseIntArm = struct {
+    value: i64,
+    arm_idx: NodeIdx,
+};
+
 /// Branch targets, optional source label, and defer depth for an active loop.
 const LoopTarget = struct {
     label: ?StringRef,
@@ -1762,10 +1768,106 @@ pub const Lowerer = struct {
         };
     }
 
-    /// Integer-literal match: icmp chain to per-arm blocks, phi at merge when
-    /// the match is in expression position. A `_` pattern matches every value,
-    /// and a guard decides whether a matched arm runs.
+    fn matchIntValue(self: *Lowerer, pattern: *const Node) ?i64 {
+        return switch (pattern.*) {
+            .int_literal => |value| value,
+            .unary_op => |unary| blk: {
+                if (unary.op != .neg) break :blk null;
+                const operand = self.arena.get(unary.operand);
+                if (operand.* != .int_literal) break :blk null;
+                break :blk -%operand.int_literal;
+            },
+            else => null,
+        };
+    }
+
+    /// Return source arms sorted into contiguous value order when a table is
+    /// both profitable and semantics-preserving. Guards and wildcards retain
+    /// the ordinary compare ladder.
+    fn denseIntMatchArms(self: *Lowerer, m: anytype) !?[]DenseIntArm {
+        if (m.arms.indices.len < table_switch_min_arms) return null;
+
+        var dense = std.ArrayList(DenseIntArm).empty;
+        errdefer dense.deinit(self.gpa);
+        for (m.arms.indices) |arm_idx| {
+            const arm = self.arena.get(arm_idx);
+            if (arm.match_arm.guard != null) {
+                dense.deinit(self.gpa);
+                return null;
+            }
+            const pattern = self.arena.get(arm.match_arm.pattern);
+            const value = self.matchIntValue(pattern) orelse {
+                dense.deinit(self.gpa);
+                return null;
+            };
+            try dense.append(self.gpa, .{ .value = value, .arm_idx = arm_idx });
+        }
+
+        std.mem.sort(DenseIntArm, dense.items, {}, struct {
+            fn lessThan(_: void, a: DenseIntArm, b: DenseIntArm) bool {
+                return a.value < b.value;
+            }
+        }.lessThan);
+
+        const first = dense.items[0].value;
+        for (dense.items, 0..) |arm, i| {
+            if (@as(i128, arm.value) != @as(i128, first) + @as(i128, @intCast(i))) {
+                dense.deinit(self.gpa);
+                return null;
+            }
+        }
+        return try dense.toOwnedSlice(self.gpa);
+    }
+
+    fn lowerDenseMatchInt(self: *Lowerer, node_idx: NodeIdx, scrutinee: api.Value, want_value: bool, dense: []const DenseIntArm) !api.Value {
+        var bodies = std.ArrayList(api.BasicBlockIdx).empty;
+        defer bodies.deinit(self.gpa);
+        var body_vals = std.ArrayList(api.Value).empty;
+        defer body_vals.deinit(self.gpa);
+        var terminated_flags = std.ArrayList(bool).empty;
+        defer terminated_flags.deinit(self.gpa);
+
+        for (dense) |_| {
+            try bodies.append(self.gpa, try self.ctx.appendBlock());
+            try terminated_flags.append(self.gpa, false);
+        }
+        const merge = try self.ctx.appendBlock();
+        _ = try self.ctx.buildTableSwitch(scrutinee, dense[0].value, bodies.items);
+
+        for (dense, 0..) |dense_arm, i| {
+            const arm = self.arena.get(dense_arm.arm_idx);
+            self.setBlock(bodies.items[i]);
+            if (want_value) {
+                try body_vals.append(self.gpa, try self.lowerExpr(arm.match_arm.body));
+            } else {
+                try self.lowerStmt(arm.match_arm.body);
+            }
+            terminated_flags.items[i] = self.block_terminated;
+            if (!self.block_terminated) _ = try self.ctx.buildBr(merge);
+        }
+
+        self.setBlock(merge);
+        if (!want_value) return self.ctx.buildIntConst(self.i64_ty, 0);
+        var incoming = std.ArrayList(api.PhiIncoming).empty;
+        defer incoming.deinit(self.gpa);
+        for (dense, 0..) |_, i| {
+            if (!terminated_flags.items[i]) {
+                try incoming.append(self.gpa, .{ .value = body_vals.items[i], .block = bodies.items[i] });
+            }
+        }
+        if (incoming.items.len == 0) return self.ctx.buildIntConst(self.i64_ty, 0);
+        return self.ctx.buildPhi(self.irTypeFor(self.exprType(node_idx)), incoming.items);
+    }
+
+    /// Integer-literal match: a dense unguarded run uses a table; other matches
+    /// use an icmp chain. A `_` pattern matches every value, and a guard decides
+    /// whether a matched arm runs.
     fn lowerMatchInt(self: *Lowerer, node_idx: NodeIdx, m: anytype, scrutinee: api.Value, want_value: bool) !api.Value {
+        if (try self.denseIntMatchArms(m)) |dense| {
+            defer self.gpa.free(dense);
+            return self.lowerDenseMatchInt(node_idx, scrutinee, want_value, dense);
+        }
+
         var arm_consts = std.ArrayList(api.Value).empty;
         defer arm_consts.deinit(self.gpa);
         var wildcards = std.ArrayList(bool).empty;
@@ -1773,11 +1875,12 @@ pub const Lowerer = struct {
         for (m.arms.indices) |arm_idx| {
             const arm = self.arena.get(arm_idx);
             const pattern = self.arena.get(arm.match_arm.pattern);
+            if (self.matchIntValue(pattern)) |value| {
+                try arm_consts.append(self.gpa, try self.ctx.buildIntConst(self.i64_ty, value));
+                try wildcards.append(self.gpa, false);
+                continue;
+            }
             switch (pattern.*) {
-                .int_literal => |v| {
-                    try arm_consts.append(self.gpa, try self.ctx.buildIntConst(self.i64_ty, v));
-                    try wildcards.append(self.gpa, false);
-                },
                 .identifier => |id| {
                     if (std.mem.eql(u8, self.nameSlice(id), "_")) {
                         try arm_consts.append(self.gpa, try self.ctx.buildIntConst(self.i64_ty, 0));
@@ -5288,6 +5391,57 @@ test "lower: match expression as a value" {
     const text = res.text(&buf);
     try std.testing.expect(std.mem.indexOf(u8, text, "phi") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "icmp eq") != null);
+}
+
+test "lower: 64 dense integer arms use a native table switch" {
+    var source_buf: [32768]u8 = undefined;
+    var source_w = std.Io.Writer.fixed(&source_buf);
+    try source_w.writeAll("fn dense(x: i32) -> i32 {\n    return match x {\n");
+    for (0..64) |i| {
+        const value = 31 - @as(i64, @intCast(i));
+        try source_w.print("        {d} => {d},\n", .{ value, value * 2 });
+    }
+    try source_w.writeAll("    }\n}\nfn main() -> i32 { return dense(21) }\n");
+
+    var res = try checkLower(std.testing.allocator, source_buf[0..source_w.end]);
+    defer res.deinit();
+    const dense_fn = res.ctx.getFunction(findTestFunction(&res, "dense"));
+    var saw_table = false;
+    for (dense_fn.instructions.items) |inst| {
+        if (inst.opcode != .table_switch) continue;
+        saw_table = true;
+        const ops = dense_fn.getOperands(inst.operands);
+        try std.testing.expectEqual(@as(usize, 68), ops.len);
+        try std.testing.expectEqual(@as(u32, 64), ops[3]);
+        const first_value: i64 = @bitCast((@as(u64, ops[2]) << 32) | ops[1]);
+        try std.testing.expectEqual(@as(i64, -32), first_value);
+    }
+    try std.testing.expect(saw_table);
+
+    var text_buf: [262144]u8 = undefined;
+    const text = res.text(&text_buf);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "table_switch"));
+    try std.testing.expect(std.mem.indexOf(u8, text, "icmp eq") == null);
+
+    const bytes = try res.ctx.emitObject();
+    defer res.ctx.gpa.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "__wfr_switch_dense_0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, &.{ 0x48, 0x63, 0x0c, 0x8a, 0x48, 0x03, 0xd1, 0xff, 0xe2 }) != null);
+}
+
+test "lower: wildcard prevents dense table switch lowering" {
+    var source_buf: [16384]u8 = undefined;
+    var source_w = std.Io.Writer.fixed(&source_buf);
+    try source_w.writeAll("fn dense(x: i32) -> i32 { return match x {\n");
+    for (0..8) |i| try source_w.print("    {d} => {d},\n", .{ i, i * 2 });
+    try source_w.writeAll("    _ => 99,\n} }\nfn main() -> i32 { return dense(3) }\n");
+
+    var res = try checkLower(std.testing.allocator, source_buf[0..source_w.end]);
+    defer res.deinit();
+    var buf: [65536]u8 = undefined;
+    const text = res.text(&buf);
+    try std.testing.expect(std.mem.indexOf(u8, text, "table_switch") == null);
+    try std.testing.expectEqual(@as(usize, 8), std.mem.count(u8, text, "icmp eq"));
 }
 
 test "lower: for...in iterates string bytes" {

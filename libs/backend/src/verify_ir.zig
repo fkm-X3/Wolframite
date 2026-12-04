@@ -142,6 +142,10 @@ fn verifyFunction(self: *Verifier, func: *const ir.Function) !void {
                 }
             }
 
+            if (inst.opcode == .table_switch) {
+                try checkTableSwitch(self, func, inst_off, ops, value_types);
+            }
+
             // Type rules for conversion opcodes (sext/zext/trunc/fptosi/
             // sitofp/fptrunc/fpext/inttoptr/ptrtoint/bitcast).
             if (isConversionOpcode(inst.opcode)) {
@@ -185,7 +189,7 @@ fn verifyFunction(self: *Verifier, func: *const ir.Function) !void {
 fn isValueOperand(inst: ir.Instruction, operand: u32) bool {
     return switch (inst.opcode) {
         .iconst, .fconst, .br, .ret_void, .trap, .alloca, .global_addr, .func_addr => false,
-        .cond_br => operand == 0,
+        .cond_br, .table_switch => operand == 0,
         .call, .call_ptr, .extern_call => operand > 0,
         .phi => operand % 2 == 0,
         else => true,
@@ -380,6 +384,49 @@ fn checkConversionTypes(
     }
 }
 
+fn checkTableSwitch(
+    self: *Verifier,
+    func: *const ir.Function,
+    inst_off: u32,
+    ops: []const u32,
+    value_types: []const u32,
+) !void {
+    const fname = self.module.strings.get(func.name);
+    if (ops.len < 4) {
+        try addReport(self, fname, "table_switch is missing its range or target operands", inst_off, std.math.maxInt(u32));
+        return;
+    }
+
+    const case_count: usize = @intCast(ops[3]);
+    if (case_count == 0) {
+        try addReport(self, fname, "table_switch must contain at least one target", inst_off, 3);
+    }
+    if (ops.len != 4 + case_count) {
+        try addReport(self, fname, "table_switch case count does not match its target operands", inst_off, 3);
+    }
+
+    if (ops[0] < value_types.len) {
+        const src_backing = value_types[ops[0]];
+        if (src_backing != std.math.maxInt(u32)) {
+            const src_ty = self.module.getIrType(@fromBackingInt(src_backing));
+            if (src_ty != .int) {
+                const msg = try fmt.allocPrint(self.gpa, "table_switch requires an integer scrutinee, found {s}", .{@tagName(src_ty)});
+                defer self.gpa.free(msg);
+                try addReport(self, fname, msg, inst_off, 0);
+            }
+        }
+    }
+
+    const target_count = @min(case_count, ops.len - 4);
+    for (ops[4..][0..target_count], 0..) |target, i| {
+        if (target >= func.blocks.items.len) {
+            const msg = try fmt.allocPrint(self.gpa, "table_switch target bb{d} is out of range", .{target});
+            defer self.gpa.free(msg);
+            try addReport(self, fname, msg, inst_off, @intCast(i + 4));
+        }
+    }
+}
+
 fn isPredecessor(func: *const ir.Function, from_block: u32, to_block: u32) bool {
     if (from_block >= func.blocks.items.len) return false;
     const block = func.blocks.items[@as(usize, from_block)];
@@ -390,6 +437,13 @@ fn isPredecessor(func: *const ir.Function, from_block: u32, to_block: u32) bool 
     return switch (terminator.opcode) {
         .br => ops.len == 1 and ops[0] == to_block,
         .cond_br => ops.len == 3 and (ops[1] == to_block or ops[2] == to_block),
+        .table_switch => blk: {
+            if (ops.len < 4 or ops.len != 4 + @as(usize, @intCast(ops[3]))) break :blk false;
+            for (ops[4..]) |target| {
+                if (target == to_block) break :blk true;
+            }
+            break :blk false;
+        },
         else => false,
     };
 }
@@ -411,7 +465,6 @@ fn isPhiConsumingDefinedBlock(
         const inc_block = ops[@as(usize, i + 1)];
         const inc_value = ops[@as(usize, i)];
         if (inc_block == defining_block and inc_value == slot) return true;
-        i += 2;
     }
     return false;
 }
@@ -511,6 +564,48 @@ test "verify catches use of undefined slot" {
         try std.testing.expectEqualStrings("bad", verifier.reports.items[0].function);
         try std.testing.expectEqual(memContains(verifier.reports.items[0].message, "undefined"), true);
     }
+}
+
+test "verify table switch edges and target bounds" {
+    var module = ir.Module.empty;
+    defer module.deinit(std.testing.allocator);
+    var builder = ir.Builder.init(std.testing.allocator, &module);
+    const i64_ty = try builder.addIntType(true, 64);
+    const func = try builder.addFunction("table", i64_ty, 1);
+    builder.setCurrentFunction(func);
+    const entry = try builder.appendBlock();
+    const negative = try builder.appendBlock();
+    const positive = try builder.appendBlock();
+    const merge = try builder.appendBlock();
+    builder.setCurrentBlock(entry);
+    _ = try builder.buildTableSwitch(@as(ir.Value, @fromBackingInt(@intCast(0))), -1, &.{ negative, positive });
+
+    builder.setCurrentBlock(negative);
+    const minus_one = try builder.buildIntConst(i64_ty, -1);
+    _ = try builder.buildBr(merge);
+    builder.setCurrentBlock(positive);
+    const one = try builder.buildIntConst(i64_ty, 1);
+    _ = try builder.buildBr(merge);
+    builder.setCurrentBlock(merge);
+    const result = try builder.buildPhi(i64_ty, &.{
+        .{ .value = minus_one, .block = negative },
+        .{ .value = one, .block = positive },
+    });
+    _ = try builder.buildRet(result);
+
+    {
+        var verifier = init(std.testing.allocator, &module);
+        defer deinit(&verifier);
+        try std.testing.expectEqual(0, try verifyAll(&verifier));
+    }
+
+    const function = &module.functions.items[@backingInt(func)];
+    const table = function.instructions.items[0];
+    function.extra_data.items[table.operands.start + 4] = 99;
+    var verifier = init(std.testing.allocator, &module);
+    defer deinit(&verifier);
+    try std.testing.expectEqual(1, try verifyAll(&verifier));
+    try std.testing.expectEqualStrings("table_switch target bb99 is out of range", verifier.reports.items[0].message);
 }
 
 test "verify phi incoming block must be a predecessor" {

@@ -387,6 +387,12 @@ pub const Context = struct {
         return self.builder.buildCondBr(cond, true_block, false_block);
     }
 
+    /// Build a contiguous integer jump table. Execution jumps to
+    /// `targets[scrutinee - first_value]`; values outside the table trap.
+    pub fn buildTableSwitch(self: *Context, scrutinee: Value, first_value: i64, targets: []const BasicBlockIdx) !Value {
+        return self.builder.buildTableSwitch(scrutinee, first_value, targets);
+    }
+
     /// Build a return instruction.
     pub fn buildRet(self: *Context, val: Value) !Value {
         return self.builder.buildRet(val);
@@ -716,6 +722,39 @@ test "trap instruction building and printing" {
     var w = std.Io.Writer.fixed(&buf);
     try ctx.print(&w);
     try std.testing.expect(std.mem.indexOf(u8, buf[0..w.end], "    trap\n") != null);
+}
+
+test "table switch builds and prints contiguous targets" {
+    const ctx = try Context.init(std.testing.allocator, .linux_x86_64);
+    defer ctx.deinit();
+
+    const i64_ty = try ctx.intType(true, 64);
+    const func = try ctx.addFunction("pick", i64_ty, 1);
+    ctx.setCurrentFunction(func);
+    const entry = try ctx.appendBlock();
+    const negative = try ctx.appendBlock();
+    const zero = try ctx.appendBlock();
+    const positive = try ctx.appendBlock();
+    ctx.setCurrentBlock(entry);
+    try std.testing.expectEqual(Value.none, try ctx.buildTableSwitch(ctx.getParam(0), -1, &.{ negative, zero, positive }));
+
+    const table = ctx.getFunction(func).instructions.items[0];
+    try std.testing.expectEqual(Opcode.table_switch, table.opcode);
+    try std.testing.expect(!table.producesValue());
+    try std.testing.expect(table.isTerminator());
+    try std.testing.expectEqual(@as(u16, 7), table.operands.len);
+
+    for ([_]BasicBlockIdx{ negative, zero, positive }, 0..) |block, i| {
+        ctx.setCurrentBlock(block);
+        const value = try ctx.buildIntConst(i64_ty, @as(i64, @intCast(i)) - 1);
+        _ = try ctx.buildRet(value);
+    }
+
+    var buf: [4096]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try ctx.print(&w);
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..w.end], "    table_switch %0, -1, [bb1, bb2, bb3]\n") != null);
+    try std.testing.expectError(error.EmptyTableSwitch, ctx.buildTableSwitch(ctx.getParam(0), 0, &.{}));
 }
 
 test "fibonacci with control flow" {

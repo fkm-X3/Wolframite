@@ -519,6 +519,28 @@ pub fn buildCondBr(
 `cond_br %cond, %true_block, %false_block` — branch to `true_block` if
 `cond` is nonzero, otherwise to `false_block`.
 
+#### `buildTableSwitch`
+
+```zig
+pub fn buildTableSwitch(
+    self: *Context,
+    scrutinee: Value,
+    first_value: i64,
+    targets: []const BasicBlockIdx,
+) !Value
+```
+
+`table_switch %value, first, [bb0, bb1, ...]` jumps to
+`targets[scrutinee - first_value]`. The targets therefore represent one contiguous
+signed-integer range. A value below or above that range executes a trap. The
+instruction is a terminator and produces no SSA value. Native x86-64 emission uses
+a position-independent table of signed 32-bit offsets; no runtime relocation or
+external helper is required.
+
+```zig
+_ = try ctx.buildTableSwitch(value, -1, &.{ negative, zero, positive });
+```
+
 #### `buildRet`
 
 ```zig
