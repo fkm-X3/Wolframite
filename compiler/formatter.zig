@@ -160,6 +160,7 @@ const Fmt = struct {
     }
 
     fn fmtFnDecl(self: *Fmt, f: anytype) anyerror!void {
+        if (f.is_extern) try self.write("extern ");
         try self.write("fn ");
         try self.write(f.name.slice(self.source));
         if (f.generic_params.indices.len > 0) {
@@ -186,6 +187,7 @@ const Fmt = struct {
             try self.write(" -> ");
             try self.fmtExpr(rt);
         }
+        if (f.is_extern) return;
         const body_node = self.arena.get(f.body);
         if (body_node.* == .return_stmt) {
             try self.write(" =");

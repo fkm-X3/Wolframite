@@ -438,7 +438,7 @@ pub const TypeChecker = struct {
         switch (decl.*) {
             .fn_decl => {
                 const f = decl.fn_decl;
-                if (f.generic_params.indices.len > 0) {
+                if (f.generic_params.indices.len > 0 and !f.is_extern) {
                     // A generic fn is a template: its parameters stand for
                     // `generic_param` placeholders, so the body cannot be
                     // type-checked as written. It is checked once per
@@ -635,7 +635,7 @@ pub const TypeChecker = struct {
     /// Whether a declaration is a generic template.
     fn isGenericDecl(self: *const TypeChecker, decl_idx: NodeIdx) bool {
         const decl = self.arena.get(decl_idx);
-        return decl.* == .fn_decl and decl.fn_decl.generic_params.indices.len > 0;
+        return decl.* == .fn_decl and !decl.fn_decl.is_extern and decl.fn_decl.generic_params.indices.len > 0;
     }
 
     /// The template of a generic declaration: its generic parameters, the
@@ -4228,6 +4228,12 @@ pub const TypeChecker = struct {
                 if (sym.kind == .prelude_fn) {
                     return self.checkPreludeCall(expr_idx, sym, .{ .indices = &.{} }, p.lhs, null);
                 }
+                if (sym.kind == .function and self.arena.get(sym.decl_node).fn_decl.is_extern) {
+                    const sig = self.fnSignatureType(sym.decl_node);
+                    const f = self.type_pool.get(sig).function;
+                    self.checkArgList(expr_idx, f.param_types, .{ .indices = &.{} }, p.lhs, null);
+                    return f.return_type;
+                }
             }
         }
         return self.checkPipedValue(expr_idx, p.rhs, p.lhs);
@@ -5230,6 +5236,36 @@ test "typecheck: empty module" {
         res.diagnostics.deinit();
     }
     try std.testing.expect(!res.diagnostics.hasErrors());
+}
+
+test "typecheck: extern calls use their declared signature and return type" {
+    var res = try runCheck(std.testing.allocator,
+        \\extern fn external_len(value: String) -> i64
+        \\fn main() -> i64 {
+        \\    let direct = external_len("abc")
+        \\    return ("abcd" |> external_len) + direct
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(!res.diagnostics.hasErrors());
+}
+
+test "typecheck: extern calls reject argument type and arity mismatches" {
+    var wrong_type = try runCheck(std.testing.allocator,
+        \\extern fn external_len(value: String) -> i64
+        \\fn main() -> i64 { return external_len(1) }
+    );
+    defer deinitCheck(&wrong_type);
+    try std.testing.expect(wrong_type.diagnostics.hasErrors());
+    try std.testing.expect(hasMessage(&wrong_type.diagnostics, "argument 1 expects 'String' but got 'i32'"));
+
+    var wrong_arity = try runCheck(std.testing.allocator,
+        \\extern fn external_len(value: String) -> i64
+        \\fn main() -> i64 { return external_len() }
+    );
+    defer deinitCheck(&wrong_arity);
+    try std.testing.expect(wrong_arity.diagnostics.hasErrors());
+    try std.testing.expect(hasMessage(&wrong_arity.diagnostics, "call has 0 arguments but the function takes 1"));
 }
 
 test "typecheck: module globals are visible to functions declared earlier and later" {

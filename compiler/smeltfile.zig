@@ -146,6 +146,7 @@ pub fn extractSmeltfile(
         const decl = arena.get(decl_idx);
         switch (decl.*) {
             .fn_decl => |f| {
+                if (f.is_extern) continue;
                 try commands.append(strings, .{
                     .name = try strings.dupe(u8, f.name.slice(source)),
                     .kind = .function,

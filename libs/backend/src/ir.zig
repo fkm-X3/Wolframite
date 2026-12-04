@@ -127,7 +127,7 @@ pub const Instruction = struct {
     /// Returns whether this opcode produces an SSA value.
     pub fn producesValue(self: Instruction) bool {
         return switch (self.opcode) {
-            .br, .cond_br, .table_switch, .ret, .ret_void, .trap, .store, .extern_call => false,
+            .br, .cond_br, .table_switch, .ret, .ret_void, .trap, .store => false,
             .func_addr => true,
             else => true,
         };
@@ -877,7 +877,9 @@ pub const Builder = struct {
         return @intCast(self.module.externs.items.len - 1);
     }
 
-    /// Call an external C function by name. Does not produce an SSA value.
+    /// Call an external C function by name. As with an internal call, the
+    /// instruction has an SSA result slot; non-void results contain the C
+    /// function's return value.
     pub fn buildExternCall(self: *Builder, name: []const u8, type_idx: TypeIdx, args: []const Value) !Value {
         const ext_idx = try self.addExtern(name);
         var ops = std.ArrayList(u32).empty;

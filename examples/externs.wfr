@@ -1,0 +1,11 @@
+extern fn wfr_std_string_len(value: String) -> i64
+
+extern fn wfr_std_print(value: String)
+
+fn main() -> i32 {
+    if (wfr_std_string_len("extern") != 6) {
+        return 1
+    }
+    wfr_std_print("externs ok")
+    return 0
+}

@@ -1111,6 +1111,10 @@ pub const CodeGen = struct {
                     try self.o8(0xc4);
                     try self.emitI32(@intCast(extra_stack));
                 }
+                if (inst.producesValue()) {
+                    const r = try self.valueOffsetOf(value_idx);
+                    try self.storeExternResult(inst.type_idx, r);
+                }
             },
             .phi => {
                 try self.o8(0x90); // nop placeholder
@@ -1148,6 +1152,77 @@ pub const CodeGen = struct {
         try self.o8(0x89);
         try self.o8(0x85);
         try self.emitI32(off);
+    }
+
+    /// Store a C return value in the 64-bit slot representation used by the
+    /// IR. Narrow integer returns arrive in AL/AX/EAX, so extend them according
+    /// to their signedness before any later 64-bit slot operation reads them.
+    fn storeExternResult(self: *@This(), type_idx: ir.TypeIdx, off: i32) !void {
+        switch (self.module.getIrType(type_idx)) {
+            .float => try self.storeXmm0ToFrame(try self.floatPrefix(type_idx), off),
+            .int => |it| {
+                if (it.bits < 64) {
+                    if (it.signed) {
+                        switch (it.bits) {
+                            8 => {
+                                // movsx rax, al
+                                try self.o8(0x48);
+                                try self.o8(0x0f);
+                                try self.o8(0xbe);
+                                try self.o8(0xc0);
+                            },
+                            16 => {
+                                // movsx rax, ax
+                                try self.o8(0x48);
+                                try self.o8(0x0f);
+                                try self.o8(0xbf);
+                                try self.o8(0xc0);
+                            },
+                            32 => {
+                                // movsxd rax, eax
+                                try self.o8(0x48);
+                                try self.o8(0x63);
+                                try self.o8(0xc0);
+                            },
+                            else => return error.UnsupportedIntWidth,
+                        }
+                    } else {
+                        switch (it.bits) {
+                            8 => {
+                                // movzx rax, al
+                                try self.o8(0x48);
+                                try self.o8(0x0f);
+                                try self.o8(0xb6);
+                                try self.o8(0xc0);
+                            },
+                            16 => {
+                                // movzx rax, ax
+                                try self.o8(0x48);
+                                try self.o8(0x0f);
+                                try self.o8(0xb7);
+                                try self.o8(0xc0);
+                            },
+                            32 => {
+                                // mov eax, eax (zeroes the upper half)
+                                try self.o8(0x89);
+                                try self.o8(0xc0);
+                            },
+                            else => return error.UnsupportedIntWidth,
+                        }
+                    }
+                }
+                try self.storeRaxToFrame(off);
+            },
+            .bool_type => {
+                // A C _Bool result is in AL; discard unspecified upper bits.
+                try self.o8(0x48);
+                try self.o8(0x0f);
+                try self.o8(0xb6);
+                try self.o8(0xc0);
+                try self.storeRaxToFrame(off);
+            },
+            else => try self.storeRaxToFrame(off),
+        }
     }
 
     fn loadXmm0FromFrame(self: *@This(), prefix: u8, off: i32) !void {
@@ -1874,6 +1949,50 @@ test "object emission: extern call produces undefined symbol + PC32 relocation (
     try std.testing.expectEqual(24, rela_size);
     const r_type: u32 = @truncate(readU64(bytes, rela_off + 8) & 0xFFFF_FFFF);
     try std.testing.expectEqual(2, r_type); // R_X86_64_PC32
+}
+
+test "object emission: extern results are saved from C return registers" {
+    var module = ir.Module.empty;
+    defer module.deinit(std.testing.allocator);
+    module.target = .linux_x86_64;
+
+    var builder = ir.Builder.init(std.testing.allocator, &module);
+    const i32_ty = try builder.addIntType(true, 32);
+    const i64_ty = try builder.addIntType(true, 64);
+    const f64_ty = try builder.addFloatType(.f64);
+
+    const int_main = try builder.addFunction("int_main", i64_ty, 0);
+    builder.setCurrentFunction(int_main);
+    const int_entry = try builder.appendBlock();
+    builder.setCurrentBlock(int_entry);
+    const int_result = try builder.buildExternCall("external_int", i64_ty, &.{});
+    _ = try builder.buildRet(int_result);
+
+    const float_main = try builder.addFunction("float_main", f64_ty, 0);
+    builder.setCurrentFunction(float_main);
+    const float_entry = try builder.appendBlock();
+    builder.setCurrentBlock(float_entry);
+    const float_result = try builder.buildExternCall("external_float", f64_ty, &.{});
+    _ = try builder.buildRet(float_result);
+
+    const narrow_main = try builder.addFunction("narrow_main", i32_ty, 0);
+    builder.setCurrentFunction(narrow_main);
+    const narrow_entry = try builder.appendBlock();
+    builder.setCurrentBlock(narrow_entry);
+    const narrow_result = try builder.buildExternCall("external_i32", i32_ty, &.{});
+    _ = try builder.buildRet(narrow_result);
+
+    var cg = CodeGen.init(std.testing.allocator, &module);
+    defer cg.deinit();
+    _ = try cg.emitObjectModule();
+
+    try std.testing.expectEqual(@as(usize, 3), cg.obj_relocs.items.len);
+    const int_store: usize = @intCast(cg.obj_relocs.items[0].offset + 4);
+    try std.testing.expectEqualSlices(u8, &.{ 0x48, 0x89, 0x85 }, cg.obj_text.items[int_store .. int_store + 3]);
+    const float_store: usize = @intCast(cg.obj_relocs.items[1].offset + 4);
+    try std.testing.expectEqualSlices(u8, &.{ 0xf2, 0x0f, 0x11, 0x85 }, cg.obj_text.items[float_store .. float_store + 4]);
+    const narrow_store: usize = @intCast(cg.obj_relocs.items[2].offset + 4);
+    try std.testing.expectEqualSlices(u8, &.{ 0x48, 0x63, 0xc0, 0x48, 0x89, 0x85 }, cg.obj_text.items[narrow_store .. narrow_store + 6]);
 }
 
 test "object emission: global string literal in .data with ADDR64 relocation (ELF64)" {

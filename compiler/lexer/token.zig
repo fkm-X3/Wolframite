@@ -10,6 +10,7 @@ pub const TokenTag = enum(u8) {
 
     // Keywords
     fn_kw,
+    extern_kw,
     let_kw,
     mut_kw,
     struct_kw,
@@ -95,6 +96,7 @@ pub const TokenTag = enum(u8) {
             .char_literal => "<char>",
             .identifier => "<identifier>",
             .fn_kw => "fn",
+            .extern_kw => "extern",
             .let_kw => "let",
             .mut_kw => "mut",
             .struct_kw => "struct",
@@ -187,6 +189,7 @@ pub const KEYWORDS = init: {
     const KV = struct { []const u8, TokenTag };
     const pairs = [_]KV{
         .{ "fn", .fn_kw },
+        .{ "extern", .extern_kw },
         .{ "let", .let_kw },
         .{ "mut", .mut_kw },
         .{ "struct", .struct_kw },
@@ -238,6 +241,7 @@ test "Token lexeme from source" {
 
 test "lookupKeyword finds keywords" {
     try std.testing.expectEqual(@as(?TokenTag, .fn_kw), lookupKeyword("fn"));
+    try std.testing.expectEqual(@as(?TokenTag, .extern_kw), lookupKeyword("extern"));
     try std.testing.expectEqual(@as(?TokenTag, .return_kw), lookupKeyword("return"));
     try std.testing.expectEqual(@as(?TokenTag, .break_kw), lookupKeyword("break"));
     try std.testing.expectEqual(@as(?TokenTag, .continue_kw), lookupKeyword("continue"));

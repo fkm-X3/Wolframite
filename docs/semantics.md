@@ -978,6 +978,23 @@ runtime-only fn writing `x` + newline to stdout:
   x86-64 lowering uses a position-independent table of signed 32-bit target offsets and
   emits `int3` for the out-of-range path. The simulator performs the same bounds check,
   returns `Trap` on failure, and otherwise transfers directly to the selected block.
+- **R58 (extern declarations).** `extern fn name(params) -> T` declares a bodyless external
+  function. Extern declarations cannot have generic parameters, a block or shorthand body,
+  or the entry-point name `main`; an omitted return type means `void`. Their parameter and
+  return types are checked exactly like declared-function signatures at every call site.
+- **R58a (direct extern calls).** An extern name is a direct callee, not a Wolframite fn
+  value. Taking its address, passing it to a higher-order function, or converting it to a
+  closure is a semantic error. Direct calls and pipeline calls lower to `extern_call` with
+  only the visible C arguments: there is no hidden environment parameter and no internal
+  sret slot (R14/R17/R55b). The called name is emitted as an undefined object symbol with
+  the ordinary PC-relative call relocation for Ferro to resolve.
+- **R58b (extern results and runtime names).** A non-void extern call produces an SSA result
+  that later instructions may consume. Native emission saves integer and pointer results
+  from `RAX`, extending narrow integers from their C return width, and saves floating
+  results from `XMM0`; aggregate returns retain the R55b limitation
+  and do not use the internal sret protocol. The `wfr_std_` namespace names runtime exports:
+  an extern declaration may reference one, but a body-bearing function cannot redefine it.
+  Duplicate function declarations, including repeated extern declarations, are rejected.
 
 ## 11. Conformance checklist
 
@@ -992,6 +1009,7 @@ Each `docs/syntax.md` surface construct and its binding rule:
 | closure→`fn(T)->U` coercion | R11a |
 | nested closures / closure-in-closure | R9, R33 |
 | first-class fn values (call-through-ptr) | R3, R6, R14, R16 |
+| `extern fn` declarations, direct C calls, and extern return values | R17, R55b, R58–R58b |
 | `compose`/`curry`/`id`/`pipe` zero-cost | R31 |
 | `\|>` pipe + hole | R30 |
 | `print` IO prelude | R39 |
@@ -1023,8 +1041,8 @@ Each `docs/syntax.md` surface construct and its binding rule:
 
 A semantic pass or lowering change is complete when:
 1. every rule in the sections that layer owns is implemented and mirrored by a test
-   (compiler tests for R4–R29 and R40–R53; backend tests for R3/R16/R42; lowerer tests for R13–R18,
-   R28, R31, R40–R57); and
+   (compiler tests for R4–R29 and R40–R53; backend tests for R3/R16/R42/R58b; lowerer tests for R13–R18,
+   R28, R31, R40–R58); and
 2. `examples/closures.wfr`, `composition.wfr`, `result_errors.wfr`, `pipeline.wfr`,
    and the generic examples all type-check and lower to IR with **zero**
    vtable/`fn_array`/hidden-`this` artifacts.

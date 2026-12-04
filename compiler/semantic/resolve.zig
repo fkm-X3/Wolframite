@@ -132,6 +132,16 @@ pub const Resolver = struct {
             .fn_decl => |f| {
                 const name = self.nameSlice(f.name);
                 if (self.checkPreludeCollision(decl_idx, name)) return;
+                if (!f.is_extern and std.mem.startsWith(u8, name, "wfr_std_")) {
+                    self.errorAt(decl_idx, "cannot redefine runtime symbol '{s}'", .{name});
+                    return;
+                }
+                if (self.scopes.lookupCurrent(name)) |existing| {
+                    if (existing.kind == .function) {
+                        self.errorAt(decl_idx, "function '{s}' is already declared", .{name});
+                        return;
+                    }
+                }
                 try self.scopes.insert(name, .{
                     .name = f.name,
                     .kind = .function,
@@ -449,6 +459,10 @@ pub const Resolver = struct {
     fn bindFnValue(self: *Resolver, expr_idx: NodeIdx, sym: Symbol) void {
         const name = self.nameSlice(sym.name);
         const f = self.arena.get(sym.decl_node).fn_decl;
+        if (f.is_extern) {
+            self.errorAt(expr_idx, "extern function '{s}' cannot be used as a value", .{name});
+            return;
+        }
         if (f.generic_params.indices.len > 0) {
             self.errorAt(expr_idx, "generic fn '{s}' requires type arguments to be used as a value", .{name});
             return;
@@ -467,6 +481,16 @@ pub const Resolver = struct {
         const name = self.nameSlice(expr.identifier);
         const sym = self.scopes.lookup(name, self.scopes.currentScope()) orelse return false;
         return sym.kind == .prelude_fn;
+    }
+
+    /// Extern names are direct callees rather than Wolframite fn values. Keep a
+    /// bare pipeline callee as an identifier just like a prelude direct callee.
+    fn isExternIdentifier(self: *Resolver, expr_idx: NodeIdx) bool {
+        const expr = self.arena.get(expr_idx);
+        if (expr.* != .identifier) return false;
+        const name = self.nameSlice(expr.identifier);
+        const sym = self.scopes.lookup(name, self.scopes.currentScope()) orelse return false;
+        return sym.kind == .function and self.arena.get(sym.decl_node).fn_decl.is_extern;
     }
 
     /// A bare name in head position names the entity being applied or indexed,
@@ -574,7 +598,7 @@ pub const Resolver = struct {
                 // `x |> id` is `id(x)`. A prelude entry has no body and so no
                 // fn value to take a reference to; it stays a plain
                 // identifier for the typechecker and the lowerer.
-                if (!self.isPreludeIdentifier(p.rhs)) {
+                if (!self.isPreludeIdentifier(p.rhs) and !self.isExternIdentifier(p.rhs)) {
                     try self.resolveAt(.value, p.rhs);
                 }
             },
@@ -1169,6 +1193,70 @@ test "resolve: a prelude name cannot be bound by any declaration kind" {
         try std.testing.expect(res.diagnostics.hasErrors());
         try std.testing.expect(hasMessage(&res.diagnostics, "cannot redefine prelude function 'print'"));
     }
+}
+
+test "resolve: extern functions are direct callees including bare pipelines" {
+    var res = try runResolve(std.testing.allocator,
+        \\extern fn external_len(value: String) -> i64
+        \\fn main() -> i32 {
+        \\    let direct = external_len("abc")
+        \\    return ("abcd" |> external_len) + direct
+        \\}
+    );
+    defer {
+        res.arena.deinit();
+        res.type_pool.deinit();
+        res.diagnostics.deinit();
+    }
+    try std.testing.expect(!res.diagnostics.hasErrors());
+    try std.testing.expectEqual(@as(usize, 0), countFnRefs(&res.arena));
+}
+
+test "resolve: an extern function cannot be used as a value" {
+    var res = try runResolve(std.testing.allocator,
+        \\extern fn external_len(value: String) -> i64
+        \\fn main() -> i32 {
+        \\    let f = external_len
+        \\    return f("abc")
+        \\}
+    );
+    defer {
+        res.arena.deinit();
+        res.type_pool.deinit();
+        res.diagnostics.deinit();
+    }
+    try std.testing.expect(res.diagnostics.hasErrors());
+    try std.testing.expect(hasMessage(&res.diagnostics, "extern function 'external_len' cannot be used as a value"));
+    try std.testing.expectEqual(@as(usize, 0), countFnRefs(&res.arena));
+}
+
+test "resolve: a body cannot redefine a runtime symbol" {
+    var res = try runResolve(std.testing.allocator,
+        \\fn wfr_std_print(value: String) { }
+        \\fn main() -> i32 { return 0 }
+    );
+    defer {
+        res.arena.deinit();
+        res.type_pool.deinit();
+        res.diagnostics.deinit();
+    }
+    try std.testing.expect(res.diagnostics.hasErrors());
+    try std.testing.expect(hasMessage(&res.diagnostics, "cannot redefine runtime symbol 'wfr_std_print'"));
+}
+
+test "resolve: duplicate extern declarations are rejected" {
+    var res = try runResolve(std.testing.allocator,
+        \\extern fn external_len(value: String) -> i64
+        \\extern fn external_len(value: String) -> i64
+        \\fn main() -> i32 { return 0 }
+    );
+    defer {
+        res.arena.deinit();
+        res.type_pool.deinit();
+        res.diagnostics.deinit();
+    }
+    try std.testing.expect(res.diagnostics.hasErrors());
+    try std.testing.expect(hasMessage(&res.diagnostics, "function 'external_len' is already declared"));
 }
 
 test "resolve: a prelude function cannot be used as a value" {

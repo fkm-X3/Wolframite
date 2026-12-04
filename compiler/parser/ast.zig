@@ -144,6 +144,8 @@ pub const Node = union(enum) {
         generic_params: NodeList,
         params: NodeList,
         return_type: ?NodeIdx,
+        /// Extern declarations have no body and use the target C ABI at call sites.
+        is_extern: bool = false,
         body: NodeIdx,
     },
     test_decl: struct {
@@ -413,12 +415,13 @@ fn cloneNode(
             const generic_params = try cloneList(arena, f.generic_params, map);
             const params = try cloneList(arena, f.params, map);
             const return_type = if (f.return_type) |r| try cloneNode(arena, r, map) else null;
-            const body = try cloneNode(arena, f.body, map);
+            const body = if (f.body != .none) try cloneNode(arena, f.body, map) else NodeIdx.none;
             return appendClone(arena, idx, map, .{ .fn_decl = .{
                 .name = f.name,
                 .generic_params = generic_params,
                 .params = params,
                 .return_type = return_type,
+                .is_extern = f.is_extern,
                 .body = body,
             } });
         },

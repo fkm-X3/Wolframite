@@ -392,6 +392,7 @@ pub const Lowerer = struct {
             const decl = self.arena.get(decl_idx);
             switch (decl.*) {
                 .fn_decl => |f| {
+                    if (f.is_extern) continue;
                     if (f.generic_params.indices.len > 0) {
                         // A generic fn is a template, not a function: it has
                         // no body of its own to lower. Each instance is
@@ -2679,6 +2680,12 @@ pub const Lowerer = struct {
                     self.codegenError(node_idx, "'{s}' is not a function", .{name});
                     return self.ctx.buildIntConst(self.i64_ty, 0);
                 }
+                if (self.arena.get(sym.decl_node).fn_decl.is_extern) {
+                    var vals = try self.lowerArgs(args, piped, hole);
+                    defer vals.deinit(self.gpa);
+                    const ret_ty = self.checker.nodeType(sym.decl_node);
+                    return self.ctx.buildExternCall(name, self.irTypeFor(ret_ty), vals.items);
+                }
                 // A generic fn is a template: the call names an *instance*,
                 // which the checker resolved while type-checking the call
                 // site (R21).
@@ -4416,6 +4423,43 @@ test "lower: print lowers to an extern call into the runtime" {
     try std.testing.expect(std.mem.indexOf(u8, text, "wfr_std_print") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "extern_call") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "iconst 42") != null);
+}
+
+test "lower: extern calls have no env and return usable SSA values" {
+    var res = try checkLower(std.testing.allocator,
+        \\extern fn external_len(value: String) -> i64
+        \\extern fn external_print(value: i64)
+        \\fn main() -> i32 {
+        \\    external_print(external_len("abc"))
+        \\    return 0
+        \\}
+    );
+    defer res.deinit();
+
+    var buf: [8192]u8 = undefined;
+    const text = res.text(&buf);
+    try std.testing.expect(std.mem.indexOf(u8, text, "extern external_len") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "extern external_print") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "fn @external_len") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "fn @external_print") == null);
+
+    const main = res.ctx.getFunction(findTestFunction(&res, "main"));
+    var extern_count: usize = 0;
+    var len_result: u32 = 0;
+    for (main.instructions.items, 0..) |inst, inst_idx| {
+        if (inst.opcode != .extern_call) continue;
+        const ops = main.getOperands(inst.operands);
+        // Operand zero is the extern symbol; the only other operand is the
+        // visible C argument, with no hidden environment slot.
+        try std.testing.expectEqual(@as(usize, 2), ops.len);
+        if (extern_count == 0) {
+            len_result = main.param_count + @as(u32, @intCast(inst_idx));
+        } else {
+            try std.testing.expectEqual(len_result, ops[1]);
+        }
+        extern_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), extern_count);
 }
 
 test "lower: a generic fn is monomorphized per type argument" {

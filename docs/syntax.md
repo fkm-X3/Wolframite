@@ -25,7 +25,7 @@ longer keywords and re-lex as ordinary identifiers. No token grammar depends on 
 ### 2.1 Keywords
 
 ```
-fn  let  mut  struct  enum  return  break  continue  unreachable  if  else  while  for  in
+fn  extern  let  mut  struct  enum  return  break  continue  unreachable  if  else  while  for  in
 match  import  as  defer  true  false  null  comptime  move  region  unsafe
 ```
 
@@ -74,6 +74,7 @@ Terminals are the tokens of §2. Non-terminals in `<...>`.
 ```
 <module>      ::= <decl>*
 <decl>        ::= <fn_decl>
+                | <extern_fn_decl>
                 | <struct_decl>
                 | <enum_decl>
                 | <import_decl>
@@ -94,6 +95,7 @@ One file = one module; module name is derived from its path (§ `imports.wfr`).
 
 ```
 <fn_decl>     ::= 'fn' <identifier> <generic_params>? '(' <param_list> ')' <return_ty>? <fn_body>
+<extern_fn_decl> ::= 'extern' 'fn' <identifier> '(' <param_list> ')' <return_ty>? ';'?
 <generic_params> ::= '[' <identifier> (',' <identifier>)* ']'
 <param_list>  ::= ( <param> (',' <param>)* )?
 <param>       ::= <identifier> ':' <type_repr>            -- params immutable
@@ -112,6 +114,24 @@ fn greet() { let msg = "hello" }        // no return type = void
 ```
 
 No return type => unit (`void`) return.
+
+An `extern fn` declaration introduces a function implemented outside the current module. It
+has a signature but no body, cannot have generic parameters, and cannot declare `main`. A
+direct extern call uses the target C ABI; an extern name is not a Wolframite fn value and
+cannot be passed to a higher-order function or converted to a closure. Direct call and
+pipeline-call forms are both accepted:
+
+```wfr
+extern fn wfr_std_string_len(value: String) -> i64
+
+extern fn wfr_std_print(value: String)
+
+fn main() -> i32 {
+    if (wfr_std_string_len("extern") != 6) { return 1 }
+    wfr_std_print("externs ok")
+    return 0
+}
+```
 
 ### 4.3 Struct declarations (pure data)
 
@@ -838,6 +858,7 @@ The grammar above is the target for every rewritten example:
 |---|---|
 | `hello.wfr` | module, `fn`, call, string literal |
 | `functions.wfr` | fn decl, block + `=` shorthand, no-return fn, call nesting |
+| `externs.wfr` | bodyless `extern fn` declarations, direct calls, scalar extern return values |
 | `variables.wfr` | `let`/`mut`, annotations, assignment, inference |
 | `control_flow.wfr` | `if` expr, labeled `while`/`for in a..b`, targeted `break`/`continue`, `defer`, block |
 | `unreachable.wfr` | `unreachable` statement, non-void function terminated by a trap |

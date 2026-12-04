@@ -151,7 +151,7 @@ pub const Parser = struct {
         }
         const tok = self.peek();
         switch (tok.tag) {
-            .fn_kw, .let_kw, .mut_kw, .struct_kw, .enum_kw, .return_kw, .break_kw, .continue_kw, .unreachable_kw, .if_kw, .else_kw, .while_kw, .for_kw, .in_kw, .match_kw, .import_kw, .as_kw, .defer_kw, .true_kw, .false_kw, .null_kw, .comptime_kw, .move_kw, .region_kw, .unsafe_kw, .test_kw => {
+            .fn_kw, .extern_kw, .let_kw, .mut_kw, .struct_kw, .enum_kw, .return_kw, .break_kw, .continue_kw, .unreachable_kw, .if_kw, .else_kw, .while_kw, .for_kw, .in_kw, .match_kw, .import_kw, .as_kw, .defer_kw, .true_kw, .false_kw, .null_kw, .comptime_kw, .move_kw, .region_kw, .unsafe_kw, .test_kw => {
                 _ = self.advance();
                 return tok;
             },
@@ -272,7 +272,12 @@ pub const Parser = struct {
         switch (tok.tag) {
             .fn_kw => {
                 _ = self.advance();
-                return self.parseFnDecl();
+                return self.parseFnDecl(false);
+            },
+            .extern_kw => {
+                _ = self.advance();
+                if (self.expect(.fn_kw) == null) return null;
+                return self.parseFnDecl(true);
             },
             .comptime_kw => {
                 return self.parseComptime();
@@ -297,16 +302,22 @@ pub const Parser = struct {
                 return self.parseLetStmt();
             },
             else => {
-                self.errorHere("expected declaration (fn, struct, enum, import, comptime, let, mut)", .{});
+                self.errorHere("expected declaration (fn, extern fn, struct, enum, import, comptime, let, mut)", .{});
                 return null;
             },
         }
     }
 
-    fn parseFnDecl(self: *Parser) ?NodeIdx {
+    fn parseFnDecl(self: *Parser, is_extern: bool) ?NodeIdx {
         const name_tok = self.expect(.identifier) orelse return null;
 
         const generic_params = self.parseGenericParams() orelse NodeList{ .indices = &.{} };
+        if (is_extern and generic_params.indices.len > 0) {
+            self.errorTok(name_tok, "extern function '{s}' cannot have generic parameters", .{self.makeStringRef(name_tok).slice(self.source)});
+        }
+        if (is_extern and std.mem.eql(u8, self.makeStringRef(name_tok).slice(self.source), "main")) {
+            self.errorTok(name_tok, "'main' cannot be an extern function", .{});
+        }
         const params = self.parseParamList() orelse return null;
 
         var return_type: ?NodeIdx = null;
@@ -322,7 +333,20 @@ pub const Parser = struct {
 
         self.skipNewlinesAndSemicolons();
 
-        const body: NodeIdx = if (self.check(.lbrace))
+        const body: NodeIdx = if (is_extern) blk: {
+            if (self.check(.lbrace)) {
+                self.errorHere("extern function '{s}' cannot have a body", .{self.makeStringRef(name_tok).slice(self.source)});
+                _ = self.parseBlock();
+                return null;
+            }
+            if (self.check(.eq)) {
+                self.errorHere("extern function '{s}' cannot have a body", .{self.makeStringRef(name_tok).slice(self.source)});
+                _ = self.advance();
+                _ = self.parseExpr(Precedence.none.toInt());
+                return null;
+            }
+            break :blk NodeIdx.none;
+        } else if (self.check(.lbrace))
             self.parseBlock() orelse return null
         else if (self.check(.eq)) blk: {
             _ = self.advance();
@@ -340,6 +364,7 @@ pub const Parser = struct {
             .generic_params = generic_params,
             .params = params,
             .return_type = return_type,
+            .is_extern = is_extern,
             .body = body,
         } });
     }
@@ -1546,6 +1571,37 @@ test "parser: simple function" {
     try std.testing.expectEqual(@as(usize, 1), body.block.stmts.indices.len);
     const ret = res.arena.get(body.block.stmts.indices[0]);
     try std.testing.expectEqual(@as(std.meta.Tag(Node), .return_stmt), tagOf(ret));
+}
+
+test "parser: extern function declaration has a signature and no body" {
+    var res = try runTest(std.testing.allocator,
+        \\extern fn wfr_std_string_len(value: String) -> i64;
+        \\fn main() -> i32 { return 0 }
+    );
+    defer res.arena.deinit();
+
+    try std.testing.expectEqual(@as(usize, 2), getMod(&res).module.decls.indices.len);
+    const decl = declAt(&res, 0);
+    try std.testing.expect(decl.fn_decl.is_extern);
+    try std.testing.expectEqual(NodeIdx.none, decl.fn_decl.body);
+    try std.testing.expectEqual(@as(usize, 1), decl.fn_decl.params.indices.len);
+    try std.testing.expectEqualStrings("i64", nameOf(&res, res.arena.get(decl.fn_decl.return_type.?).identifier));
+    try std.testing.expect(!declAt(&res, 1).fn_decl.is_extern);
+}
+
+test "parser: extern functions reject bodies generics and main" {
+    try expectParseErrorContaining(std.testing.allocator,
+        \\extern fn get() -> i32 { return 1 }
+    , "cannot have a body");
+    try expectParseErrorContaining(std.testing.allocator,
+        \\extern fn get() -> i32 = 1
+    , "cannot have a body");
+    try expectParseErrorContaining(std.testing.allocator,
+        \\extern fn identity[T](value: T) -> T
+    , "cannot have generic parameters");
+    try expectParseErrorContaining(std.testing.allocator,
+        \\extern fn main() -> i32
+    , "'main' cannot be an extern function");
 }
 
 test "parser: struct declaration" {

@@ -509,6 +509,23 @@ test "verify clean function reports nothing" {
     try std.testing.expectEqual(0, count);
 }
 
+test "verify accepts an extern result used by a later instruction" {
+    var module = ir.Module.empty;
+    defer module.deinit(std.testing.allocator);
+    var builder = ir.Builder.init(std.testing.allocator, &module);
+    const i64_ty = try builder.addIntType(true, 64);
+    const func = try builder.addFunction("extern_result", i64_ty, 0);
+    builder.setCurrentFunction(func);
+    const entry = try builder.appendBlock();
+    builder.setCurrentBlock(entry);
+    const result = try builder.buildExternCall("external_len", i64_ty, &.{});
+    _ = try builder.buildRet(result);
+
+    var verifier = init(std.testing.allocator, &module);
+    defer deinit(&verifier);
+    try std.testing.expectEqual(0, try verifyAll(&verifier));
+}
+
 test "verify accepts trap as a block terminator" {
     var module = ir.Module.empty;
     defer module.deinit(std.testing.allocator);

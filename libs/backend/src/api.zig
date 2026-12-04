@@ -702,6 +702,29 @@ test "function and instruction building" {
     try std.testing.expectEqualStrings("add", ctx.getFunctionName(func));
 }
 
+test "extern call builds a usable return value" {
+    const ctx = try Context.init(std.testing.allocator, .linux_x86_64);
+    defer ctx.deinit();
+
+    const i64_ty = try ctx.intType(true, 64);
+    const func = try ctx.addFunction("main", i64_ty, 0);
+    ctx.setCurrentFunction(func);
+    const entry = try ctx.appendBlock();
+    ctx.setCurrentBlock(entry);
+
+    const arg = try ctx.buildIntConst(i64_ty, 3);
+    const result = try ctx.buildExternCall("external_len", i64_ty, &.{arg});
+    try std.testing.expect(result != Value.none);
+    try std.testing.expect(ctx.getFunction(func).instructions.items[1].producesValue());
+    _ = try ctx.buildRet(result);
+
+    var buf: [4096]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try ctx.print(&w);
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..w.end], "extern external_len") != null);
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..w.end], "= extern_call external_len") != null);
+}
+
 test "trap instruction building and printing" {
     const ctx = try Context.init(std.testing.allocator, .linux_x86_64);
     defer ctx.deinit();
