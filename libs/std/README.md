@@ -6,9 +6,9 @@ which is the shape the compiler's extern-call lowering expects. Prelude function
 as `print` lower to direct calls into this archive, and `ore` links it alongside the
 program's Tungsten-emitted relocatable object files.
 
-There is no libc here. Output goes to the kernel directly and the runtime never
-allocates: each entry point either takes caller-owned memory or formats into a
-fixed-size stack buffer.
+There is no libc here. I/O and allocation go directly to the OS, while formatting and
+panic paths use fixed-size stack buffers. See `docs/runtime.md` at the repository root
+for the normative allocation, memory, I/O, and exit contract.
 
 ## Building
 
@@ -21,7 +21,7 @@ The library also builds standalone:
 ```bash
 cd libs/std
 zig build          # wfr_std.lib
-zig build test     # 23 runtime tests
+zig build test     # runtime tests
 ```
 
 Requires Zig **0.17.1**.
@@ -47,18 +47,21 @@ Conventions:
 | `wfr_std_print_u64` | `void (u64)` | Decimal plus newline. |
 | `wfr_std_print_f64` | `void (f64)` | Decimal plus newline. |
 | `wfr_std_print_hex` | `void (u64)` | `0x`-prefixed hex plus newline. |
-| `wfr_std_write` | `i64 (i64, [*]const u8, usize)` | Write to a handle; bytes written or `-1`. |
-| `wfr_std_read` | `i64 (i64, [*]u8, usize)` | Read from a handle; bytes read, `0` at EOF, or `-1`. |
+| `wfr_std_alloc` | `usize (usize)` | Allocate writable storage; address or `0` on failure. |
+| `wfr_std_free` | `void (usize)` | Release an allocation; `free(0)` is a no-op. |
+| `wfr_std_write` | `i64 (i64, [*]const u8, usize)` | Write the full buffer; bytes written or `-1`. |
+| `wfr_std_read` | `i64 (i64, [*]u8, usize)` | Read into a buffer; bytes read, `0` at EOF, or `-1`. |
 | `wfr_std_flush` | `void ()` | No-op — the runtime never buffers across calls. |
 | `wfr_std_exit` | `noreturn (i32)` | Terminate with an exit status. |
 | `wfr_std_string_len` | `i64 (*const String)` | Header length field. |
 | `wfr_std_string_eq` | `i32 (*const String, *const String)` | Byte-wise equality, not address equality. |
 | `wfr_std_panic` | `noreturn (*const String)` | `panic: <msg>` to stderr, exit status `1`. |
-| `wfr_std_memcpy` | `i64 ([*]u8, [*]const u8, usize)` | Byte copy, returns the count. |
+| `wfr_std_memcpy` | `i64 ([*]u8, [*]const u8, usize)` | Non-overlapping byte copy, returns the count. |
 | `wfr_std_memset` | `i64 ([*]u8, u8, usize)` | Byte fill, returns the count. |
 
-Only `wfr_std_print` is reachable from the prelude today. The rest exist for a future
-stdlib layer.
+Descriptors `0`/`1`/`2` are portable stdin/stdout/stderr on both targets. `print` routes
+through `wfr_std_write`. Only `print` and `assert` are reachable from the prelude;
+`alloc`, `free`, and the other low-level operations require explicit extern declarations.
 
 ## String layout
 
@@ -78,8 +81,8 @@ looks for a trailing NUL, so embedded NULs survive a round trip.
 `os.zig` is the only platform-aware file.
 
 - **Windows**: direct `extern "kernel32"` imports — `GetStdHandle`, `WriteFile`,
-  `ReadFile`, `ExitProcess`.
-- **Linux**: `std.os.linux` raw syscalls — `write`, `read`, `exit`.
+  `ReadFile`, `ExitProcess`, `GetProcessHeap`, `HeapAlloc`, `HeapFree`.
+- **Linux**: `std.os.linux` raw syscalls — `write`, `read`, `exit`, `mmap`, `munmap`.
 
 `writeAll` loops over short writes, which is normal on a pipe, and retries `EINTR`
 rather than reporting a truncated write. Transfers are capped at 1 MiB per OS call so
@@ -89,9 +92,9 @@ unsupported and fail at comptime.
 ## Tests
 
 `zig build test-std` from the repository root, or `zig build test` in this directory,
-runs 23 tests covering the String ABI, integer/hex/float formatting, short-write and
-error paths on rejected handles, and the platform handle layer. The suite compiles
-against both the Windows and Linux code paths under the native target.
+runs tests covering the String ABI, allocation/free, memory operations, integer/hex/float
+formatting, short-write and error paths on rejected handles, and the platform handle layer.
+Cross-target archive builds compile the other platform's OS paths.
 
 There is deliberately no test that writes to stdout: the runtime writes straight to
 the process's real stdout, which the Zig test runner is itself using for its

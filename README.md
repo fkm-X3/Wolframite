@@ -59,7 +59,7 @@ zig build ore -- build --target x86_64-unknown-linux src/main.wfr               
 zig build ore -- build --target x86_64-microsoft-windows --emit-bin src/main.wfr  # → wfr-bin/main.exe
 ```
 
-Supported targets are x86-64 Linux and Windows (bare `linux` / `windows` also work). See `docs/cross-compilation.md` for the full triple grammar and the per-target runtime archives used when linking.
+Supported targets are x86-64 Linux and Windows (bare `linux` / `windows` also work). See `docs/cross-compilation.md` for the full triple grammar and the per-target runtime archives used when linking. The allocation, memory, standard-I/O, and exit ABI is specified in `docs/runtime.md`.
 
 ### `zig build install-compiler`
 

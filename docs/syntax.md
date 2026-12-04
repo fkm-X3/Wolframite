@@ -842,8 +842,9 @@ each lowers through the closure machinery and monomorphizes to direct calls / st
 ### 6.2 IO prelude
 
 - `print(x: String)` — writes `x` plus a newline to stdout; lowered to a direct extern
-  call (C runtime `puts`). Runtime-only: comptime use is rejected. The only IO function in
-  this prelude; formatted/other IO is future stdlib work (ADR-0001 §2).
+  call to `wfr_std_print`, which routes through `wfr_std_write` (`docs/runtime.md`).
+  Runtime-only: comptime use is rejected. The only IO function in this prelude; formatted
+  or other IO requires explicit extern declarations or future stdlib work (ADR-0001 §2).
 
 ### 6.3 Comptime builtins
 
@@ -859,6 +860,7 @@ The grammar above is the target for every rewritten example:
 | `hello.wfr` | module, `fn`, call, string literal |
 | `functions.wfr` | fn decl, block + `=` shorthand, no-return fn, call nesting |
 | `externs.wfr` | bodyless `extern fn` declarations, direct calls, scalar extern return values |
+| `runtime.wfr` | runtime allocation/free, raw buffer initialization, portable stdout, explicit process exit |
 | `variables.wfr` | `let`/`mut`, annotations, assignment, inference |
 | `control_flow.wfr` | `if` expr, labeled `while`/`for in a..b`, targeted `break`/`continue`, `defer`, block |
 | `unreachable.wfr` | `unreachable` statement, non-void function terminated by a trap |

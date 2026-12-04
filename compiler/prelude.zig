@@ -212,6 +212,13 @@ test "an ordinary name is not in the roster" {
     try testing.expect(!isReserved("println"));
 }
 
+test "manual allocation lifetime operations stay out of the prelude" {
+    try testing.expectEqual(@as(?PreludeFn, null), lookup("alloc"));
+    try testing.expectEqual(@as(?PreludeFn, null), lookup("free"));
+    try testing.expect(!isReserved("alloc"));
+    try testing.expect(!isReserved("free"));
+}
+
 test "every prelude name is reserved" {
     for (roster) |entry| {
         try testing.expect(isReserved(entry.name));

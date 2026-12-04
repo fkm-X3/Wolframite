@@ -1,0 +1,45 @@
+extern fn wfr_std_alloc(size: usize) -> usize
+extern fn wfr_std_free(address: usize)
+extern fn wfr_std_memcpy(dst: &mut u8, src: &u8, len: usize) -> i64
+extern fn wfr_std_memset(dst: &mut u8, value: u8, len: usize) -> i64
+extern fn wfr_std_write(fd: i64, src: &u8, len: usize) -> i64
+extern fn wfr_std_read(fd: i64, dst: &mut u8, len: usize) -> i64
+extern fn wfr_std_exit(code: i32)
+
+fn main() -> i32 {
+    let len: usize = 9
+    let address = wfr_std_alloc(len * 2)
+    if address == 0 {
+        return 1
+    }
+
+    // Raw allocation converts to references only inside unsafe. Initialize a
+    // source buffer, then copy it into independent storage for the write.
+    let source = unsafe { address as &mut u8 }
+    let newline = unsafe { (address + 8) as &mut u8 }
+    wfr_std_memset(source, 0x3d as u8, 8)
+    wfr_std_memset(newline, 0x0a as u8, 1)
+
+    let destination = unsafe { (address + len) as &mut u8 }
+    let shared_source = unsafe { address as &u8 }
+    if wfr_std_memcpy(destination, shared_source, len) != len as i64 {
+        wfr_std_free(address)
+        return 2
+    }
+
+    // A zero-length read exercises the input symbol without waiting for input.
+    if wfr_std_read(0, destination, 0) != 0 {
+        wfr_std_free(address)
+        return 3
+    }
+
+    let output = unsafe { (address + len) as &u8 }
+    if wfr_std_write(1, output, len) != len as i64 {
+        wfr_std_free(address)
+        return 4
+    }
+
+    wfr_std_free(address)
+    wfr_std_exit(23)
+    unreachable
+}

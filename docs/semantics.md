@@ -694,9 +694,10 @@ are statically known):
 `print(x: String)` (ADR-0001 §2; `docs/syntax.md` §6.2) is a predeclared, non-generic,
 runtime-only fn writing `x` + newline to stdout:
 
-- **R39a.** Lowers to a **direct extern call** (C runtime `puts`); it participates in the
+- **R39a.** Lowers to a **direct extern call** to `wfr_std_print`; it participates in the
   uniform calling convention only as any extern call does (R17: `buildExternCall`, no env
-  slot). It is not zero-cost-monomorphized — it is IO.
+  slot). The runtime routes the string and its newline through `wfr_std_write` (R59b).
+  It is not zero-cost-monomorphized — it is IO.
 - **R39b.** `print` in any comptime context is a compile error ("cannot call IO prelude at
   comptime").
 - **R39c.** `print` is the only prelude fn that is not a composition fn; it obeys §9.2's
@@ -995,6 +996,27 @@ runtime-only fn writing `x` + newline to stdout:
   and do not use the internal sret protocol. The `wfr_std_` namespace names runtime exports:
   an extern declaration may reference one, but a body-bearing function cannot redefine it.
   Duplicate function declarations, including repeated extern declarations, are rejected.
+- **R59 (runtime contract).** `wfr_std_alloc`, `wfr_std_free`, `wfr_std_memcpy`,
+  `wfr_std_memset`, `wfr_std_write`, `wfr_std_read`, and `wfr_std_exit` use the native C ABI
+  and the signatures, failure results, and caller invariants in `docs/runtime.md`. They are
+  extern symbols resolved by Ferro against the target's `wfr_std` archive, not internal
+  Wolframite functions (R58a).
+- **R59a (allocation safety boundary).** `wfr_std_alloc(size)` returns a writable address
+  or `0` for a zero request or allocation failure. Its result must be checked before an
+  unsafe integer-to-reference conversion. `wfr_std_free(0)` is a no-op; every other address
+  must be a live, unchanged result of `wfr_std_alloc`. Neither `alloc` nor `free` is in the
+  prelude, and the compiler does not track allocation provenance or lifetimes across an
+  extern call. Raw conversion/dereference remains governed by R49a/R50/R52a, and explicit
+  buffer operations carry the validity and non-overlap invariants in `docs/runtime.md`.
+- **R59b (portable standard I/O and print routing).** Runtime descriptors 0, 1, and 2 mean
+  stdin, stdout, and stderr on every target. `wfr_std_write` completes the requested write
+  or returns `-1`; `wfr_std_read` returns a byte count, `0` at EOF, or `-1` on error.
+  `print(String)` reaches stdout through `wfr_std_print` → `wfr_std_write_bytes` →
+  `wfr_std_write(1, ...)`, including its trailing newline.
+- **R59c (process exit).** `wfr_std_exit(code)` terminates immediately and never returns.
+  It runs no Wolframite defers or region cleanup. Since extern declarations have no
+  `noreturn` type, source code follows a call with `unreachable` where a value-returning
+  control path would otherwise be required.
 
 ## 11. Conformance checklist
 
@@ -1010,6 +1032,7 @@ Each `docs/syntax.md` surface construct and its binding rule:
 | nested closures / closure-in-closure | R9, R33 |
 | first-class fn values (call-through-ptr) | R3, R6, R14, R16 |
 | `extern fn` declarations, direct C calls, and extern return values | R17, R55b, R58–R58b |
+| `wfr_std` allocation, memory, portable standard I/O, and exit | R59–R59c |
 | `compose`/`curry`/`id`/`pipe` zero-cost | R31 |
 | `\|>` pipe + hole | R30 |
 | `print` IO prelude | R39 |

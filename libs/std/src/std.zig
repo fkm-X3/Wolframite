@@ -9,9 +9,8 @@
 //! Wolframite name to one of these, so renaming anything here is a breaking
 //! change in `compiler/prelude.zig`.
 //!
-//! There is no libc here. Output goes to the kernel directly, and the only
-//! allocation the runtime ever does is none: every entry point either takes
-//! caller-owned memory or uses a fixed-size stack buffer.
+//! There is no libc here. I/O and memory allocation go to the OS directly;
+//! formatting and panic paths use fixed-size stack buffers.
 //!
 //! Conventions:
 //!   - `void` really returns void.
@@ -41,19 +40,19 @@ pub const String = abi.String;
 /// no module resolution step.
 export fn wfr_std_print(s: *const String) void {
     const bytes = bytesOf(s);
-    _ = os.writeAll(os.stdoutHandle(), bytes);
-    _ = os.writeAll(os.stdoutHandle(), "\n");
+    wfr_std_write_bytes(bytes.ptr, bytes.len);
+    wfr_std_write_bytes("\n", 1);
 }
 
 /// Write raw bytes to stdout with no trailing newline and no formatting.
 export fn wfr_std_write_bytes(ptr: [*]const u8, len: usize) void {
-    _ = os.writeAll(os.stdoutHandle(), ptr[0..len]);
+    _ = wfr_std_write(1, ptr, len);
 }
 
 /// Write `s` to stdout with no trailing newline.
 export fn wfr_std_write_string(s: *const String) void {
     const bytes = bytesOf(s);
-    _ = os.writeAll(os.stdoutHandle(), bytes);
+    wfr_std_write_bytes(bytes.ptr, bytes.len);
 }
 
 /// Write a decimal integer and a newline to stdout.
@@ -88,9 +87,10 @@ export fn wfr_std_print_hex(value: u64) void {
     _ = os.writeAll(os.stdoutHandle(), "\n");
 }
 
-/// Write `len` bytes to a file descriptor. Returns bytes written or `-1`.
+/// Write all `len` bytes to a stream. Returns `len` or `-1` on failure.
 ///
-/// `fd` is a Windows handle or a POSIX descriptor, matching `Handle`.
+/// Descriptors 0, 1, and 2 name stdin, stdout, and stderr on every target.
+/// Other values are target-native handles.
 export fn wfr_std_write(fd: i64, ptr: [*]const u8, len: usize) i64 {
     const done = os.writeAll(handleFrom(fd), ptr[0..len]);
     if (done != len) return -1;
@@ -163,26 +163,63 @@ fn terminateWithPanic(message: []const u8) noreturn {
     os.exit(1);
 }
 
-const WFR_ARENA_SIZE: usize = 64 * 1024;
-var wfr_arena: [WFR_ARENA_SIZE]u8 linksection(".data") = undefined;
-var wfr_arena_used: usize linksection(".data") = 0;
+const windows_heap = if (builtin.os.tag == .windows) struct {
+    extern "kernel32" fn GetProcessHeap() callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn HeapAlloc(heap: ?*anyopaque, flags: u32, size: usize) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn HeapFree(heap: ?*anyopaque, flags: u32, address: ?*anyopaque) callconv(.winapi) i32;
+} else struct {};
 
+// Linux mappings start at page alignment. A two-word header preserves at
+// least 16-byte alignment for the address returned to the program and records
+// the length needed by munmap.
+const allocation_header_size: usize = 2 * @sizeOf(usize);
+
+/// Allocate `size` bytes, returning their address or `0` on failure.
+///
+/// A zero-sized request returns `0`. The allocation is not zero-initialized;
+/// use `wfr_std_memset` when its initial contents matter.
 export fn wfr_std_alloc(size: usize) usize {
     if (size == 0) return 0;
     if (builtin.os.tag == .windows) {
-        const windows = struct {
-            extern "kernel32" fn GetProcessHeap() callconv(.winapi) ?*anyopaque;
-            extern "kernel32" fn HeapAlloc(hHeap: ?*anyopaque, dwFlags: u32, dwBytes: usize) callconv(.winapi) ?*anyopaque;
-        };
-        const heap = windows.GetProcessHeap() orelse return 0;
-        const p = windows.HeapAlloc(heap, 0, size) orelse return 0;
+        const heap = windows_heap.GetProcessHeap() orelse return 0;
+        const p = windows_heap.HeapAlloc(heap, 0, size) orelse return 0;
         return @intFromPtr(p);
     }
-    // No libc on this runtime: bump-allocate from the fixed arena.
-    const offset = std.mem.alignForward(usize, wfr_arena_used, 8);
-    if (offset + size > WFR_ARENA_SIZE) return 0;
-    wfr_arena_used = offset + size;
-    return @intFromPtr(&wfr_arena[offset]);
+
+    if (size > std.math.maxInt(usize) - allocation_header_size) return 0;
+    const mapping_len = size + allocation_header_size;
+    const base = std.os.linux.mmap(
+        null,
+        mapping_len,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    );
+    if (std.os.linux.errno(base) != .SUCCESS) return 0;
+    const header: *usize = @ptrFromInt(base);
+    header.* = mapping_len;
+    return base + allocation_header_size;
+}
+
+/// Release an address returned by `wfr_std_alloc`. `free(0)` is a no-op.
+///
+/// As with C `free`, any other address must have come from `wfr_std_alloc` and
+/// must not have been freed already. The runtime deliberately does not expose
+/// this operation through the safe prelude.
+export fn wfr_std_free(address: usize) void {
+    if (address == 0) return;
+    if (builtin.os.tag == .windows) {
+        const heap = windows_heap.GetProcessHeap() orelse return;
+        _ = windows_heap.HeapFree(heap, 0, @ptrFromInt(address));
+        return;
+    }
+
+    const base = address - allocation_header_size;
+    const header: *const usize = @ptrFromInt(base);
+    const mapping_len = header.*;
+    const mapping: [*]const u8 = @ptrFromInt(base);
+    _ = std.os.linux.munmap(mapping, mapping_len);
 }
 
 /// Copy `len` bytes from `src` into `dst` and return the count, or `-1`.
@@ -206,13 +243,21 @@ fn bytesOf(s: *const String) []const u8 {
     return abi.bytesOf(s);
 }
 
-/// Reinterpret a program-visible integer as an OS handle. A value the OS does
-/// not recognise fails in the syscall rather than here, which keeps this free
-/// of validation logic.
+/// Convert the portable standard descriptors to OS handles. Other values keep
+/// their target-native representation and fail in the OS operation if invalid.
 fn handleFrom(fd: i64) os.Handle {
+    switch (fd) {
+        0 => return os.stdinHandle(),
+        1 => return os.stdoutHandle(),
+        2 => return os.stderrHandle(),
+        else => {},
+    }
     return switch (builtin.os.tag) {
         .windows => @ptrFromInt(@as(usize, @bitCast(fd))),
-        .linux => @intCast(fd),
+        .linux => blk: {
+            if (fd < std.math.minInt(i32) or fd > std.math.maxInt(i32)) break :blk os.invalidHandle();
+            break :blk @intCast(fd);
+        },
         else => unreachable,
     };
 }
@@ -255,6 +300,41 @@ test "write and read report failure on a bad descriptor" {
 test "write reports failure on a bad descriptor only when short" {
     var scratch: [4]u8 = undefined;
     try testing.expectEqual(@as(i64, 0), wfr_std_write(-1, &scratch, 0));
+}
+
+test "alloc and free support independent live allocations" {
+    try testing.expectEqual(@as(usize, 0), wfr_std_alloc(0));
+    wfr_std_free(0);
+
+    const first = wfr_std_alloc(128);
+    try testing.expect(first != 0);
+    defer wfr_std_free(first);
+    const second = wfr_std_alloc(128);
+    try testing.expect(second != 0);
+    defer wfr_std_free(second);
+
+    try testing.expect(first != second);
+    try testing.expectEqual(@as(usize, 0), first % 16);
+    try testing.expectEqual(@as(usize, 0), second % 16);
+
+    const first_bytes: [*]u8 = @ptrFromInt(first);
+    const second_bytes: [*]u8 = @ptrFromInt(second);
+    try testing.expectEqual(@as(i64, 128), wfr_std_memset(first_bytes, 0x11, 128));
+    try testing.expectEqual(@as(i64, 128), wfr_std_memset(second_bytes, 0x22, 128));
+    try testing.expectEqual(@as(u8, 0x11), first_bytes[0]);
+    try testing.expectEqual(@as(u8, 0x11), first_bytes[127]);
+    try testing.expectEqual(@as(u8, 0x22), second_bytes[0]);
+    try testing.expectEqual(@as(u8, 0x22), second_bytes[127]);
+}
+
+test "alloc rejects a size that overflows its mapping header" {
+    try testing.expectEqual(@as(usize, 0), wfr_std_alloc(std.math.maxInt(usize)));
+}
+
+test "write and read reject descriptors outside the native range" {
+    var scratch: [1]u8 = undefined;
+    try testing.expectEqual(@as(i64, -1), wfr_std_write(std.math.maxInt(i64), &scratch, 1));
+    try testing.expectEqual(@as(i64, -1), wfr_std_read(std.math.maxInt(i64), &scratch, 1));
 }
 
 test "memcpy copies and reports the count" {

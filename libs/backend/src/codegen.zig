@@ -848,8 +848,8 @@ pub const CodeGen = struct {
             .malloc => {
                 const r = try self.valueOffsetOf(value_idx);
                 // Route heap allocation through wfr_std_alloc(size) — the runtime
-                // handles OS details per target (HeapAlloc on Windows, bump arena
-                // on Linux). Standard 1-argument call preamble.
+                // handles OS details per target (HeapAlloc on Windows, anonymous
+                // mappings on Linux). Standard 1-argument call preamble.
                 var call_ops = [_]u32{ 0, ops[0] };
                 const extra_stack = try self.emitCallSetupObject(&call_ops, 1);
                 // call wfr_std_alloc (relocation)
