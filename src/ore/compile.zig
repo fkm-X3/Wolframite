@@ -138,7 +138,7 @@ pub fn compileFileInDir(
     var checkers: std.ArrayList(*typecheck_mod.TypeChecker) = .empty;
     for (graph.modules.items) |module| {
         const checker = try arena.create(typecheck_mod.TypeChecker);
-        checker.* = typecheck_mod.TypeChecker.initInGraph(
+        checker.* = typecheck_mod.TypeChecker.initInGraphShared(
             arena,
             &graph.arena,
             module.source,
@@ -147,6 +147,8 @@ pub fn compileFileInDir(
             &graph.scopes,
             module.scope,
             module.node,
+            module.source_id,
+            &graph.semantic_state,
         );
         try checkers.append(arena, checker);
         checker.check() catch |err| {

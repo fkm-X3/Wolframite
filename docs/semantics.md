@@ -462,9 +462,11 @@ For a generic declaration `D[P0..Pk]` and concrete args `A0..Ak`:
 
 ### 7.3 Instantiation rules — R21
 
-The compiler maintains a **generic table** (per module) of generic decls, and an
-**instantiation cache** keyed by `(decl_node, concrete args)` holding the monomorphized
-instance symbol. Instantiation is **lazy and driven by use**:
+The compiler maintains one **generic table** and **instantiation cache** per module
+graph, keyed by `(decl_node, concrete args)` and holding the monomorphized instance
+symbol. Declaration nodes are unique in the graph's shared AST arena, and every generic
+body is checked in its defining module's source and root scope. Instantiation is **lazy
+and driven by use**:
 
 1. A use site that resolves to a generic fn/struct/enum registers a **pending
    instantiation** on first encounter and checks the cache first.
@@ -498,14 +500,16 @@ Instance function names are compiler-internal and deterministic:
 | `String` / `[]u8` | `sl_u8` |
 | `&T` / `&mut T` | `pt_<T>` / `pm_<T>` |
 | fn type | `fn_<ret>__<arg1>_<arg2>...` |
-| struct/enum instance | `<name>_<mangled args>` |
+| struct/enum instance | `m<source-module>_<name>_<mangled args>` |
 | closure type (only inside instances) | `cl_<n>` |
 
-Examples: `first[i32]` → `first__i32`; `Pair[i32, f64]` → fields of type instantiate
-with `Pair__i32_f64`; `map[fn(i32) -> i32]` → `map__fn_i32__i32`. Instance *identity*
-never depends on the label — the type-arg-keyed cache (§7.2) is authoritative — so the
-mangled string only needs to be stable and unique enough for assembly output. All
-instances live in the compiler's internal namespace; users never write them.
+Examples: `first[i32]` → `first__i32`; `Pair[i32, f64]` in source module 0 uses
+`m0_Pair_i32_f64` as a type-argument fragment; `map[fn(i32) -> i32]` →
+`map__fn_i32__i32`. The source-module fragment distinguishes same-named nominal types
+from different files. An emitted instance function also carries its defining module's
+R62b symbol prefix, so same-named generic declarations cannot collide. Instance
+*identity* never depends on the label — the type-arg-keyed cache (§7.2) is authoritative.
+All instances live in the compiler's internal namespace; users never write them.
 
 ### 7.5 Constraints and specialization — R23
 
@@ -722,10 +726,10 @@ runtime-only fn writing `x` + newline to stdout:
 - **R36 (comptime + generics).** Generic fn/struct instances are comptime products:
   no RTTI, no runtime generics, instance mangling (§7.4) only. Comptime builtins operate
   on substituted types (§7.5).
-- **R37 (imports).** Instances are per-module; the generic table belongs to the module
-  that declares the generic (§7.3). Imported generic decls instantiate in the importing
-  module's table cache under the same `(decl_node, args)` key (imports resolve to the
-  same decl node, so the cache is naturally shared).
+- **R37 (imports).** A module graph has one generic table and instantiation cache.
+  Imported generic declarations instantiate under the same `(decl_node, args)` key as
+  local uses; all importers therefore share one instance. The instance is checked and
+  lowered in the generic declaration's defining module, never in an importer's scope.
 - **R38 (diagnostics).** All error messages use the free-fn model: no "method",
   "interface", "class", "Self", "vtable" wording anywhere (§5.2 of `docs/syntax.md`).
 - **R40 (loop control).** `break` and `continue` are legal only lexically inside a
@@ -1053,17 +1057,25 @@ runtime-only fn writing `x` + newline to stdout:
 - **R62a (module bindings and direct calls).** Each module has a distinct root scope with
   its own prelude. An import binds the final path component, or its `as` alias, as a
   module symbol in the importing root scope; it does not inject the target's declarations
-  as unqualified names. For a direct non-generic call `module.name(args)`, `name` resolves
-  in the target root scope, argument and return checking use the shared type pool, and
-  lowering uses the ordinary direct internal-call ABI. This is module-qualified access,
-  not struct field access or method dispatch. Unknown members, duplicate aliases, and
-  declarations that collide with an import binding are errors.
+  as unqualified names. For a direct call `module.name(args)`, `name` resolves in the
+  target root scope, argument and return checking use the shared type pool, and lowering
+  uses the ordinary direct internal-call ABI. Generic calls instantiate through R37 with
+  inferred or explicit type arguments. Struct and enum members are qualified type names;
+  their declaration identity is preserved when values flow through calls. This is
+  module-qualified access, not struct field access or method dispatch. Unknown members,
+  duplicate aliases, and declarations that collide with an import binding are errors.
 - **R62b (graph source identity and emission).** Every AST string reference retains its
   source-file identity, and diagnostics retain the corresponding path and text. A graph
   compilation shares one AST arena, type pool, scope graph, and emission context. Every
   non-entry module-owned symbol has a deterministic module-qualified internal name so
   identical source names in different files cannot collide; only the entry module's
   `main` retains its entry-point spelling.
+- **R62c (cross-module typing and monomorphization).** A graph compilation shares
+  builtin types, expression types, generic templates, comptime results, and function
+  instances. Foreign signatures and generic bodies are typed against their defining
+  module's root scope. Each `(decl_node, args)` function instance is emitted exactly once,
+  by its defining module. R22 nominal type arguments include their source-module
+  identity, and the defining module's R62b prefix qualifies the emitted function symbol.
 
 ## 11. Conformance checklist
 
@@ -1082,7 +1094,7 @@ Each `docs/syntax.md` surface construct and its binding rule:
 | `wfr_std` allocation, memory, portable standard I/O, and exit | R59–R59c |
 | `String` as `[]u8`, `char` as `u8`, string operations and helpers | R60–R60a |
 | signed and unsigned integer-to-string conversion | R61 |
-| recursive sibling imports, aliases, and direct cross-module calls | R62–R62b |
+| recursive sibling imports, aliases, cross-module calls/types, shared monomorphization | R62–R62c |
 | `compose`/`curry`/`id`/`pipe` zero-cost | R31 |
 | `\|>` pipe + hole | R30 |
 | `print` IO prelude | R39 |

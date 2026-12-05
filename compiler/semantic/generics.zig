@@ -59,6 +59,8 @@ pub const GenericInfo = struct {
 pub const GenericInstance = struct {
     /// The generic declaration the instance was made from.
     decl: NodeIdx,
+    /// The module root whose scope and lowering own this instance.
+    module: NodeIdx,
     /// The concrete type arguments.
     args: []const TypeIdx,
     /// The mangled instance symbol (R22).
@@ -150,17 +152,17 @@ pub const Mangler = struct {
                     try self.mangleType(p);
                 }
             },
-            .struct_type => |decl| try self.out.appendSlice(self.gpa, self.declName(decl)),
+            .struct_type => |decl| try self.mangleNominal(decl),
             .applied_struct => |a| {
-                try self.out.appendSlice(self.gpa, self.declName(a.decl));
+                try self.mangleNominal(a.decl);
                 for (a.args) |arg| {
                     try self.out.append(self.gpa, '_');
                     try self.mangleType(arg);
                 }
             },
-            .enum_type => |decl| try self.out.appendSlice(self.gpa, self.declName(decl)),
+            .enum_type => |decl| try self.mangleNominal(decl),
             .applied_enum => |a| {
-                try self.out.appendSlice(self.gpa, self.declName(a.decl));
+                try self.mangleNominal(a.decl);
                 for (a.args) |arg| {
                     try self.out.append(self.gpa, '_');
                     try self.mangleType(arg);
@@ -194,15 +196,20 @@ pub const Mangler = struct {
         }
     }
 
-    /// The declared name of a struct/enum/fn declaration.
-    fn declName(self: *const Mangler, decl: NodeIdx) []const u8 {
+    /// A nominal type carries its source-module identity. Two modules may
+    /// declare the same source name without producing the same instance symbol.
+    fn mangleNominal(self: *Mangler, decl: NodeIdx) !void {
         const node = self.arena.get(decl);
-        return switch (node.*) {
-            .struct_decl => |s| self.arena.sourceSlice(s.name, self.source),
-            .enum_decl => |e| self.arena.sourceSlice(e.name, self.source),
-            .fn_decl => |f| self.arena.sourceSlice(f.name, self.source),
-            else => "anon",
+        const ref: StringRef = switch (node.*) {
+            .struct_decl => |s| s.name,
+            .enum_decl => |e| e.name,
+            else => {
+                try self.out.appendSlice(self.gpa, "anon");
+                return;
+            },
         };
+        try self.out.print(self.gpa, "m{d}_", .{ref.source_id});
+        try self.out.appendSlice(self.gpa, self.arena.sourceSlice(ref, self.source));
     }
 };
 
@@ -581,6 +588,37 @@ test "mangle: a fn type argument" {
 
     try mangler.mangleInstance("map", &.{fn_ty});
     try std.testing.expectEqualStrings("map__fn_i32__i32", mangler.out.items);
+}
+
+test "mangle: nominal type arguments include their source module" {
+    var pool = TypePool.init(std.testing.allocator);
+    defer pool.deinit();
+
+    var arena = ast.AstArena.init(std.testing.allocator);
+    defer arena.deinit();
+    _ = try arena.addSource("left.wfr", "Token");
+    _ = try arena.addSource("right.wfr", "Token");
+    const left = try arena.append(.{ .struct_decl = .{
+        .name = .{ .start = 0, .end = 5, .source_id = 0 },
+        .generic_params = .{ .indices = &.{} },
+        .fields = .{ .indices = &.{} },
+    } });
+    const right = try arena.append(.{ .struct_decl = .{
+        .name = .{ .start = 0, .end = 5, .source_id = 1 },
+        .generic_params = .{ .indices = &.{} },
+        .fields = .{ .indices = &.{} },
+    } });
+    const left_ty = try pool.add(.{ .struct_type = left });
+    const right_ty = try pool.add(.{ .struct_type = right });
+
+    var mangler = Mangler.init(&arena, "", &pool, std.testing.allocator);
+    defer mangler.deinit();
+    try mangler.mangleInstance("identity", &.{left_ty});
+    try std.testing.expectEqualStrings("identity__m0_Token", mangler.out.items);
+
+    mangler.out.clearRetainingCapacity();
+    try mangler.mangleInstance("identity", &.{right_ty});
+    try std.testing.expectEqualStrings("identity__m1_Token", mangler.out.items);
 }
 
 test "subst: a generic parameter becomes its argument" {

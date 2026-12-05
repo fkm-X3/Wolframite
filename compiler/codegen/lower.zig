@@ -463,7 +463,9 @@ pub const Lowerer = struct {
         // instances are created lazily by the checker, so this is where the
         // generic templates turn into real functions (R21 step 4).
         for (self.checker.instances()) |inst| {
-            _ = try self.createInstanceFunction(inst);
+            if (inst.module == self.checker.module_node) {
+                _ = try self.createInstanceFunction(inst);
+            }
         }
     }
 
@@ -2829,6 +2831,9 @@ pub const Lowerer = struct {
                 return self.buildInternalCall(fidx, ret_ty, env, vals.items);
             },
             .field_access => {
+                if (self.checker.instanceForCallee(func)) |inst| {
+                    return self.lowerInstanceCall(node_idx, inst, args, piped, hole);
+                }
                 if (self.moduleFieldSymbol(func)) |sym| {
                     if (sym.kind != .function) {
                         self.codegenError(node_idx, "module member is not a function", .{});
@@ -4419,7 +4424,7 @@ fn structFieldOffset(arena: *const AstArena, source: []const u8, decl_idx: NodeI
             .field => |f| f.name,
             else => continue,
         };
-        if (std.mem.eql(u8, name.slice(source), field_name)) {
+        if (std.mem.eql(u8, arena.sourceSlice(name, source), field_name)) {
             return 8 * @as(u64, @intCast(i));
         }
     }
@@ -4559,7 +4564,7 @@ test "lower: module graph emits direct cross-module calls with unique symbols" {
     }
     for (graph.modules.items) |module| {
         const checker = try std.testing.allocator.create(typecheck_mod.TypeChecker);
-        checker.* = typecheck_mod.TypeChecker.initInGraph(
+        checker.* = typecheck_mod.TypeChecker.initInGraphShared(
             std.testing.allocator,
             &graph.arena,
             module.source,
@@ -4568,6 +4573,8 @@ test "lower: module graph emits direct cross-module calls with unique symbols" {
             &graph.scopes,
             module.scope,
             module.node,
+            module.source_id,
+            &graph.semantic_state,
         );
         try checkers.append(std.testing.allocator, checker);
         try checker.check();
@@ -4588,6 +4595,101 @@ test "lower: module graph emits direct cross-module calls with unique symbols" {
     try std.testing.expect(std.mem.indexOf(u8, text, "fn @__wfr_m2_value(") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "call @fn1") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "call @fn2") != null);
+}
+
+test "lower: module graph shares generic instances and qualifies nominal type mangling" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "main.wfr", .data =
+        \\import left
+        \\import right
+        \\import ops
+        \\fn main() -> i32 {
+        \\    let pair: ops.Pair[i32, i32] = left.make_pair(7, 9)
+        \\    let choice: ops.Choice[i32] = ops.choose(11)
+        \\    let l = left.make_token(2)
+        \\    let r = right.make_token(3)
+        \\    return right.pair_sum(pair) + right.read_choice(choice) + l.value + r.value - 32
+        \\}
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "left.wfr", .data =
+        \\import ops
+        \\struct Token { value: i32 }
+        \\fn twice(value: i32) -> i32 { return ops.identity(value) * 2 }
+        \\fn make_pair(first: i32, second: i32) -> ops.Pair[i32, i32] { return ops.make_pair(first, second) }
+        \\fn make_token(value: i32) -> Token { return ops.identity(Token{ .value = value }) }
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "right.wfr", .data =
+        \\import ops
+        \\struct Token { value: i32 }
+        \\fn twice(value: i32) -> i32 { return ops.identity[i32](value) * 2 }
+        \\fn pair_sum(pair: ops.Pair[i32, i32]) -> i32 { return pair.first + pair.second }
+        \\fn read_choice(choice: ops.Choice[i32]) -> i32 { return ops.choice_value(choice) }
+        \\fn make_token(value: i32) -> Token { return ops.identity(Token{ .value = value }) }
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ops.wfr", .data =
+        \\struct Pair[A, B] { first: A, second: B }
+        \\enum Choice[T] { Some(T), None }
+        \\fn identity[T](value: T) -> T { return value }
+        \\fn make_pair[A, B](first: A, second: B) -> Pair[A, B] { return Pair{ .first = first, .second = second } }
+        \\fn choose(value: i32) -> Choice[i32] { return Some(value) }
+        \\fn choice_value(choice: Choice[i32]) -> i32 { return match choice { Some(value) => value, None => 0 } }
+    });
+
+    var diagnostics = diag.Diagnostics.init(std.testing.allocator);
+    diagnostics.owns_messages = true;
+    defer diagnostics.deinit();
+    var graph = module_graph_mod.ModuleGraph.init(std.testing.allocator, &diagnostics);
+    defer graph.deinit();
+    try graph.load(std.testing.io, tmp.dir, "main.wfr");
+    try std.testing.expect(!diagnostics.hasErrors());
+
+    var checkers: std.ArrayList(*typecheck_mod.TypeChecker) = .empty;
+    defer {
+        for (checkers.items) |checker| {
+            checker.deinit();
+            std.testing.allocator.destroy(checker);
+        }
+        checkers.deinit(std.testing.allocator);
+    }
+    for (graph.modules.items) |module| {
+        const checker = try std.testing.allocator.create(typecheck_mod.TypeChecker);
+        checker.* = typecheck_mod.TypeChecker.initInGraphShared(
+            std.testing.allocator,
+            &graph.arena,
+            module.source,
+            &graph.type_pool,
+            &diagnostics,
+            &graph.scopes,
+            module.scope,
+            module.node,
+            module.source_id,
+            &graph.semantic_state,
+        );
+        try checkers.append(std.testing.allocator, checker);
+        try checker.check();
+    }
+    try std.testing.expect(!diagnostics.hasErrors());
+    try std.testing.expectEqual(@as(usize, 4), graph.semantic_state.instance_list.items.len);
+
+    const ctx = try api.Context.init(std.testing.allocator, .linux_x86_64);
+    defer ctx.deinit();
+    try lowerGraph(std.testing.allocator, &graph, checkers.items, ctx, false);
+    try std.testing.expect(!diagnostics.hasErrors());
+
+    var buf: [131072]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try ctx.print(&writer);
+    const text = buf[0..writer.end];
+    try expectBranchCount(text, "fn @__wfr_m2_identity__i32(", 1);
+    try expectBranchCount(text, "fn @__wfr_m2_identity__m1_Token(", 1);
+    try expectBranchCount(text, "fn @__wfr_m2_identity__m3_Token(", 1);
+    try expectBranchCount(text, "fn @__wfr_m2_make_pair__i32_i32(", 1);
+    try std.testing.expect(std.mem.indexOf(u8, text, "fn @main()") != null);
+
+    const bytes = try ctx.emitObject();
+    defer ctx.gpa.free(bytes);
+    try std.testing.expect(bytes.len != 0);
 }
 
 test "lower: int return" {

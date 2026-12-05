@@ -1,0 +1,18 @@
+import module_generic_ops as ops
+import module_generic_left as left
+import module_generic_right as right
+
+fn main() -> i32 {
+    if (left.twice(5) != 10 || right.twice(6) != 12) { return 1 }
+
+    let pair: ops.Pair[i32, i32] = left.make_pair(7, 9)
+    if (right.pair_sum(pair) != 16) { return 2 }
+
+    let choice: ops.Choice[i32] = ops.choose(11)
+    if (right.read_choice(choice) != 11) { return 3 }
+
+    let left_token = left.make_token(20)
+    let right_token = right.make_token(30)
+    if (left_token.value + right_token.value != 50) { return 4 }
+    return 0
+}

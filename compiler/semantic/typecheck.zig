@@ -140,6 +140,96 @@ const CaptureSet = struct {
     }
 };
 
+/// The source and root scope in which a module's declarations are typed.
+pub const ModuleContext = struct {
+    source: []const u8,
+    source_id: ast.SourceId,
+    scope: u32,
+    node: NodeIdx,
+};
+
+const BuiltinTypes = struct {
+    void_ty: TypeIdx,
+    bool_ty: TypeIdx,
+    i8_ty: TypeIdx,
+    i16_ty: TypeIdx,
+    i32_ty: TypeIdx,
+    i64_ty: TypeIdx,
+    u8_ty: TypeIdx,
+    u16_ty: TypeIdx,
+    u32_ty: TypeIdx,
+    u64_ty: TypeIdx,
+    usize_ty: TypeIdx,
+    isize_ty: TypeIdx,
+    f32_ty: TypeIdx,
+    f64_ty: TypeIdx,
+    string_ty: TypeIdx,
+    type_value_ty: TypeIdx,
+};
+
+/// Semantic state shared by every checker in a module graph. Declaration nodes
+/// are globally unique in the shared AST arena, so node types, type
+/// applications, and generic instances can all use the same caches.
+pub const SharedState = struct {
+    allocator: Allocator,
+    builtins: ?BuiltinTypes = null,
+    modules: std.AutoHashMapUnmanaged(ast.SourceId, ModuleContext) = .empty,
+    node_types: std.ArrayListUnmanaged(TypeIdx) = .empty,
+    instantiations: std.AutoHashMapUnmanaged(u64, TypeIdx) = .empty,
+    generic_info: std.AutoHashMapUnmanaged(NodeIdx, GenericInfo) = .empty,
+    fn_instances: std.AutoHashMapUnmanaged(u64, *GenericInstance) = .empty,
+    instance_list: std.ArrayListUnmanaged(*GenericInstance) = .empty,
+    instance_by_callee: std.AutoHashMapUnmanaged(NodeIdx, *GenericInstance) = .empty,
+    comptime_values: std.AutoHashMapUnmanaged(NodeIdx, ComptimeBinding) = .empty,
+    comptime_branches: std.AutoHashMapUnmanaged(NodeIdx, bool) = .empty,
+
+    pub fn init(allocator: Allocator) SharedState {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *SharedState) void {
+        self.modules.deinit(self.allocator);
+        self.node_types.deinit(self.allocator);
+        self.instantiations.deinit(self.allocator);
+        for (self.instance_list.items) |inst| {
+            self.allocator.free(inst.args);
+            self.allocator.free(inst.mangled);
+            self.allocator.destroy(inst);
+        }
+        self.instance_list.deinit(self.allocator);
+        self.fn_instances.deinit(self.allocator);
+        self.instance_by_callee.deinit(self.allocator);
+        self.comptime_values.deinit(self.allocator);
+        self.comptime_branches.deinit(self.allocator);
+        var info_it = self.generic_info.iterator();
+        while (info_it.next()) |entry| {
+            const info = entry.value_ptr.*;
+            self.allocator.free(info.param_names);
+            self.allocator.free(info.param_nodes);
+            self.allocator.free(info.template_params);
+        }
+        self.generic_info.deinit(self.allocator);
+    }
+
+    pub fn registerModule(self: *SharedState, context: ModuleContext) void {
+        self.modules.put(self.allocator, context.source_id, context) catch @panic("OOM");
+    }
+
+    fn contextForDecl(self: *const SharedState, decl_idx: NodeIdx, arena: *const AstArena) ?ModuleContext {
+        const decl = arena.get(decl_idx);
+        const ref: StringRef = switch (decl.*) {
+            .fn_decl => |f| f.name,
+            .struct_decl => |s| s.name,
+            .enum_decl => |e| e.name,
+            .let_stmt => |l| l.name,
+            .field => |f| f.name,
+            .param => |p| p.name,
+            else => return null,
+        };
+        return self.modules.get(ref.source_id);
+    }
+};
+
 pub const TypeChecker = struct {
     allocator: Allocator,
     arena: *AstArena,
@@ -149,7 +239,8 @@ pub const TypeChecker = struct {
     module_node: NodeIdx,
     module_scopes: ?*const scope_mod.ScopeStack = null,
 
-    node_types: std.ArrayListUnmanaged(TypeIdx),
+    state: *SharedState,
+    owns_state: bool,
     scopes: scope_mod.ScopeStack,
 
     fn_ret_type: TypeIdx,
@@ -195,30 +286,6 @@ pub const TypeChecker = struct {
     /// Reverse index: a placeholder `TypeIdx` -> the binder node behind it.
     pending_by_type: std.AutoHashMapUnmanaged(TypeIdx, NodeIdx),
 
-    /// Cache for instantiated generic functions: (decl, args hash/signature) -> applied_fn sig/type
-    instantiations: std.AutoHashMapUnmanaged(u64, TypeIdx),
-
-    /// The generic table (R21): one template per generic declaration.
-    generic_info: std.AutoHashMapUnmanaged(NodeIdx, GenericInfo),
-    /// The instantiation cache (R20b/R21b): instance key -> instance. The
-    /// key is the declaration plus the structural hash of the type arguments,
-    /// so the same `(decl, args)` always maps to one instance.
-    fn_instances: std.AutoHashMapUnmanaged(u64, *GenericInstance),
-    /// The instances in creation order, so codegen can emit one function per
-    /// instance.
-    instance_list: std.ArrayListUnmanaged(*GenericInstance),
-    /// The instance a call site resolves to, keyed by the callee node. The
-    /// callee node is the identifier (or the type application) the call
-    /// names, so a pipeline and a direct call of the same generic share it.
-    instance_by_callee: std.AutoHashMapUnmanaged(NodeIdx, *GenericInstance),
-
-    /// The comptime value of every evaluated comptime expression, keyed by
-    /// node (R23a). The checker computes the value; the lowerer only has to
-    /// turn it into a constant.
-    comptime_values: std.AutoHashMapUnmanaged(NodeIdx, ComptimeBinding),
-    /// The branch a `comptime if` takes, keyed by the `if` node: true when
-    /// the then-branch is taken (R23c).
-    comptime_branches: std.AutoHashMapUnmanaged(NodeIdx, bool),
     /// Set when a comptime constraint fails. The instance being checked stops
     /// type-checking at that point (R23b).
     constraint_failed: bool = false,
@@ -251,7 +318,7 @@ pub const TypeChecker = struct {
         resolver_scopes: *const scope_mod.ScopeStack,
         module_node: NodeIdx,
     ) TypeChecker {
-        return initInternal(allocator, arena, source, type_pool, diagnostics, resolver_scopes, 0, module_node, null);
+        return initInternal(allocator, arena, source, type_pool, diagnostics, resolver_scopes, 0, module_node, null, null);
     }
 
     pub fn initInGraph(
@@ -264,7 +331,28 @@ pub const TypeChecker = struct {
         module_scope: u32,
         module_node: NodeIdx,
     ) TypeChecker {
-        return initInternal(allocator, arena, source, type_pool, diagnostics, resolver_scopes, module_scope, module_node, resolver_scopes);
+        return initInternal(allocator, arena, source, type_pool, diagnostics, resolver_scopes, module_scope, module_node, resolver_scopes, null);
+    }
+
+    pub fn initInGraphShared(
+        allocator: Allocator,
+        arena: *AstArena,
+        source: []const u8,
+        type_pool: *TypePool,
+        diagnostics: *diag.Diagnostics,
+        resolver_scopes: *const scope_mod.ScopeStack,
+        module_scope: u32,
+        module_node: NodeIdx,
+        source_id: ast.SourceId,
+        shared_state: *SharedState,
+    ) TypeChecker {
+        shared_state.registerModule(.{
+            .source = source,
+            .source_id = source_id,
+            .scope = module_scope,
+            .node = module_node,
+        });
+        return initInternal(allocator, arena, source, type_pool, diagnostics, resolver_scopes, module_scope, module_node, resolver_scopes, shared_state);
     }
 
     fn initInternal(
@@ -277,26 +365,61 @@ pub const TypeChecker = struct {
         resolver_module_scope: u32,
         module_node: NodeIdx,
         module_scopes: ?*const scope_mod.ScopeStack,
+        shared_state: ?*SharedState,
     ) TypeChecker {
-        const void_ty = type_pool.add(.void) catch @panic("OOM");
-        const bool_ty = type_pool.add(.bool_type) catch @panic("OOM");
-        const i8_ty = type_pool.add(.{ .int = .{ .signed = true, .bits = 8 } }) catch @panic("OOM");
-        const i16_ty = type_pool.add(.{ .int = .{ .signed = true, .bits = 16 } }) catch @panic("OOM");
-        const i32_ty = type_pool.add(.{ .int = .{ .signed = true, .bits = 32 } }) catch @panic("OOM");
-        const i64_ty = type_pool.add(.{ .int = .{ .signed = true, .bits = 64 } }) catch @panic("OOM");
-        const u8_ty = type_pool.add(.{ .int = .{ .signed = false, .bits = 8 } }) catch @panic("OOM");
-        const u16_ty = type_pool.add(.{ .int = .{ .signed = false, .bits = 16 } }) catch @panic("OOM");
-        const u32_ty = type_pool.add(.{ .int = .{ .signed = false, .bits = 32 } }) catch @panic("OOM");
-        const u64_ty = type_pool.add(.{ .int = .{ .signed = false, .bits = 64 } }) catch @panic("OOM");
-        const f32_ty = type_pool.add(.{ .float = .f32 }) catch @panic("OOM");
-        const f64_ty = type_pool.add(.{ .float = .f64 }) catch @panic("OOM");
-        const string_ty = type_pool.add(.{ .slice = u8_ty }) catch @panic("OOM");
-        const type_value_ty = type_pool.add(.type_value) catch @panic("OOM");
-        const usize_ty = type_pool.add(.{ .int = .{ .signed = false, .bits = 64 } }) catch @panic("OOM");
-        const isize_ty = type_pool.add(.{ .int = .{ .signed = true, .bits = 64 } }) catch @panic("OOM");
-
-        var node_types: std.ArrayListUnmanaged(TypeIdx) = .empty;
-        node_types.append(allocator, void_ty) catch @panic("OOM");
+        const state = shared_state orelse blk: {
+            const owned = allocator.create(SharedState) catch @panic("OOM");
+            owned.* = SharedState.init(allocator);
+            owned.registerModule(.{
+                .source = source,
+                .source_id = 0,
+                .scope = resolver_module_scope,
+                .node = module_node,
+            });
+            break :blk owned;
+        };
+        const builtins = state.builtins orelse blk: {
+            const u8_ty = type_pool.add(.{ .int = .{ .signed = false, .bits = 8 } }) catch @panic("OOM");
+            const created = BuiltinTypes{
+                .void_ty = type_pool.add(.void) catch @panic("OOM"),
+                .bool_ty = type_pool.add(.bool_type) catch @panic("OOM"),
+                .i8_ty = type_pool.add(.{ .int = .{ .signed = true, .bits = 8 } }) catch @panic("OOM"),
+                .i16_ty = type_pool.add(.{ .int = .{ .signed = true, .bits = 16 } }) catch @panic("OOM"),
+                .i32_ty = type_pool.add(.{ .int = .{ .signed = true, .bits = 32 } }) catch @panic("OOM"),
+                .i64_ty = type_pool.add(.{ .int = .{ .signed = true, .bits = 64 } }) catch @panic("OOM"),
+                .u8_ty = u8_ty,
+                .u16_ty = type_pool.add(.{ .int = .{ .signed = false, .bits = 16 } }) catch @panic("OOM"),
+                .u32_ty = type_pool.add(.{ .int = .{ .signed = false, .bits = 32 } }) catch @panic("OOM"),
+                .u64_ty = type_pool.add(.{ .int = .{ .signed = false, .bits = 64 } }) catch @panic("OOM"),
+                .usize_ty = type_pool.add(.{ .int = .{ .signed = false, .bits = 64 } }) catch @panic("OOM"),
+                .isize_ty = type_pool.add(.{ .int = .{ .signed = true, .bits = 64 } }) catch @panic("OOM"),
+                .f32_ty = type_pool.add(.{ .float = .f32 }) catch @panic("OOM"),
+                .f64_ty = type_pool.add(.{ .float = .f64 }) catch @panic("OOM"),
+                .string_ty = type_pool.add(.{ .slice = u8_ty }) catch @panic("OOM"),
+                .type_value_ty = type_pool.add(.type_value) catch @panic("OOM"),
+            };
+            state.builtins = created;
+            break :blk created;
+        };
+        const void_ty = builtins.void_ty;
+        const bool_ty = builtins.bool_ty;
+        const i8_ty = builtins.i8_ty;
+        const i16_ty = builtins.i16_ty;
+        const i32_ty = builtins.i32_ty;
+        const i64_ty = builtins.i64_ty;
+        const u8_ty = builtins.u8_ty;
+        const u16_ty = builtins.u16_ty;
+        const u32_ty = builtins.u32_ty;
+        const u64_ty = builtins.u64_ty;
+        const usize_ty = builtins.usize_ty;
+        const isize_ty = builtins.isize_ty;
+        const f32_ty = builtins.f32_ty;
+        const f64_ty = builtins.f64_ty;
+        const string_ty = builtins.string_ty;
+        const type_value_ty = builtins.type_value_ty;
+        if (state.node_types.items.len == 0) {
+            state.node_types.append(allocator, void_ty) catch @panic("OOM");
+        }
 
         var scopes = scope_mod.ScopeStack.init(allocator);
         const module_scope = scopes.pushScope(null) catch @panic("OOM");
@@ -314,10 +437,11 @@ pub const TypeChecker = struct {
             .source = source,
             .type_pool = type_pool,
             .diagnostics = diagnostics,
+            .state = state,
+            .owns_state = shared_state == null,
             .scopes = scopes,
             .module_node = module_node,
             .module_scopes = module_scopes,
-            .node_types = node_types,
             .fn_ret_type = void_ty,
             .in_function = false,
             .in_comptime = false,
@@ -325,13 +449,6 @@ pub const TypeChecker = struct {
             .type_name_toggle = 0,
             .pending = .empty,
             .pending_by_type = .empty,
-            .instantiations = .empty,
-            .generic_info = .empty,
-            .fn_instances = .empty,
-            .instance_list = .empty,
-            .instance_by_callee = .empty,
-            .comptime_values = .empty,
-            .comptime_branches = .empty,
             .void_ty = void_ty,
             .bool_ty = bool_ty,
             .i8_ty = i8_ty,
@@ -372,20 +489,8 @@ pub const TypeChecker = struct {
     }
 
     pub fn deinit(self: *TypeChecker) void {
-        self.node_types.deinit(self.allocator);
         self.pending.deinit(self.allocator);
         self.pending_by_type.deinit(self.allocator);
-        self.instantiations.deinit(self.allocator);
-        for (self.instance_list.items) |inst| {
-            self.allocator.free(inst.args);
-            self.allocator.free(inst.mangled);
-            self.allocator.destroy(inst);
-        }
-        self.instance_list.deinit(self.allocator);
-        self.fn_instances.deinit(self.allocator);
-        self.instance_by_callee.deinit(self.allocator);
-        self.comptime_values.deinit(self.allocator);
-        self.comptime_branches.deinit(self.allocator);
         self.loop_labels.deinit(self.allocator);
         self.storage_depths.deinit(self.allocator);
         self.binding_origins.deinit(self.allocator);
@@ -393,15 +498,11 @@ pub const TypeChecker = struct {
         self.computed_pointer_bindings.deinit(self.allocator);
         self.active_borrows.deinit(self.allocator);
         self.borrow_conflicts.deinit(self.allocator);
-        var info_it = self.generic_info.iterator();
-        while (info_it.next()) |entry| {
-            const info = entry.value_ptr.*;
-            self.allocator.free(info.param_names);
-            self.allocator.free(info.param_nodes);
-            self.allocator.free(info.template_params);
-        }
-        self.generic_info.deinit(self.allocator);
         self.scopes.deinit();
+        if (self.owns_state) {
+            self.state.deinit();
+            self.allocator.destroy(self.state);
+        }
     }
 
     pub fn check(self: *TypeChecker) !void {
@@ -440,16 +541,16 @@ pub const TypeChecker = struct {
 
     fn setNodeType(self: *TypeChecker, node: NodeIdx, ty: TypeIdx) void {
         const idx = node.toInt();
-        while (self.node_types.items.len <= idx) {
-            self.node_types.append(self.allocator, self.void_ty) catch @panic("OOM");
+        while (self.state.node_types.items.len <= idx) {
+            self.state.node_types.append(self.allocator, self.void_ty) catch @panic("OOM");
         }
-        self.node_types.items[idx] = ty;
+        self.state.node_types.items[idx] = ty;
     }
 
     fn getNodeType(self: *const TypeChecker, node: NodeIdx) TypeIdx {
         const idx = node.toInt();
-        if (idx < self.node_types.items.len) {
-            return self.node_types.items[idx];
+        if (idx < self.state.node_types.items.len) {
+            return self.state.node_types.items[idx];
         }
         return self.void_ty;
     }
@@ -651,13 +752,31 @@ pub const TypeChecker = struct {
     // Comptime generics and monomorphization (R19-R25)
     // ========================================================================
 
+    fn foreignChecker(self: *TypeChecker, decl_idx: NodeIdx) ?TypeChecker {
+        const context = self.state.contextForDecl(decl_idx, self.arena) orelse return null;
+        if (context.node == self.module_node) return null;
+        const shared_scopes = self.module_scopes orelse return null;
+        return initInternal(
+            self.allocator,
+            self.arena,
+            context.source,
+            self.type_pool,
+            self.diagnostics,
+            shared_scopes,
+            context.scope,
+            context.node,
+            shared_scopes,
+            self.state,
+        );
+    }
+
     /// The declared name of a declaration, for diagnostics and mangling.
     fn declName(self: *const TypeChecker, decl_idx: NodeIdx) []const u8 {
         const decl = self.arena.get(decl_idx);
         return switch (decl.*) {
-            .fn_decl => |f| f.name.slice(self.source),
-            .struct_decl => |s| s.name.slice(self.source),
-            .enum_decl => |e| e.name.slice(self.source),
+            .fn_decl => |f| self.nameSlice(f.name),
+            .struct_decl => |s| self.nameSlice(s.name),
+            .enum_decl => |e| self.nameSlice(e.name),
             else => "generic",
         };
     }
@@ -675,7 +794,12 @@ pub const TypeChecker = struct {
     /// The template is resolved once per declaration and shared by every
     /// instance; substitution turns it into concrete types (R21 step 2).
     fn genericInfoFor(self: *TypeChecker, decl_idx: NodeIdx) GenericInfo {
-        if (self.generic_info.get(decl_idx)) |info| return info;
+        if (self.state.generic_info.get(decl_idx)) |info| return info;
+        if (self.foreignChecker(decl_idx)) |checker_value| {
+            var checker = checker_value;
+            defer checker.deinit();
+            return checker.genericInfoFor(decl_idx);
+        }
 
         const f = self.arena.get(decl_idx).fn_decl;
         const count = f.generic_params.indices.len;
@@ -706,7 +830,7 @@ pub const TypeChecker = struct {
             .template_params = tparams,
             .template_return = tret,
         };
-        self.generic_info.put(self.allocator, decl_idx, info) catch @panic("OOM");
+        self.state.generic_info.put(self.allocator, decl_idx, info) catch @panic("OOM");
         return info;
     }
 
@@ -789,9 +913,11 @@ pub const TypeChecker = struct {
         arg_nodes: []const NodeIdx,
     ) ?TypeIdx {
         const base_node = self.arena.get(base);
-        if (base_node.* != .identifier) return null;
-        const name = self.nameSlice(base_node.identifier);
-        const sym = self.scopes.lookup(name, self.scopes.currentScope()) orelse return null;
+        const sym = switch (base_node.*) {
+            .identifier => |id| self.scopes.lookup(self.nameSlice(id), self.scopes.currentScope()) orelse return null,
+            .field_access => self.moduleFieldSymbol(base) orelse return null,
+            else => return null,
+        };
         switch (sym.kind) {
             .struct_type, .enum_type => {},
             else => return null,
@@ -805,6 +931,7 @@ pub const TypeChecker = struct {
         if (gp_count != arg_nodes.len) return null;
 
         const args = self.allocator.alloc(TypeIdx, arg_nodes.len) catch @panic("OOM");
+        defer self.allocator.free(args);
         for (arg_nodes, 0..) |a, i| {
             args[i] = self.resolveTemplateType(gparams, a);
         }
@@ -820,7 +947,12 @@ pub const TypeChecker = struct {
     /// (R21a).
     fn instanceFor(self: *TypeChecker, decl_idx: NodeIdx, args: []const TypeIdx) !*GenericInstance {
         const key = self.instanceKey(decl_idx, args);
-        if (self.fn_instances.get(key)) |inst| return inst;
+        if (self.state.fn_instances.get(key)) |inst| return inst;
+        if (self.foreignChecker(decl_idx)) |checker_value| {
+            var checker = checker_value;
+            defer checker.deinit();
+            return checker.instanceFor(decl_idx, args);
+        }
 
         const info = self.genericInfoFor(decl_idx);
 
@@ -850,6 +982,7 @@ pub const TypeChecker = struct {
         errdefer self.allocator.destroy(inst);
         inst.* = .{
             .decl = decl_idx,
+            .module = self.module_node,
             .args = owned_args,
             .mangled = mangled,
             .clone = clone,
@@ -859,8 +992,8 @@ pub const TypeChecker = struct {
 
         // Publish the instance before checking the body so that a recursive
         // use of the same `(decl, args)` resolves to it (R21a).
-        try self.fn_instances.put(self.allocator, key, inst);
-        try self.instance_list.append(self.allocator, inst);
+        try self.state.fn_instances.put(self.allocator, key, inst);
+        try self.state.instance_list.append(self.allocator, inst);
 
         try self.checkGenericInstance(inst);
         return inst;
@@ -999,7 +1132,7 @@ pub const TypeChecker = struct {
         const param_types = self.type_pool.get(inst.sig).function.param_types;
         self.checkArgList(node_idx, param_types, args, piped, hole);
 
-        self.instance_by_callee.put(self.allocator, callee_node, inst) catch @panic("OOM");
+        self.state.instance_by_callee.put(self.allocator, callee_node, inst) catch @panic("OOM");
         return inst.return_type;
     }
 
@@ -1087,9 +1220,11 @@ pub const TypeChecker = struct {
             else => return null,
         };
         const base_node = self.arena.get(base);
-        if (base_node.* != .identifier) return null;
-        const name = self.nameSlice(base_node.identifier);
-        const sym = self.scopes.lookup(name, self.scopes.currentScope()) orelse return null;
+        const sym = switch (base_node.*) {
+            .identifier => |id| self.scopes.lookup(self.nameSlice(id), self.scopes.currentScope()) orelse return null,
+            .field_access => self.moduleFieldSymbol(base) orelse return null,
+            else => return null,
+        };
         if (sym.kind != .function) return null;
         if (!self.isGenericDecl(sym.decl_node)) return null;
         return sym.decl_node;
@@ -1135,7 +1270,7 @@ pub const TypeChecker = struct {
             ty = self.comptimeFieldType(node_idx, cc);
         }
         const value = self.evalComptimeCall(node_idx, cc);
-        self.comptime_values.put(self.allocator, node_idx, .{ .value = value, .ty = ty }) catch @panic("OOM");
+        self.state.comptime_values.put(self.allocator, node_idx, .{ .value = value, .ty = ty }) catch @panic("OOM");
         return ty;
     }
 
@@ -1249,11 +1384,11 @@ pub const TypeChecker = struct {
             .comptime_call => {
                 // An evaluated builtin keeps its value, so it is never
                 // evaluated (and never diagnosed) twice.
-                if (self.comptime_values.get(node_idx)) |b| return b.value;
+                if (self.state.comptime_values.get(node_idx)) |b| return b.value;
                 return self.evalComptimeCall(node_idx, node.comptime_call);
             },
             .if_expr => |i| {
-                const taken = self.comptime_branches.get(node_idx) orelse return .{ .none = {} };
+                const taken = self.state.comptime_branches.get(node_idx) orelse return .{ .none = {} };
                 const branch = if (taken) i.then_body else (i.else_body orelse return .{ .none = {} });
                 return self.evalComptime(branch);
             },
@@ -1414,7 +1549,7 @@ pub const TypeChecker = struct {
             .none => self.errorAt(expr_idx, "a comptime condition must be known at compile time", .{}),
             else => self.errorAt(expr_idx, "a comptime condition must be a bool", .{}),
         }
-        self.comptime_branches.put(self.allocator, if_idx, taken_then) catch @panic("OOM");
+        self.state.comptime_branches.put(self.allocator, if_idx, taken_then) catch @panic("OOM");
 
         const branch: NodeIdx = if (taken_then) i.then_body else (i.else_body orelse NodeIdx.none);
         var ty: TypeIdx = self.void_ty;
@@ -2043,7 +2178,7 @@ pub const TypeChecker = struct {
     fn inferExprType(self: *TypeChecker, expr_idx: NodeIdx) TypeIdx {
         // A comptime expression keeps both its value and its type: evaluating
         // it twice would repeat the diagnostics it produced.
-        if (self.comptime_values.get(expr_idx)) |b| return b.ty;
+        if (self.state.comptime_values.get(expr_idx)) |b| return b.ty;
         const prev = self.getNodeType(expr_idx);
         if (prev != self.void_ty) return prev;
 
@@ -2106,7 +2241,7 @@ pub const TypeChecker = struct {
     /// `Option[i32]` used a hundred times is one `TypeIdx`.
     fn appliedType(self: *TypeChecker, decl_node: NodeIdx, args: []const TypeIdx) TypeIdx {
         const key = self.appKey(decl_node, args);
-        if (self.instantiations.get(key)) |cached| return cached;
+        if (self.state.instantiations.get(key)) |cached| return cached;
         const owned = self.allocator.alloc(TypeIdx, args.len) catch @panic("OOM");
         @memcpy(owned, args);
         const decl = self.arena.get(decl_node);
@@ -2115,7 +2250,7 @@ pub const TypeChecker = struct {
             else => .{ .applied_struct = .{ .decl = decl_node, .args = owned } },
         };
         const applied = self.type_pool.add(sem) catch @panic("OOM");
-        self.instantiations.put(self.allocator, key, applied) catch @panic("OOM");
+        self.state.instantiations.put(self.allocator, key, applied) catch @panic("OOM");
         return applied;
     }
 
@@ -2138,9 +2273,11 @@ pub const TypeChecker = struct {
     /// and an ordinary index keeps its meaning.
     fn tryTypeApplication(self: *TypeChecker, expr_idx: NodeIdx, base: NodeIdx, arg: NodeIdx) ?TypeIdx {
         const base_node = self.arena.get(base);
-        if (base_node.* != .identifier) return null;
-        const name = self.nameSlice(base_node.identifier);
-        const sym = self.scopes.lookup(name, self.scopes.currentScope()) orelse return null;
+        const sym = switch (base_node.*) {
+            .identifier => |id| self.scopes.lookup(self.nameSlice(id), self.scopes.currentScope()) orelse return null,
+            .field_access => self.moduleFieldSymbol(base) orelse return null,
+            else => return null,
+        };
         switch (sym.kind) {
             .struct_type, .enum_type => {},
             else => return null,
@@ -2225,8 +2362,14 @@ pub const TypeChecker = struct {
             },
             .field_access => |fa| {
                 if (self.moduleSymbolForField(expr_idx) != null) {
-                    self.errorAt(expr_idx, "module member access is only supported for direct function calls", .{});
-                    return self.void_ty;
+                    const sym = self.moduleFieldSymbol(expr_idx) orelse return self.void_ty;
+                    switch (sym.kind) {
+                        .struct_type, .enum_type => return self.resolveDeclType(sym.decl_node),
+                        else => {
+                            self.errorAt(expr_idx, "module member access requires a type or a direct function call", .{});
+                            return self.void_ty;
+                        },
+                    }
                 }
                 const obj_ty = self.inferExprType(fa.object);
                 const obj_sem_type = self.type_pool.get(obj_ty);
@@ -2355,7 +2498,7 @@ pub const TypeChecker = struct {
                 self.in_comptime = prev_comptime;
                 const value = self.evalComptime(inner);
                 if (value != .none) {
-                    self.comptime_values.put(self.allocator, expr_idx, .{ .value = value, .ty = ty }) catch @panic("OOM");
+                    self.state.comptime_values.put(self.allocator, expr_idx, .{ .value = value, .ty = ty }) catch @panic("OOM");
                 }
                 return ty;
             },
@@ -2709,6 +2852,11 @@ pub const TypeChecker = struct {
     /// The `function` type of a declared `fn`, built from its parameters and
     /// return annotation. The reference itself carries no capture environment.
     fn fnSignatureType(self: *TypeChecker, fn_idx: NodeIdx) TypeIdx {
+        if (self.foreignChecker(fn_idx)) |checker_value| {
+            var checker = checker_value;
+            defer checker.deinit();
+            return checker.fnSignatureType(fn_idx);
+        }
         const f = self.arena.get(fn_idx).fn_decl;
         const params = self.allocator.alloc(TypeIdx, f.params.indices.len) catch @panic("OOM");
         defer self.allocator.free(params);
@@ -2817,7 +2965,7 @@ pub const TypeChecker = struct {
                 p.resolved = concrete;
             }
         }
-        for (self.node_types.items) |*nt| {
+        for (self.state.node_types.items) |*nt| {
             if (nt.* == placeholder) nt.* = concrete;
         }
     }
@@ -3893,9 +4041,7 @@ pub const TypeChecker = struct {
                 return self.void_ty;
             }
             if (self.isGenericDecl(sym.decl_node)) {
-                self.errorAt(expr_idx, "cross-module generic calls are not supported", .{});
-                for (c.args.indices) |arg| _ = self.inferExprType(arg);
-                return self.void_ty;
+                return self.checkGenericCall(expr_idx, sym.decl_node, c.func, c.args, null, null);
             }
             return self.checkDirectCall(expr_idx, sym, c.args);
         }
@@ -4353,6 +4499,20 @@ pub const TypeChecker = struct {
 
     fn checkPipedCall(self: *TypeChecker, node_idx: NodeIdx, c: anytype, piped: NodeIdx, hole: ?usize) TypeIdx {
         const callee = self.arena.get(c.func);
+        if (callee.* == .field_access and self.moduleSymbolForField(c.func) != null) {
+            const sym = self.moduleFieldSymbol(c.func) orelse return self.void_ty;
+            if (sym.kind != .function) {
+                self.errorAt(node_idx, "module member '{s}' is not a function", .{self.nameSlice(callee.field_access.field)});
+                return self.void_ty;
+            }
+            if (self.isGenericDecl(sym.decl_node)) {
+                return self.checkGenericCall(node_idx, sym.decl_node, c.func, c.args, piped, hole);
+            }
+            const sig = self.fnSignatureType(sym.decl_node);
+            const f = self.type_pool.get(sig).function;
+            self.checkArgList(node_idx, f.param_types, c.args, piped, hole);
+            return f.return_type;
+        }
         if (callee.* == .identifier) {
             const name = self.nameSlice(callee.identifier);
             if (ast.findEnumVariant(self.arena, self.source, self.module_node, name)) |vi| {
@@ -4940,6 +5100,11 @@ pub const TypeChecker = struct {
     }
 
     fn structFieldType(self: *TypeChecker, decl_node: NodeIdx, field_name: []const u8) ?TypeIdx {
+        if (self.foreignChecker(decl_node)) |checker_value| {
+            var checker = checker_value;
+            defer checker.deinit();
+            return checker.structFieldType(decl_node, field_name);
+        }
         const s = self.arena.get(decl_node).struct_decl;
         for (s.fields.indices) |field_idx| {
             const field = self.arena.get(field_idx);
@@ -5116,30 +5281,30 @@ pub const TypeChecker = struct {
     }
 
     pub fn getNodeTypes(self: *const TypeChecker) []const TypeIdx {
-        return self.node_types.items;
+        return self.state.node_types.items;
     }
 
     /// The monomorphized instances, in creation order. Codegen emits one
     /// function per instance (R21 step 4).
     pub fn instances(self: *const TypeChecker) []const *GenericInstance {
-        return self.instance_list.items;
+        return self.state.instance_list.items;
     }
 
     /// The instance a call site resolves to, keyed by the callee node.
     pub fn instanceForCallee(self: *const TypeChecker, callee_node: NodeIdx) ?*GenericInstance {
-        return self.instance_by_callee.get(callee_node);
+        return self.state.instance_by_callee.get(callee_node);
     }
 
     /// The comptime value of a node. `.none` means the expression has no
     /// compile-time value.
     pub fn getComptimeValue(self: *const TypeChecker, node_idx: NodeIdx) ComptimeValue {
-        const binding = self.comptime_values.get(node_idx) orelse return .{ .none = {} };
+        const binding = self.state.comptime_values.get(node_idx) orelse return .{ .none = {} };
         return binding.value;
     }
 
     /// The branch a `comptime if` takes: true when the then-branch is taken.
     pub fn getComptimeBranch(self: *const TypeChecker, node_idx: NodeIdx) ?bool {
-        return self.comptime_branches.get(node_idx);
+        return self.state.comptime_branches.get(node_idx);
     }
 };
 

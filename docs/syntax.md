@@ -180,8 +180,8 @@ enum Result[T, E]{ Ok(T)     Err(E) }
 A single-component `import math` loads `math.wfr` relative to the file containing the
 import. Imports are followed recursively and each normalized file path is loaded once.
 The import binds the module's final path component, or the name after `as`, in the
-importing module's root scope. Direct non-generic functions are called through that
-binding with field syntax:
+importing module's root scope. Functions, generic functions, and struct/enum type names
+are used through that binding with field syntax:
 
 ```wfr
 import math
@@ -192,10 +192,15 @@ fn main() -> i32 {
 }
 ```
 
+Imported generic calls use the same inferred or explicit type arguments as local generics
+(`u.identity(1)` and `u.identity[i32](1)`). Qualified generic types are also ordinary type
+references, as in `let p: types.Pair[i32, i32] = types.make_pair(1, 2)`.
+
 Imported declarations are not flattened into the importing module's unqualified scope.
 Import cycles and unreadable files are compile errors. Multi-component paths such as
 `import os::path` are parsed, but the file loader currently accepts single-component
-imports only. `examples/imports.wfr` is a complete three-file example.
+imports only. `examples/imports.wfr` is a complete three-file example;
+`examples/module_generics.wfr` exercises cross-module generics and aggregate types.
 
 ### 4.6 Statements & bindings
 
@@ -912,6 +917,7 @@ The grammar above is the target for every rewritten example:
 | `generics.wfr` | generic fn `first[T]`, generic struct `Pair[A,B]`, generic enum, generic app |
 | `interfaces.wfr` | rewritten: free-fn module + comptime-generic constraint demo |
 | `imports.wfr` | `import a`, `import a as b`, `import a::b`, namespace use |
+| `module_generics.wfr` | diamond imports, shared generic instances, qualified generic calls/types, cross-module struct/enum flow |
 | `classes.wfr` | **deleted** (superseded by composition demo in `structs.wfr`/new examples) |
 | `closures.wfr` (new) | `\|x\| expr`, `\|x\|\{...\}`, captures, fn values, closure→`fn(T)->U` |
 | `composition.wfr` (new) | `compose`, `curry`, `id`, `pipe`, fn-type params |

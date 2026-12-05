@@ -28,6 +28,7 @@ pub const ModuleGraph = struct {
     arena: ast.AstArena,
     type_pool: TypePool,
     scopes: scope_mod.ScopeStack,
+    semantic_state: typecheck_mod.SharedState,
     diagnostics: *diag.Diagnostics,
     modules: std.ArrayListUnmanaged(Module) = .empty,
     by_path: std.StringHashMapUnmanaged(u32) = .empty,
@@ -40,11 +41,13 @@ pub const ModuleGraph = struct {
             .arena = ast.AstArena.init(allocator),
             .type_pool = TypePool.init(allocator),
             .scopes = scope_mod.ScopeStack.init(allocator),
+            .semantic_state = typecheck_mod.SharedState.init(allocator),
             .diagnostics = diagnostics,
         };
     }
 
     pub fn deinit(self: *ModuleGraph) void {
+        self.semantic_state.deinit();
         self.scopes.deinit();
         self.type_pool.deinit();
         self.arena.deinit();
@@ -157,6 +160,12 @@ pub const ModuleGraph = struct {
 
         const module_scope = try resolver.beginModule(source, module_node);
         self.modules.items[module_id].scope = module_scope;
+        self.semantic_state.registerModule(.{
+            .source = source,
+            .source_id = source_id,
+            .scope = module_scope,
+            .node = module_node,
+        });
         try self.load_stack.append(self.allocator, module_id);
 
         if (!self.diagnostics.hasErrors()) {
@@ -257,7 +266,7 @@ test "module graph: recursive imports share one arena and bind aliases" {
 
     try std.testing.expect(!diagnostics.hasErrors());
     for (graph.modules.items) |module| {
-        var checker = typecheck_mod.TypeChecker.initInGraph(
+        var checker = typecheck_mod.TypeChecker.initInGraphShared(
             std.testing.allocator,
             &graph.arena,
             module.source,
@@ -266,6 +275,8 @@ test "module graph: recursive imports share one arena and bind aliases" {
             &graph.scopes,
             module.scope,
             module.node,
+            module.source_id,
+            &graph.semantic_state,
         );
         defer checker.deinit();
         try checker.check();

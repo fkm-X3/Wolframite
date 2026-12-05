@@ -1,0 +1,18 @@
+import module_generic_ops as ops
+
+struct Token {
+    value: i32,
+}
+
+fn twice(value: i32) -> i32 {
+    return ops.identity(value) * 2
+}
+
+fn make_pair(first: i32, second: i32) -> ops.Pair[i32, i32] {
+    return ops.make_pair(first, second)
+}
+
+fn make_token(value: i32) -> Token {
+    let token = Token{ .value = value }
+    return ops.identity(token)
+}

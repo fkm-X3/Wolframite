@@ -1,0 +1,28 @@
+struct Pair[A, B] {
+    first: A,
+    second: B,
+}
+
+enum Choice[T] {
+    Some(T),
+    None,
+}
+
+fn identity[T](value: T) -> T {
+    return value
+}
+
+fn make_pair[A, B](first: A, second: B) -> Pair[A, B] {
+    return Pair{ .first = first, .second = second }
+}
+
+fn choose(value: i32) -> Choice[i32] {
+    return Some(value)
+}
+
+fn choice_value(choice: Choice[i32]) -> i32 {
+    return match choice {
+        Some(value) => value,
+        None => 0,
+    }
+}
