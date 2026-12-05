@@ -9,9 +9,9 @@
 //! there is no declaration a program can find and collide with, and no body to
 //! lower.
 //!
-//! Two kinds of entry live here. An **IO** entry (`print`) names a runtime
-//! symbol the lowerer calls directly. A **composition** entry (`id`, `pipe`,
-//! `compose`, `curry`, `uncurry`) has no runtime identity at all: it is a
+//! Two kinds of entry live here. A runtime entry (`print` and the string
+//! helpers) names a symbol the lowerer calls directly. A **composition** entry
+//! (`id`, `pipe`, `compose`, `curry`, `uncurry`) has no runtime identity at all: it is a
 //! source expansion over ordinary functions and closures (docs/semantics.md
 //! §9.2 R31), so the typechecker derives its result type from the operands and
 //! the lowerer expands it into direct calls and stack env records.
@@ -52,6 +52,7 @@ pub const ParamType = enum {
     bool,
     i64,
     u64,
+    i32,
     f64,
     void,
 };
@@ -100,6 +101,38 @@ pub const roster: []const PreludeFn = &.{
         .shape = null,
         .params = &.{.bool},
         .return_type = .void,
+    },
+    .{
+        .name = "string_len",
+        .kind = .io,
+        .symbol = "wfr_std_string_len",
+        .shape = null,
+        .params = &.{.string},
+        .return_type = .i64,
+    },
+    .{
+        .name = "string_concat",
+        .kind = .io,
+        .symbol = "wfr_std_string_concat",
+        .shape = null,
+        .params = &.{ .string, .string },
+        .return_type = .string,
+    },
+    .{
+        .name = "string_compare",
+        .kind = .io,
+        .symbol = "wfr_std_string_compare",
+        .shape = null,
+        .params = &.{ .string, .string },
+        .return_type = .i32,
+    },
+    .{
+        .name = "string_eq",
+        .kind = .io,
+        .symbol = "wfr_std_string_eq",
+        .shape = null,
+        .params = &.{ .string, .string },
+        .return_type = .bool,
     },
     .{
         .name = "id",
@@ -175,6 +208,21 @@ test "print is the roster's IO entry point" {
     try testing.expectEqual(@as(usize, 1), print.params.len);
     try testing.expectEqual(ParamType.string, print.params[0]);
     try testing.expect(print.returnsVoid());
+}
+
+test "string helpers are runtime entries with value results" {
+    const concat = lookup("string_concat").?;
+    try testing.expectEqual(Kind.io, concat.kind);
+    try testing.expectEqualStrings("wfr_std_string_concat", concat.symbol.?);
+    try testing.expectEqual(ParamType.string, concat.return_type);
+    try testing.expect(!concat.returnsVoid());
+
+    const compare = lookup("string_compare").?;
+    try testing.expectEqual(ParamType.i32, compare.return_type);
+    const eq = lookup("string_eq").?;
+    try testing.expectEqual(ParamType.bool, eq.return_type);
+    const len = lookup("string_len").?;
+    try testing.expectEqual(ParamType.i64, len.return_type);
 }
 
 test "the composition roster is the five ADR-0001 entries" {

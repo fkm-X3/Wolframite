@@ -552,7 +552,7 @@ pub const CodeGen = struct {
                     .mul => 0xaf, // imul rax, [rbp+b] (0x0F AF /r)
                     .and_op => 0x23, // and rax, [rbp+b]
                     .or_op => 0x0b, // or rax, [rbp+b]
-                    .xor_op => 0x31, // xor rax, [rbp+b]
+                    .xor_op => 0x33, // xor rax, [rbp+b]
                     else => unreachable,
                 };
                 const modrm = 0x85; // mod=10, reg=0(rax), r/m=101(rbp)
@@ -793,10 +793,9 @@ pub const CodeGen = struct {
                 try self.o8(0x8b);
                 try self.o8(0x85);
                 try self.emitI32(ptr);
-                // mov rax, [rax]
-                try self.o8(0x48);
-                try self.o8(0x8b);
-                try self.o8(0x00);
+                // Load the pointee at its actual integer width; other types
+                // retain the slot-sized representation.
+                try self.emitLoadMemory(inst.type_idx);
                 // mov [rbp + r], rax
                 try self.o8(0x48);
                 try self.o8(0x89);
@@ -816,12 +815,8 @@ pub const CodeGen = struct {
                 try self.o8(0x8b);
                 try self.o8(0x95);
                 try self.emitI32(val);
-                // mov [rax], rdx
-                try self.o8(0x48);
-                try self.o8(0x89);
-                try self.o8(0x10);
-                // DEBUG int3 after store
-
+                // Store the value at the width carried by the instruction.
+                try self.emitStoreMemory(inst.type_idx);
             },
             .ptr_add => {
                 const r = try self.valueOffsetOf(value_idx);
@@ -1152,6 +1147,104 @@ pub const CodeGen = struct {
         try self.o8(0x89);
         try self.o8(0x85);
         try self.emitI32(off);
+    }
+
+    /// Load `[rax]` into rax using the pointee's integer width and signedness.
+    /// Narrow integers live extended in SSA slots, while their memory form is
+    /// packed. Non-integer values keep the original eight-byte slot access.
+    fn emitLoadMemory(self: *@This(), type_idx: ir.TypeIdx) !void {
+        switch (self.module.getIrType(type_idx)) {
+            .int => |it| switch (it.bits) {
+                8 => {
+                    if (it.signed) {
+                        // movsx rax, byte ptr [rax]
+                        try self.o8(0x48);
+                        try self.o8(0x0f);
+                        try self.o8(0xbe);
+                    } else {
+                        // movzx eax, byte ptr [rax]
+                        try self.o8(0x0f);
+                        try self.o8(0xb6);
+                    }
+                    try self.o8(0x00);
+                },
+                16 => {
+                    if (it.signed) {
+                        // movsx rax, word ptr [rax]
+                        try self.o8(0x48);
+                        try self.o8(0x0f);
+                        try self.o8(0xbf);
+                    } else {
+                        // movzx eax, word ptr [rax]
+                        try self.o8(0x0f);
+                        try self.o8(0xb7);
+                    }
+                    try self.o8(0x00);
+                },
+                32 => {
+                    if (it.signed) {
+                        // movsxd rax, dword ptr [rax]
+                        try self.o8(0x48);
+                        try self.o8(0x63);
+                    } else {
+                        // mov eax, dword ptr [rax]
+                        try self.o8(0x8b);
+                    }
+                    try self.o8(0x00);
+                },
+                64 => {
+                    // mov rax, qword ptr [rax]
+                    try self.o8(0x48);
+                    try self.o8(0x8b);
+                    try self.o8(0x00);
+                },
+                else => return error.UnsupportedIntWidth,
+            },
+            else => {
+                // mov rax, [rax]
+                try self.o8(0x48);
+                try self.o8(0x8b);
+                try self.o8(0x00);
+            },
+        }
+    }
+
+    /// Store rdx to `[rax]` at the instruction's integer width. Non-integer
+    /// values retain the eight-byte slot representation.
+    fn emitStoreMemory(self: *@This(), type_idx: ir.TypeIdx) !void {
+        switch (self.module.getIrType(type_idx)) {
+            .int => |it| switch (it.bits) {
+                8 => {
+                    // mov byte ptr [rax], dl
+                    try self.o8(0x88);
+                    try self.o8(0x10);
+                },
+                16 => {
+                    // mov word ptr [rax], dx
+                    try self.o8(0x66);
+                    try self.o8(0x89);
+                    try self.o8(0x10);
+                },
+                32 => {
+                    // mov dword ptr [rax], edx
+                    try self.o8(0x89);
+                    try self.o8(0x10);
+                },
+                64 => {
+                    // mov qword ptr [rax], rdx
+                    try self.o8(0x48);
+                    try self.o8(0x89);
+                    try self.o8(0x10);
+                },
+                else => return error.UnsupportedIntWidth,
+            },
+            else => {
+                // mov [rax], rdx
+                try self.o8(0x48);
+                try self.o8(0x89);
+                try self.o8(0x10);
+            },
+        }
     }
 
     /// Store a C return value in the 64-bit slot representation used by the
@@ -1818,6 +1911,49 @@ test "object emission: trap emits int3" {
     defer cg.deinit();
     const input = try cg.emitObjectModule();
     try std.testing.expect(std.mem.indexOfScalar(u8, input.text, 0xcc) != null);
+}
+
+test "object emission: narrow integer memory access uses its actual width" {
+    var module = ir.Module.empty;
+    defer module.deinit(std.testing.allocator);
+    var builder = ir.Builder.init(std.testing.allocator, &module);
+    const u8_ty = try builder.addIntType(false, 8);
+    const i64_ty = try builder.addIntType(true, 64);
+    const ptr_ty = try builder.addPointerType(i64_ty);
+    const func = try builder.addFunction("byte_roundtrip", u8_ty, 0);
+    builder.setCurrentFunction(func);
+    const entry = try builder.appendBlock();
+    builder.setCurrentBlock(entry);
+    const storage = try builder.buildAllocaBytes(ptr_ty, 1);
+    const byte = try builder.buildIntConst(u8_ty, 0xab);
+    _ = try builder.buildStore(u8_ty, storage, byte);
+    _ = try builder.buildRet(try builder.buildLoad(u8_ty, storage));
+
+    var cg = CodeGen.init(std.testing.allocator, &module);
+    defer cg.deinit();
+    const input = try cg.emitObjectModule();
+    try std.testing.expect(std.mem.indexOf(u8, input.text, &.{ 0x88, 0x10 }) != null);
+    try std.testing.expect(std.mem.indexOf(u8, input.text, &.{ 0x0f, 0xb6, 0x00 }) != null);
+}
+
+test "object emission: xor reads its memory operand into the result register" {
+    var module = ir.Module.empty;
+    defer module.deinit(std.testing.allocator);
+    var builder = ir.Builder.init(std.testing.allocator, &module);
+    const i64_ty = try builder.addIntType(true, 64);
+    const func = try builder.addFunction("xor_values", i64_ty, 0);
+    builder.setCurrentFunction(func);
+    const entry = try builder.appendBlock();
+    builder.setCurrentBlock(entry);
+    const left = try builder.buildIntConst(i64_ty, 1);
+    const right = try builder.buildIntConst(i64_ty, 1);
+    _ = try builder.buildRet(try builder.buildXor(i64_ty, left, right));
+
+    var cg = CodeGen.init(std.testing.allocator, &module);
+    defer cg.deinit();
+    const input = try cg.emitObjectModule();
+    try std.testing.expect(std.mem.indexOf(u8, input.text, &.{ 0x48, 0x33, 0x85 }) != null);
+    try std.testing.expect(std.mem.indexOf(u8, input.text, &.{ 0x48, 0x31, 0x85 }) == null);
 }
 
 test "object emission: Windows large frames probe stack pages downward" {

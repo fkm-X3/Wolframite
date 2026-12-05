@@ -113,9 +113,9 @@ Linux receives the status directly through the exit syscall; Windows passes its 
 
 ## `print` and convenience entry points
 
-The prelude exposes `print(String)` and `assert(bool)`, but no generic allocation, free,
-read, write, or exit wrapper. `print` lowers to `wfr_std_print` and is routed through the
-same I/O contract as explicit callers:
+The prelude exposes `print(String)`, `assert(bool)`, and the string helpers below, but no
+generic allocation, free, read, write, or exit wrapper. `print` lowers to `wfr_std_print`
+and is routed through the same I/O contract as explicit callers:
 
 ```text
 print(s)
@@ -132,15 +132,24 @@ runtime also exports these convenience functions:
 | `wfr_std_write_string(String)` | Write a string without a newline through `wfr_std_write`. |
 | `wfr_std_write_bytes(ptr, len)` | Write bytes to stdout through `wfr_std_write`; return no status. |
 | `wfr_std_print_i64`, `wfr_std_print_u64`, `wfr_std_print_f64`, `wfr_std_print_hex` | Format into stack storage, then write the value and newline. |
-| `wfr_std_string_len(String)` | Return the string header's byte length as `i64`. |
-| `wfr_std_string_eq(String, String)` | Return `1` for equal bytes and `0` otherwise. |
+| `wfr_std_string_len(String)` | Return the slice descriptor's byte length as `i64`. |
+| `wfr_std_string_compare(String, String)` | Return `-1`, `0`, or `1` for lexicographic byte order. |
+| `wfr_std_string_eq(String, String)` | Return `1` for equal bytes and `0` otherwise; the prelude's `string_eq` normalizes this to `bool`. |
+| `wfr_std_string_concat(String, String)` | Allocate and return a new descriptor and copied byte range containing both inputs. |
 | `wfr_std_assert(bool)` | Write an assertion panic and exit with status `1` when false. |
 | `wfr_std_panic(String)` | Write `panic: ` and the message to stderr, then exit with status `1`. |
 | `wfr_std_flush()` | No-op; runtime writes are not buffered across calls. |
 
 `wfr_std_init_tls` is a Ferro/Linux startup implementation detail, not a general program
-API. `String` retains its 16-byte `[i64 len][data pointer]` header; runtime calls receive
-its address in the C ABI.
+API. `String` is exactly `[]u8`: a 16-byte `[data pointer][i64 len]` slice descriptor.
+Runtime string calls receive the descriptor's address in the C ABI. The length is
+authoritative and embedded NUL bytes are preserved.
+
+Concatenation allocates the descriptor and byte range as one runtime-owned allocation and
+returns the descriptor pointer. The copied bytes never alias either input. Size overflow
+or allocation failure writes a panic and exits with status `1`, since a safe slice cannot
+represent a null result. The runtime owns this storage; manual `free` is not exposed by the
+prelude.
 
 ## Building and verification
 

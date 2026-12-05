@@ -33,7 +33,6 @@ pub const SemType = union(enum) {
         param_types: []const TypeIdx,
         return_type: TypeIdx,
     },
-    string_type,
     struct_type: NodeIdx,
     /// An applied generic struct: `Pair[i32, f64]` denotes the struct
     /// declaration `decl` with type arguments `args` substituted for its

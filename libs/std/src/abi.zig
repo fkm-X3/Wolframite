@@ -9,11 +9,11 @@
 //! Wolframite `fn` lowered to an `extern_call` passes its arguments exactly
 //! like a C function, so the runtime sees ordinary values.
 
-/// A Wolframite `String` header. A `String` value in a program is a *pointer*
-/// to one of these 16-byte blocks:
+/// A Wolframite byte-slice descriptor. `String` is the source-level alias for
+/// `[]u8`; its value in a program is a *pointer* to one of these 16-byte blocks:
 ///
 /// ```text
-/// [ len: i64 ][ data: u8* ]
+/// [ data: u8* ][ len: i64 ]
 /// ```
 ///
 /// The block itself is stack allocated by the lowerer; `data` points at
@@ -21,18 +21,18 @@
 /// authoritative — `data` is *not* NUL-terminated as far as a program is
 /// concerned, so every entry point here writes exactly `len` bytes.
 pub const String = extern struct {
-    len: i64,
     data: [*]const u8,
+    len: i64,
 };
 
-/// Byte offsets inside `String`, mirrored from `compiler/codegen/string.zig`.
-pub const string_len_offset: u64 = 0;
-pub const string_data_offset: u64 = 8;
+/// Byte offsets inside the shared slice/String descriptor.
+pub const string_data_offset: u64 = 0;
+pub const string_len_offset: u64 = 8;
 pub const string_size: u32 = 16;
 
 /// Build a `String` header over `bytes` (borrowed, not copied).
 pub fn stringFrom(bytes: []const u8) String {
-    return .{ .len = @intCast(bytes.len), .data = bytes.ptr };
+    return .{ .data = bytes.ptr, .len = @intCast(bytes.len) };
 }
 
 /// The borrowed byte view of a `String`, as the runtime sees it.
@@ -62,10 +62,10 @@ pub fn dataAt(header: [*]const u8) [*]const u8 {
 const std = @import("std");
 const testing = std.testing;
 
-test "String header is 16 bytes: len at 0, data at 8" {
+test "slice descriptor is 16 bytes: data at 0, len at 8" {
     try testing.expectEqual(@as(usize, 16), @sizeOf(String));
-    try testing.expectEqual(@as(u64, 0), string_len_offset);
-    try testing.expectEqual(@as(u64, 8), string_data_offset);
+    try testing.expectEqual(@as(u64, 0), string_data_offset);
+    try testing.expectEqual(@as(u64, 8), string_len_offset);
 
     var buf: [32]u8 = undefined;
     const bytes = "Hello, world!";

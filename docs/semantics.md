@@ -494,7 +494,7 @@ Instance function names are compiler-internal and deterministic:
 |---|---|
 | `i8..i64`, `u8..u64`, `f32`, `f64` | the spelled name, e.g. `i32`, `f64` |
 | `bool` | `b` |
-| `String` | `str` |
+| `String` / `[]u8` | `sl_u8` |
 | `&T` / `&mut T` | `pt_<T>` / `pm_<T>` |
 | fn type | `fn_<ret>__<arg1>_<arg2>...` |
 | struct/enum instance | `<name>_<mangled args>` |
@@ -849,8 +849,8 @@ runtime-only fn writing `x` + newline to stdout:
   guard before element address arithmetic, rejecting negative indices as well, and executes
   `trap` on failure. `for value in slice` evaluates the descriptor once and visits exactly
   `len` elements in storage order. No slice load, store, iteration, or address-of may bypass
-  these checks. String subscripts use the same unsigned runtime guard and yield one byte as an
-  `i32` character.
+  these checks. String subscripts use the same unsigned runtime guard and yield one byte as
+  `u8`.
 - **R48b (slice range validation).** Range bounds must be integers; omitted bounds in `xs[..]`
   denote zero and the source length. Before constructing a view, lowering evaluates unsigned
   `start <= end` and `end <= source_len` guards and executes `trap` if either fails. These
@@ -908,9 +908,10 @@ runtime-only fn writing `x` + newline to stdout:
   rules as local borrows.
 - **R51d.** Globals lower to named initialized static data addressed by `global_addr`.
   Scalar slots are eight bytes wide, matching local aggregate slots; array and struct
-  element/field slots are laid out contiguously. A `String` global is the existing
-  `[length][data pointer]` record, with its pointer relocated to the module's interned
-  string bytes. Reads of scalar globals load from static storage; aggregate globals use
+  element/field slots are laid out contiguously, with packed elements for byte arrays.
+  A `String` global uses the shared `[data pointer][length]` slice descriptor, with its
+  pointer relocated to the module's interned string bytes. Reads of scalar globals load
+  from static storage; aggregate globals use
   their address as their value representation. Reads and writes through indices and fields
   use the same checked access paths as locals. A global mutable value persists across
   function calls in one execution.
@@ -1017,6 +1018,24 @@ runtime-only fn writing `x` + newline to stdout:
   It runs no Wolframite defers or region cleanup. Since extern declarations have no
   `noreturn` type, source code follows a call with `unreachable` where a value-returning
   control path would otherwise be required.
+- **R60 (String/char unification).** `String` is exactly the type `[]u8`, and `char` is
+  exactly `u8`; neither has a distinct semantic type or ABI. A slice descriptor contains
+  its data pointer at offset zero and its signed 64-bit length at offset eight. String
+  literals produce such a descriptor over interned global bytes, with the explicit length
+  authoritative even for embedded NUL bytes. Byte arrays and slices use packed byte
+  elements, and native and simulated integer loads/stores honor their memory width and
+  signedness before extending values into ordinary SSA slots. String indexing, mutation,
+  slicing, and iteration therefore use R48's ordinary slice behavior and produce `u8`.
+- **R60a (string operations and helpers).** `a + b` on two byte slices calls
+  `wfr_std_string_concat`, which allocates a new runtime-owned descriptor and copies both
+  byte ranges into new storage; overflow or allocation failure terminates rather than
+  producing a null slice. The six comparison operators call `wfr_std_string_compare` and
+  test its `-1`/`0`/`1` lexicographic result, so descriptor addresses and capacities are
+  irrelevant. `.len` remains a direct read-only slice field. The prelude additionally
+  exposes `string_len(String) -> i64`, `string_concat(String, String) -> String`,
+  `string_compare(String, String) -> i32`, and `string_eq(String, String) -> bool`, backed
+  by their corresponding runtime symbols. The runtime's C predicate result is `i32`; the
+  prelude equality helper normalizes it to `bool`.
 
 ## 11. Conformance checklist
 
@@ -1033,6 +1052,7 @@ Each `docs/syntax.md` surface construct and its binding rule:
 | first-class fn values (call-through-ptr) | R3, R6, R14, R16 |
 | `extern fn` declarations, direct C calls, and extern return values | R17, R55b, R58–R58b |
 | `wfr_std` allocation, memory, portable standard I/O, and exit | R59–R59c |
+| `String` as `[]u8`, `char` as `u8`, string operations and helpers | R60–R60a |
 | `compose`/`curry`/`id`/`pipe` zero-cost | R31 |
 | `\|>` pipe + hole | R30 |
 | `print` IO prelude | R39 |

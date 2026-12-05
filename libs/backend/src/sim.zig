@@ -168,6 +168,70 @@ pub const Simulator = struct {
         self.defined.items[idx] = true;
     }
 
+    fn readSlotOrZero(self: *Simulator, slot_index: u32) !i64 {
+        return self.readSlot(slot_index) catch |err| switch (err) {
+            error.UninitializedSlot => 0,
+            else => return err,
+        };
+    }
+
+    /// Read a little-endian integer from the simulator's byte-addressed view
+    /// of its eight-byte storage slots. Unaligned accesses may span two slots.
+    fn readMemory(self: *Simulator, address: i64, type_idx: ir.TypeIdx) !i64 {
+        const byte_address: u64 = @bitCast(address);
+        const int_type = switch (self.module.getIrType(type_idx)) {
+            .int => |it| it,
+            else => {
+                const base_index: u32 = @intCast(byte_address / 8);
+                return self.readSlot(base_index);
+            },
+        };
+        const width = int_type.bits / 8;
+        var raw: u64 = 0;
+        for (0..width) |byte_index| {
+            const current = byte_address + byte_index;
+            const slot_index: u32 = @intCast(current / 8);
+            const source_shift: u6 = @intCast((current % 8) * 8);
+            const word: u64 = @bitCast(try self.readSlot(slot_index));
+            const byte: u8 = @truncate(word >> source_shift);
+            const result_shift: u6 = @intCast(byte_index * 8);
+            raw |= @as(u64, byte) << result_shift;
+        }
+        if (int_type.bits == 64) return @bitCast(raw);
+
+        const mask = (@as(u64, 1) << @as(u6, @intCast(int_type.bits))) - 1;
+        raw &= mask;
+        if (int_type.signed and raw & (@as(u64, 1) << @as(u6, @intCast(int_type.bits - 1))) != 0) {
+            raw |= ~mask;
+        }
+        return @bitCast(raw);
+    }
+
+    /// Write the low bytes of an integer into simulator memory, preserving
+    /// neighboring bytes when an access covers only part of a storage slot.
+    fn writeMemory(self: *Simulator, address: i64, type_idx: ir.TypeIdx, value: i64) !void {
+        const byte_address: u64 = @bitCast(address);
+        const int_type = switch (self.module.getIrType(type_idx)) {
+            .int => |it| it,
+            else => {
+                const base_index: u32 = @intCast(byte_address / 8);
+                return self.writeSlot(base_index, value);
+            },
+        };
+        const width = int_type.bits / 8;
+        const source: u64 = @bitCast(value);
+        for (0..width) |byte_index| {
+            const current = byte_address + byte_index;
+            const slot_index: u32 = @intCast(current / 8);
+            const shift: u6 = @intCast((current % 8) * 8);
+            const old_word: u64 = @bitCast(try self.readSlotOrZero(slot_index));
+            const byte: u8 = @truncate(source >> @as(u6, @intCast(byte_index * 8)));
+            const byte_mask = @as(u64, 0xff) << shift;
+            const new_word = (old_word & ~byte_mask) | (@as(u64, byte) << shift);
+            try self.writeSlot(slot_index, @bitCast(new_word));
+        }
+    }
+
     // ============================================================================
     // Execution
     // ============================================================================
@@ -443,16 +507,14 @@ pub const Simulator = struct {
             },
             .load => {
                 const ptr = try self.readSlot(ops[0]);
-                const base_index: u32 = @intCast(@as(u64, @bitCast(ptr)) / 8);
-                const loaded = try self.readSlot(base_index);
+                const loaded = try self.readMemory(ptr, inst.type_idx);
                 try self.writeSlot(result_slot, loaded);
                 self.traceInst("load", result_slot, loaded);
             },
             .store => {
                 const ptr = try self.readSlot(ops[0]);
                 const val = try self.readSlot(ops[1]);
-                const base_index: u32 = @intCast(@as(u64, @bitCast(ptr)) / 8);
-                try self.writeSlot(base_index, val);
+                try self.writeMemory(ptr, inst.type_idx, val);
                 self.traceInst("store", ops[1], val);
             },
             .ptr_add => {
@@ -705,7 +767,9 @@ pub const PcAction = enum { advance, set };
 fn signExtendBits(raw_u: u64, bits: u16) i64 {
     if (bits == 0 or bits >= 64) return @bitCast(raw_u);
     const shift: u6 = @intCast(64 - bits);
-    const widened: u64 = @bitCast(@as(i64, @bitCast(raw_u << shift)) >> shift);
+    const mask = (@as(u64, 1) << @as(u6, @intCast(bits))) - 1;
+    const low = raw_u & mask;
+    const widened: u64 = @bitCast(@as(i64, @bitCast(low << shift)) >> shift);
     return @bitCast(widened);
 }
 
@@ -1103,6 +1167,50 @@ test "sim evaluates inttoptr and ptrtoint as identity" {
     defer sim.deinit();
     try sim.run();
     try std.testing.expectEqual(@as(i64, 0xDEAD_BEEF), sim.retval);
+}
+
+test "sim reads and writes packed and unaligned integers" {
+    var module = ir.Module.empty;
+    defer module.deinit(std.testing.allocator);
+    var builder = ir.Builder.init(std.testing.allocator, &module);
+    const i64_ty = try builder.addIntType(true, 64);
+    const i8_ty = try builder.addIntType(true, 8);
+    const u8_ty = try builder.addIntType(false, 8);
+    const u16_ty = try builder.addIntType(false, 16);
+    const ptr_ty = try builder.addPointerType(i64_ty);
+
+    const func = try builder.addFunction("packed_memory", i64_ty, 0);
+    builder.setCurrentFunction(func);
+    const entry = try builder.appendBlock();
+    builder.setCurrentBlock(entry);
+    // Reserve simulator memory beyond the SSA slots used by this function.
+    _ = try builder.buildAllocaBytes(ptr_ty, 512);
+    const bytes = try builder.buildAllocaBytes(ptr_ty, 2);
+    const minus_two = try builder.buildIntConst(i8_ty, -2);
+    _ = try builder.buildStore(i8_ty, bytes, minus_two);
+    const one = try builder.buildIntConst(i64_ty, 1);
+    const second = try builder.buildPtrAdd(ptr_ty, bytes, one);
+    const two_hundred = try builder.buildIntConst(u8_ty, 200);
+    _ = try builder.buildStore(u8_ty, second, two_hundred);
+
+    const wide = try builder.buildAllocaBytes(ptr_ty, 4);
+    const unaligned = try builder.buildPtrAdd(ptr_ty, wide, one);
+    const wide_value = try builder.buildIntConst(u16_ty, 0xabcd);
+    _ = try builder.buildStore(u16_ty, unaligned, wide_value);
+
+    const signed_byte = try builder.buildLoad(i8_ty, bytes);
+    const unsigned_byte = try builder.buildLoad(u8_ty, second);
+    const wide_result = try builder.buildLoad(u16_ty, unaligned);
+    const signed_wide = try builder.buildSext(i64_ty, signed_byte);
+    const unsigned_wide = try builder.buildZext(i64_ty, unsigned_byte);
+    const wide_extended = try builder.buildZext(i64_ty, wide_result);
+    const sum = try builder.buildAdd(i64_ty, signed_wide, unsigned_wide);
+    _ = try builder.buildRet(try builder.buildAdd(i64_ty, sum, wide_extended));
+
+    var sim = try Simulator.init(std.testing.allocator, &module, @backingInt(func));
+    defer sim.deinit();
+    try sim.run();
+    try std.testing.expectEqual(@as(i64, 198 + 0xabcd), sim.retval);
 }
 
 test "sim executes a 64-byte hidden-slot return" {

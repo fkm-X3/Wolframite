@@ -5,9 +5,8 @@
 //! alloca/field-offset lowering for aggregates.
 //!
 //! Value convention: every W value occupies one 8-byte slot (matching the
-//! backend's slot-based codegen). A `String` value is a pointer to a
-//! 16-byte `[len][ptr]` block (see `string.zig`); a slice is a pointer to a
-//! 16-byte `[ptr][len]` block; a struct value is a pointer to its stack-
+//! backend's slot-based codegen). A slice, including `String` as `[]u8`, is a
+//! pointer to a 16-byte `[ptr][len]` block; a struct value is a pointer to its stack-
 //! allocated block; an enum value is a pointer to its tag-plus-payload block.
 //!
 //! Known simplifications:
@@ -515,16 +514,16 @@ pub const Lowerer = struct {
                 try self.appendGlobalWord(bytes, @bitCast(value.float));
                 return true;
             },
-            .string_type => {
+            .slice => {
                 const value = self.checker.constantValue(node_idx);
                 if (value != .string) return false;
-                try self.appendGlobalWord(bytes, @intCast(value.string.len));
                 const data_global = try self.strings.globalFor(value.string);
                 try relocations.append(self.gpa, .{
                     .offset = @intCast(bytes.items.len),
                     .global = data_global,
                 });
                 try self.appendGlobalWord(bytes, 0);
+                try self.appendGlobalWord(bytes, @intCast(value.string.len));
                 return true;
             },
             .array => |array| {
@@ -533,7 +532,14 @@ pub const Lowerer = struct {
                 const expected_len = array.size orelse return false;
                 if (node.array_literal.indices.len != expected_len) return false;
                 for (node.array_literal.indices) |element| {
-                    if (!try self.appendGlobalValue(element, array.elem, bytes, relocations)) return false;
+                    const elem_sem = self.type_pool.get(array.elem);
+                    if (elem_sem == .int and elem_sem.int.bits == 8) {
+                        const value = self.checker.constantValue(element);
+                        if (value != .int) return false;
+                        try bytes.append(self.gpa, @truncate(@as(u64, @bitCast(value.int))));
+                    } else if (!try self.appendGlobalValue(element, array.elem, bytes, relocations)) {
+                        return false;
+                    }
                 }
                 return true;
             },
@@ -716,11 +722,12 @@ pub const Lowerer = struct {
 
     fn buildStringLiteral(self: *Lowerer, bytes: []const u8) !api.Value {
         const global = try self.strings.globalFor(bytes);
-        const repr = try self.ctx.buildAllocaBytes(self.ptr_ty, string_mod.total_size);
-        _ = try self.ctx.buildStore(self.i64_ty, repr, try self.ctx.buildIntConst(self.i64_ty, @intCast(bytes.len)));
+        const repr = try self.ctx.buildAllocaBytes(self.ptr_ty, slice_size);
         const data = try self.ctx.buildGlobalAddr(self.ptr_ty, global);
-        const data_addr = try self.ctx.buildPtrAdd(self.ptr_ty, repr, try self.ctx.buildIntConst(self.i64_ty, @intCast(string_mod.data_offset)));
+        const data_addr = try self.ctx.buildPtrAdd(self.ptr_ty, repr, try self.ctx.buildIntConst(self.i64_ty, @intCast(slice_data_offset)));
         _ = try self.ctx.buildStore(self.ptr_ty, data_addr, data);
+        const len_addr = try self.ctx.buildPtrAdd(self.ptr_ty, repr, try self.ctx.buildIntConst(self.i64_ty, @intCast(slice_len_offset)));
+        _ = try self.ctx.buildStore(self.i64_ty, len_addr, try self.ctx.buildIntConst(self.i64_ty, @intCast(bytes.len)));
         return repr;
     }
 
@@ -1134,7 +1141,7 @@ pub const Lowerer = struct {
     /// than a scalar loaded into one SSA slot.
     fn isAggregateValue(self: *Lowerer, ty: TypeIdx) bool {
         return switch (self.type_pool.get(ty)) {
-            .struct_type, .applied_struct, .enum_type, .applied_enum, .string_type, .function, .array, .slice => true,
+            .struct_type, .applied_struct, .enum_type, .applied_enum, .function, .array, .slice => true,
             else => false,
         };
     }
@@ -1144,10 +1151,13 @@ pub const Lowerer = struct {
         return switch (self.type_pool.get(ty)) {
             .struct_type => |decl_node| @as(u64, @intCast(structSize(self.arena, decl_node))),
             .applied_struct => |a| @as(u64, @intCast(structSize(self.arena, a.decl))),
-            .string_type, .slice => 16,
+            .slice => 16,
             .function => api.fn_value_size,
             .enum_type, .applied_enum => 16,
             .array => |a| (a.size orelse 0) * self.aggregateByteSize(a.elem),
+            // Byte arrays and slices use packed storage so String literals,
+            // array views, and runtime byte operations share one layout.
+            .int => |i| if (i.bits == 8) 1 else 8,
             else => 8,
         };
     }
@@ -1207,7 +1217,7 @@ pub const Lowerer = struct {
             // An applied struct has the layout of its declaration (R20c).
             .applied_struct => |a| structSize(self.arena, a.decl),
             .enum_type, .applied_enum => 16,
-            .string_type, .slice => 16,
+            .slice => 16,
             .function => api.fn_value_size,
             .array => @max(8, @as(u32, @intCast(self.aggregateByteSize(ty)))),
             .applied_fn => |a| blk: {
@@ -1542,13 +1552,6 @@ pub const Lowerer = struct {
         var sem = self.type_pool.get(self.exprType(fe.iterable));
         if (sem == .pointer) sem = self.type_pool.get(sem.pointer.elem);
         switch (sem) {
-            .string_type => {
-                const len_addr = try self.ctx.buildPtrAdd(self.ptr_ty, iterable, try self.ctx.buildIntConst(self.i64_ty, @intCast(string_mod.len_offset)));
-                const len = try self.ctx.buildLoad(self.i64_ty, len_addr);
-                const data_addr = try self.ctx.buildPtrAdd(self.ptr_ty, iterable, try self.ctx.buildIntConst(self.i64_ty, @intCast(string_mod.data_offset)));
-                const data = try self.ctx.buildLoad(self.ptr_ty, data_addr);
-                try self.lowerForEachSequence(fe, data, len, self.checker.i32_ty, 1);
-            },
             .array => |a| {
                 const len = try self.ctx.buildIntConst(self.i64_ty, @intCast(a.size orelse 0));
                 try self.lowerForEachSequence(fe, iterable, len, a.elem, self.aggregateByteSize(a.elem));
@@ -1647,15 +1650,6 @@ pub const Lowerer = struct {
         var sem = self.type_pool.get(self.exprType(ia.object));
         if (sem == .pointer) sem = self.type_pool.get(sem.pointer.elem);
         switch (sem) {
-            .string_type => {
-                const len_addr = try self.ctx.buildPtrAdd(self.ptr_ty, obj, try self.ctx.buildIntConst(self.i64_ty, @intCast(string_mod.len_offset)));
-                const len = try self.ctx.buildLoad(self.i64_ty, len_addr);
-                const in_bounds = try self.ctx.buildIcmp(.icmp_ult, self.bool_ty, index, len);
-                try self.emitTrapUnless(in_bounds);
-                const data_addr = try self.ctx.buildPtrAdd(self.ptr_ty, obj, try self.ctx.buildIntConst(self.i64_ty, @intCast(string_mod.data_offset)));
-                const data = try self.ctx.buildLoad(self.ptr_ty, data_addr);
-                return try self.ctx.buildPtrAdd(self.ptr_ty, data, index);
-            },
             .array => |a| {
                 const len = a.size orelse {
                     self.codegenError(node_idx, "cannot index an array with unknown length", .{});
@@ -2365,21 +2359,14 @@ pub const Lowerer = struct {
         const bytes = try string_mod.unescape(self.gpa, body);
         defer self.gpa.free(bytes);
         const value: i64 = if (bytes.len > 0) bytes[0] else 0;
-        return self.ctx.buildIntConst(self.i32_ty, value);
+        return self.ctx.buildIntConst(self.u8_ty, value);
     }
 
     fn lowerString(self: *Lowerer, ref: StringRef) !api.Value {
         const raw = ref.slice(self.source);
         const bytes = try string_mod.unescape(self.gpa, raw[1 .. raw.len - 1]);
         defer self.gpa.free(bytes);
-        const global = try self.strings.globalFor(bytes);
-
-        const repr = try self.ctx.buildAllocaBytes(self.ptr_ty, string_mod.total_size);
-        _ = try self.ctx.buildStore(self.i64_ty, repr, try self.ctx.buildIntConst(self.i64_ty, @intCast(bytes.len)));
-        const data = try self.ctx.buildGlobalAddr(self.ptr_ty, global);
-        const data_addr = try self.ctx.buildPtrAdd(self.ptr_ty, repr, try self.ctx.buildIntConst(self.i64_ty, @intCast(string_mod.data_offset)));
-        _ = try self.ctx.buildStore(self.i64_ty, data_addr, data);
-        return repr;
+        return self.buildStringLiteral(bytes);
     }
 
     fn lowerIdentifier(self: *Lowerer, node_idx: NodeIdx, id: StringRef) !api.Value {
@@ -2425,6 +2412,9 @@ pub const Lowerer = struct {
         if (sem == .pointer and (b.op == .add or b.op == .sub)) {
             return self.lowerPointerArithmetic(b.op, sem.pointer.elem, lhs, rhs);
         }
+        if (self.checker.isStringType(left_ty)) {
+            return self.lowerStringBinary(node_idx, b.op, lhs, rhs);
+        }
 
         return switch (b.op) {
             .add => if (is_float) self.ctx.buildFAdd(ir_ty, lhs, rhs) else self.ctx.buildAdd(ir_ty, lhs, rhs),
@@ -2449,6 +2439,30 @@ pub const Lowerer = struct {
             },
             .assign, .add_assign, .sub_assign, .mul_assign, .div_assign => unreachable,
         };
+    }
+
+    /// Byte-slice concatenation produces a runtime-owned descriptor and data
+    /// allocation. Ordering and equality compare contents lexicographically,
+    /// never the addresses of the two descriptors.
+    fn lowerStringBinary(self: *Lowerer, node_idx: NodeIdx, op: BinaryOp, lhs: api.Value, rhs: api.Value) !api.Value {
+        if (op == .add) {
+            return self.ctx.buildExternCall("wfr_std_string_concat", self.ptr_ty, &.{ lhs, rhs });
+        }
+        const condition: api.Opcode = switch (op) {
+            .eq => .icmp_eq,
+            .ne => .icmp_ne,
+            .lt => .icmp_slt,
+            .gt => .icmp_sgt,
+            .le => .icmp_sle,
+            .ge => .icmp_sge,
+            else => {
+                self.codegenError(node_idx, "operator is not defined for String operands", .{});
+                return self.ctx.buildIntConst(self.i64_ty, 0);
+            },
+        };
+        const order = try self.ctx.buildExternCall("wfr_std_string_compare", self.i32_ty, &.{ lhs, rhs });
+        const zero = try self.ctx.buildIntConst(self.i32_ty, 0);
+        return self.ctx.buildIcmp(condition, self.bool_ty, order, zero);
     }
 
     /// Pointer offsets are measured in elements, while Tungsten `ptr_add`
@@ -2499,6 +2513,7 @@ pub const Lowerer = struct {
         self.setBlock(rhs_block);
         const rhs = try self.lowerExpr(b.right);
         const has_rhs = !self.block_terminated;
+        const rhs_pred = self.current_block;
         if (has_rhs) _ = try self.ctx.buildBr(merge);
 
         self.setBlock(false_block);
@@ -2508,7 +2523,7 @@ pub const Lowerer = struct {
         self.setBlock(merge);
         var incoming = std.ArrayList(api.PhiIncoming).empty;
         defer incoming.deinit(self.gpa);
-        if (has_rhs) try incoming.append(self.gpa, .{ .value = rhs, .block = rhs_block });
+        if (has_rhs) try incoming.append(self.gpa, .{ .value = rhs, .block = rhs_pred });
         try incoming.append(self.gpa, .{ .value = zero, .block = false_block });
         return self.ctx.buildPhi(self.bool_ty, incoming.items);
     }
@@ -2527,14 +2542,26 @@ pub const Lowerer = struct {
         self.setBlock(rhs_block);
         const rhs = try self.lowerExpr(b.right);
         const has_rhs = !self.block_terminated;
+        const rhs_pred = self.current_block;
         if (has_rhs) _ = try self.ctx.buildBr(merge);
 
         self.setBlock(merge);
         var incoming = std.ArrayList(api.PhiIncoming).empty;
         defer incoming.deinit(self.gpa);
         try incoming.append(self.gpa, .{ .value = one, .block = true_block });
-        if (has_rhs) try incoming.append(self.gpa, .{ .value = rhs, .block = rhs_block });
+        if (has_rhs) try incoming.append(self.gpa, .{ .value = rhs, .block = rhs_pred });
         return self.ctx.buildPhi(self.bool_ty, incoming.items);
+    }
+
+    /// Packed array/slice elements and dereferenced byte pointers need a
+    /// narrow memory access. Ordinary locals still use full-slot stores so
+    /// signed narrow locals retain their canonical extended representation.
+    fn isPackedLvalue(self: *Lowerer, node_idx: NodeIdx, ty: TypeIdx) bool {
+        if (self.aggregateByteSize(ty) >= 8) return false;
+        return switch (self.constantSyntaxNode(node_idx).*) {
+            .index_access, .deref => true,
+            else => false,
+        };
     }
 
     fn lowerAssign(self: *Lowerer, node_idx: NodeIdx, b: anytype) !api.Value {
@@ -2549,13 +2576,16 @@ pub const Lowerer = struct {
             if (self.isAggregateValue(left_ty)) {
                 try self.copyAggregate(addr, rhs, left_ty);
             } else {
-                _ = try self.ctx.buildStore(self.i64_ty, addr, rhs);
+                const store_ty = if (self.isPackedLvalue(b.left, left_ty)) self.irTypeFor(left_ty) else self.i64_ty;
+                _ = try self.ctx.buildStore(store_ty, addr, rhs);
             }
             return rhs;
         }
 
-        const cur = try self.ctx.buildLoad(self.i64_ty, addr);
-        const sem = self.type_pool.get(self.checker.nodeType(b.left));
+        const left_ty = self.checker.nodeType(b.left);
+        const access_ty = if (self.isPackedLvalue(b.left, left_ty)) self.irTypeFor(left_ty) else self.i64_ty;
+        const cur = try self.ctx.buildLoad(access_ty, addr);
+        const sem = self.type_pool.get(left_ty);
         const ir_ty = self.irTypeForSem(sem);
         const is_float = sem == .float;
         const result = switch (b.op) {
@@ -2565,7 +2595,7 @@ pub const Lowerer = struct {
             .div_assign => if (is_float) try self.ctx.buildFDiv(ir_ty, cur, rhs) else if (sem.int.signed) try self.ctx.buildSDiv(ir_ty, cur, rhs) else try self.ctx.buildUDiv(ir_ty, cur, rhs),
             else => unreachable,
         };
-        _ = try self.ctx.buildStore(self.i64_ty, addr, result);
+        _ = try self.ctx.buildStore(access_ty, addr, result);
         return result;
     }
 
@@ -2871,13 +2901,13 @@ pub const Lowerer = struct {
 
     /// Lower a prelude call.
     ///
-    /// An IO entry (`print`) names a runtime symbol, so the call becomes a
-    /// named symbol in the object file and the linker resolves it against
-    /// `libs/std`. Arguments are already IR values in the platform ABI, so a
-    /// `String` argument arrives as the pointer `lowerString` built — exactly
-    /// what the runtime's `*const String` parameter expects, with no
-    /// marshalling in between. Extern C calls keep the plain C ABI: no
-    /// hidden env parameter (R17).
+    /// A runtime entry names a symbol in the object file and the linker
+    /// resolves it against `libs/std`. Slice arguments arrive as pointers to
+    /// their two-word descriptors, exactly what the runtime's `*const String`
+    /// parameters expect. Concatenation returns a pointer to runtime-owned
+    /// descriptor storage, while scalar helpers use their declared result
+    /// types. Extern C calls keep the plain C ABI: no hidden env parameter
+    /// (R17).
     ///
     /// A composition entry has no runtime identity (R31c): it is a source
     /// expansion over ordinary functions, so the lowerer materializes it as
@@ -2926,7 +2956,12 @@ pub const Lowerer = struct {
                 }
                 var vals = try self.lowerArgs(args, piped, hole);
                 defer vals.deinit(self.gpa);
-                return self.ctx.buildExternCall(entry.symbol.?, self.void_ty, vals.items);
+                if (std.mem.eql(u8, entry.name, "string_eq")) {
+                    const equal = try self.ctx.buildExternCall(entry.symbol.?, self.i32_ty, vals.items);
+                    const zero = try self.ctx.buildIntConst(self.i32_ty, 0);
+                    return self.ctx.buildIcmp(.icmp_ne, self.bool_ty, equal, zero);
+                }
+                return self.ctx.buildExternCall(entry.symbol.?, self.irTypeFor(self.exprType(node_idx)), vals.items);
             },
             .composition => {
                 const shape = entry.shape.?;
@@ -3820,7 +3855,8 @@ pub const Lowerer = struct {
             if (self.isAggregateValue(elem_ty)) {
                 try self.copyAggregate(addr, value, elem_ty);
             } else {
-                _ = try self.ctx.buildStore(self.i64_ty, addr, value);
+                const store_ty = if (elem_size < 8) self.irTypeFor(elem_ty) else self.i64_ty;
+                _ = try self.ctx.buildStore(store_ty, addr, value);
             }
         }
         return base;
@@ -3888,7 +3924,6 @@ pub const Lowerer = struct {
             if (len_sem == .pointer) len_sem = self.type_pool.get(len_sem.pointer.elem);
             const offset: ?u64 = switch (len_sem) {
                 .slice => slice_len_offset,
-                .string_type => string_mod.len_offset,
                 else => null,
             };
             if (offset) |off| {
@@ -4130,17 +4165,7 @@ pub const Lowerer = struct {
             .bool => |v| self.ctx.buildIntConst(self.bool_ty, if (v) 1 else 0),
             .int => |v| self.ctx.buildIntConst(self.i64_ty, v),
             .float => |v| self.ctx.buildFloatConst(self.f64_ty, v),
-            .string => |s| blk: {
-                const bytes = try self.gpa.dupe(u8, s);
-                defer self.gpa.free(bytes);
-                const global = try self.strings.globalFor(bytes);
-                const repr = try self.ctx.buildAllocaBytes(self.ptr_ty, string_mod.total_size);
-                _ = try self.ctx.buildStore(self.i64_ty, repr, try self.ctx.buildIntConst(self.i64_ty, @intCast(bytes.len)));
-                const data = try self.ctx.buildGlobalAddr(self.ptr_ty, global);
-                const data_addr = try self.ctx.buildPtrAdd(self.ptr_ty, repr, try self.ctx.buildIntConst(self.i64_ty, @intCast(string_mod.data_offset)));
-                _ = try self.ctx.buildStore(self.i64_ty, data_addr, data);
-                break :blk repr;
-            },
+            .string => |s| self.buildStringLiteral(s),
             .type_value => self.ctx.buildIntConst(self.i64_ty, 0),
         };
     }
@@ -4648,6 +4673,24 @@ test "lower: short-circuit and with phi" {
     try std.testing.expect(std.mem.indexOf(u8, text, "cond_br") != null);
 }
 
+test "lower: short-circuit checked indexing has verified phi predecessors" {
+    var res = try checkLower(std.testing.allocator,
+        \\fn main() -> bool {
+        \\    let text = "abc"
+        \\    return text.len == 3 && text[1] == 'b' || text.len != 3 || text[0] == 'a'
+        \\}
+    );
+    defer res.deinit();
+
+    const verify_ir = @import("Tungsten").verify_ir;
+    var verifier = verify_ir.init(std.testing.allocator, &res.ctx.module);
+    defer verify_ir.deinit(&verifier);
+    _ = try verify_ir.verifyAll(&verifier);
+    for (verifier.reports.items) |report| {
+        try std.testing.expect(std.mem.indexOf(u8, report.message, "not a predecessor") == null);
+    }
+}
+
 test "lower: struct init and field access" {
     var res = try checkLower(std.testing.allocator,
         \\struct Vec2 {
@@ -5073,7 +5116,7 @@ test "lower: address-of uses field index deref and pointer storage" {
         \\    let same = &x
         \\    let text = "a"
         \\    let ch = &text[0]
-        \\    return field.* + same.* + ch.*
+        \\    return field.* + same.* + ch.* as i32
         \\}
     );
     defer res.deinit();
@@ -5180,6 +5223,49 @@ test "lower: string literal pool" {
     const text = res.text(&buf);
     try std.testing.expect(std.mem.indexOf(u8, text, "global @str_0 = string \"hi\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "alloca 16") != null);
+}
+
+test "lower: string operators and helpers call the runtime" {
+    var res = try checkLower(std.testing.allocator,
+        \\fn concatenate() -> String {
+        \\    return "Hello, " + "world!"
+        \\}
+        \\fn compare() -> bool {
+        \\    return "abc" < "abd"
+        \\}
+        \\fn helpers() -> bool {
+        \\    let text = string_concat("a", "b")
+        \\    return string_len(text) == 2 && string_compare(text, "ab") == 0 && string_eq(text, "ab")
+        \\}
+    );
+    defer res.deinit();
+
+    var buf: [32768]u8 = undefined;
+    const text = res.text(&buf);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "extern_call wfr_std_string_concat("));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "extern_call wfr_std_string_compare("));
+    try std.testing.expect(std.mem.indexOf(u8, text, "extern_call wfr_std_string_len(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "extern_call wfr_std_string_eq(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "icmp slt") != null);
+}
+
+test "lower: char and String use their byte and slice representations" {
+    var res = try checkLower(std.testing.allocator,
+        \\fn first(text: []u8) -> char {
+        \\    return text[0]
+        \\}
+        \\fn main() -> u8 {
+        \\    let text: String = "abc"
+        \\    return first(text)
+        \\}
+    );
+    defer res.deinit();
+
+    var buf: [16384]u8 = undefined;
+    const text = res.text(&buf);
+    try std.testing.expect(std.mem.indexOf(u8, text, "alloca 16") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "global_addr @str_0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "icmp ult") != null);
 }
 
 test "lower: module constants and mutable globals use static data" {
@@ -5308,9 +5394,10 @@ test "lower: an enum cast loads the tag word from the aggregate" {
     try std.testing.expect(std.mem.indexOf(u8, text, "trunc %") != null);
 }
 
-test "lower: string global keeps its length and points at interned bytes" {
+test "lower: string global uses slice layout and points at interned bytes" {
     var res = try checkLower(std.testing.allocator,
         \\let greeting = "hi"
+        \\let letters = ['h', 'i']
         \\fn main() -> i32 {
         \\    print(greeting)
         \\    return 0
@@ -5320,7 +5407,8 @@ test "lower: string global keeps its length and points at interned bytes" {
 
     var buf: [16384]u8 = undefined;
     const text = res.text(&buf);
-    try std.testing.expect(std.mem.indexOf(u8, text, "global @greeting = const data [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] reloc [8:@str_0]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "global @greeting = const data [0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0] reloc [0:@str_0]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "global @letters = const data [104, 105]") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "global_addr @greeting") != null);
 }
 
@@ -5490,8 +5578,8 @@ test "lower: wildcard prevents dense table switch lowering" {
 
 test "lower: for...in iterates string bytes" {
     var res = try checkLower(std.testing.allocator,
-        \\fn main() -> i32 {
-        \\    mut s: i32 = 0
+        \\fn main() -> u8 {
+        \\    mut s: u8 = 0
         \\    for c in "ab" {
         \\        s = s + c
         \\    }
@@ -5568,7 +5656,7 @@ test "lower: slice views check indices and ranges and iterate by element" {
 
 test "lower: string index access loads a byte" {
     var res = try checkLower(std.testing.allocator,
-        \\fn main() -> i32 {
+        \\fn main() -> u8 {
         \\    return "ab"[1]
         \\}
     );

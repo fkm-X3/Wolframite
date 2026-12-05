@@ -1,0 +1,61 @@
+let global_letters = ['g', 'o']
+
+fn byte_sum(text: String) -> u32 {
+    mut total: u32 = 0
+    for byte in text {
+        total += byte as u32
+    }
+    return total
+}
+
+fn main() -> i32 {
+    let text: []u8 = "hello"
+    let second: char = text[1]
+    if text.len != 5 || second != 'e' {
+        return 1
+    }
+    if text[0] != 'h' || text[4] != 'o' {
+        return 2
+    }
+
+    if !("abc" == "abc") || "abc" != "abc" || "abc" >= "abd" {
+        return 3
+    }
+    if !("abc" < "abd") || !("abd" > "abc") {
+        return 4
+    }
+
+    let combined = "Hello, " + "world!"
+    if combined.len != 13 || combined != "Hello, world!" {
+        return 5
+    }
+    if string_len(combined) != 13 || string_compare("abc", "abd") >= 0 {
+        return 6
+    }
+    if !string_eq(combined, "Hello, world!") {
+        return 7
+    }
+
+    let helper = string_concat("con", "cat")
+    if helper != "concat" {
+        return 8
+    }
+    if byte_sum("ABC") != 198 {
+        return 9
+    }
+
+    let global_view = global_letters[..]
+    if global_view != "go" {
+        return 10
+    }
+    mut local_letters = ['a', 'b', 'c']
+    let local_view = local_letters[..]
+    local_view[1] = 'B'
+    if local_letters[1] != 'B' || local_view != "aBc" {
+        return 11
+    }
+
+    print(combined)
+    print("strings ok")
+    return 0
+}

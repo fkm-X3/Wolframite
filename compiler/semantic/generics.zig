@@ -125,7 +125,7 @@ pub const Mangler = struct {
     /// |---|---|
     /// | `i8`..`i64`, `u8`..`u64`, `f32`, `f64` | the spelled name, e.g. `i32` |
     /// | `bool` | `b` |
-    /// | `String` | `str` |
+    /// | `String` / `[]u8` | `sl_u8` |
     /// | `&T` / `&mut T` | `pt_<T>` / `pm_<T>` |
     /// | fn type | `fn_<ret>__<arg1>_<arg2>...` |
     /// | struct/enum instance | `<name>_<mangled args>` |
@@ -137,7 +137,6 @@ pub const Mangler = struct {
                 if (i.signed) "i" else "u", i.bits,
             }),
             .float => |f| try self.out.appendSlice(self.gpa, @tagName(f)),
-            .string_type => try self.out.appendSlice(self.gpa, "str"),
             .pointer => |ptr| {
                 try self.out.appendSlice(self.gpa, if (ptr.mutable) "pm_" else "pt_");
                 try self.mangleType(ptr.elem);
@@ -339,7 +338,6 @@ fn hashType(pool: *const TypePool, ty: TypeIdx, h: *u64, depth: u32) void {
             h.* = mix(h.*, 4);
             h.* = mix(h.*, @backingInt(f));
         },
-        .string_type => h.* = mix(h.*, 5),
         .pointer => |ptr| {
             h.* = mix(h.*, 6);
             h.* = mix(h.*, if (ptr.mutable) 1 else 0);
@@ -399,7 +397,7 @@ pub fn typesEqual(pool: *const TypePool, a: TypeIdx, b: TypeIdx) bool {
     const tb = pool.get(b);
     if (@as(std.meta.Tag(SemType), ta) != @as(std.meta.Tag(SemType), tb)) return false;
     return switch (ta) {
-        .void, .bool_type, .string_type, .inferred => true,
+        .void, .bool_type, .inferred => true,
         .int => |ia| ia.signed == tb.int.signed and ia.bits == tb.int.bits,
         .float => |fa| fa == tb.float,
         .pointer => |pa| pa.mutable == tb.pointer.mutable and typesEqual(pool, pa.elem, tb.pointer.elem),
@@ -537,7 +535,8 @@ test "mangle: instances follow the R22 table" {
     const i32_ty = try pool.add(.{ .int = .{ .signed = true, .bits = 32 } });
     const f64_ty = try pool.add(.{ .float = .f64 });
     const bool_ty = try pool.add(.bool_type);
-    const str_ty = try pool.add(.string_type);
+    const u8_ty = try pool.add(.{ .int = .{ .signed = false, .bits = 8 } });
+    const str_ty = try pool.add(.{ .slice = u8_ty });
 
     var arena = ast.AstArena.init(std.testing.allocator);
     defer arena.deinit();
@@ -562,7 +561,7 @@ test "mangle: instances follow the R22 table" {
 
     mangler.out.clearRetainingCapacity();
     try mangler.mangleInstance("name", &.{str_ty});
-    try std.testing.expectEqualStrings("name__str", mangler.out.items);
+    try std.testing.expectEqualStrings("name__sl_u8", mangler.out.items);
 }
 
 test "mangle: a fn type argument" {

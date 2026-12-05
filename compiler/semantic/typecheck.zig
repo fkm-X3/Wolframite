@@ -262,7 +262,7 @@ pub const TypeChecker = struct {
         const u64_ty = type_pool.add(.{ .int = .{ .signed = false, .bits = 64 } }) catch @panic("OOM");
         const f32_ty = type_pool.add(.{ .float = .f32 }) catch @panic("OOM");
         const f64_ty = type_pool.add(.{ .float = .f64 }) catch @panic("OOM");
-        const string_ty = type_pool.add(.string_type) catch @panic("OOM");
+        const string_ty = type_pool.add(.{ .slice = u8_ty }) catch @panic("OOM");
         const type_value_ty = type_pool.add(.type_value) catch @panic("OOM");
         const usize_ty = type_pool.add(.{ .int = .{ .signed = false, .bits = 64 } }) catch @panic("OOM");
         const isize_ty = type_pool.add(.{ .int = .{ .signed = true, .bits = 64 } }) catch @panic("OOM");
@@ -338,6 +338,7 @@ pub const TypeChecker = struct {
         if (std.mem.eql(u8, name, "f32")) return self.f32_ty;
         if (std.mem.eql(u8, name, "f64")) return self.f64_ty;
         if (std.mem.eql(u8, name, "String")) return self.string_ty;
+        if (std.mem.eql(u8, name, "char")) return self.u8_ty;
         return null;
     }
 
@@ -1303,10 +1304,17 @@ pub const TypeChecker = struct {
                 else => return ComptimeValue{ .none = {} },
             },
             .string => |lv| switch (right) {
-                .string => |rv| return switch (b.op) {
-                    .eq => ComptimeValue{ .bool = std.mem.eql(u8, lv, rv) },
-                    .ne => ComptimeValue{ .bool = !std.mem.eql(u8, lv, rv) },
-                    else => ComptimeValue{ .none = {} },
+                .string => |rv| {
+                    const order = compareBytes(lv, rv);
+                    return switch (b.op) {
+                        .eq => ComptimeValue{ .bool = order == 0 },
+                        .ne => ComptimeValue{ .bool = order != 0 },
+                        .lt => ComptimeValue{ .bool = order < 0 },
+                        .gt => ComptimeValue{ .bool = order > 0 },
+                        .le => ComptimeValue{ .bool = order <= 0 },
+                        .ge => ComptimeValue{ .bool = order >= 0 },
+                        else => ComptimeValue{ .none = {} },
+                    };
                 },
                 else => return ComptimeValue{ .none = {} },
             },
@@ -1510,7 +1518,6 @@ pub const TypeChecker = struct {
                 .f32 => 4,
                 .f64 => 8,
             },
-            .string_type => 16,
             .pointer => 8,
             .function => 16,
             .struct_type => |decl| 8 * @as(i64, @intCast(structFieldCount(self.arena, decl))),
@@ -1539,11 +1546,25 @@ pub const TypeChecker = struct {
             .type_value => 8,
             .applied_fn => 8,
             .inferred => 8,
-            .void, .string_type, .pointer, .function, .struct_type, .applied_struct, .enum_type, .applied_enum, .array, .slice, .generic_param => 8,
+            .void, .pointer, .function, .struct_type, .applied_struct, .enum_type, .applied_enum, .array, .slice, .generic_param => 8,
         };
     }
 
-    /// The code point of a character literal.
+    /// Character literals denote exactly one byte, either directly or through
+    /// one of the escapes shared with string literals.
+    fn isValidCharLiteral(self: *const TypeChecker, ref: StringRef) bool {
+        const raw = ref.slice(self.source);
+        if (raw.len < 2) return false;
+        const body = raw[1 .. raw.len - 1];
+        if (body.len == 1) return body[0] != '\\';
+        if (body.len != 2 or body[0] != '\\') return false;
+        return switch (body[1]) {
+            'n', 'r', 't', '0', '\\', '"', '\'' => true,
+            else => false,
+        };
+    }
+
+    /// The byte value of a character literal.
     fn charCode(self: *const TypeChecker, ref: StringRef) i64 {
         const raw = ref.slice(self.source);
         if (raw.len < 2) return 0;
@@ -1557,6 +1578,7 @@ pub const TypeChecker = struct {
             'r' => '\r',
             '0' => 0,
             '\\' => '\\',
+            '"' => '"',
             '\'' => '\'',
             else => body[1],
         };
@@ -2113,7 +2135,12 @@ pub const TypeChecker = struct {
             .int_literal => return self.i32_ty,
             .float_literal => return self.f64_ty,
             .string_literal => return self.string_ty,
-            .char_literal => return self.i32_ty,
+            .char_literal => |ref| {
+                if (!self.isValidCharLiteral(ref)) {
+                    self.errorAt(expr_idx, "character literal must contain exactly one byte", .{});
+                }
+                return self.u8_ty;
+            },
             .bool_literal => return self.bool_ty,
             .null_literal => return self.void_ty,
             .identifier => |id| {
@@ -2435,6 +2462,15 @@ pub const TypeChecker = struct {
 
         const left_sem = self.type_pool.get(left_ty);
         const right_sem = self.type_pool.get(right_ty);
+        if (self.isStringType(left_ty) or self.isStringType(right_ty)) {
+            if (!self.typesEqual(left_ty, right_ty)) {
+                self.reportTypeMismatch(expr_idx, left_ty, right_ty, "binary op type mismatch: '{s}' and '{s}'");
+                return left_ty;
+            }
+            if (b.op == .add) return left_ty;
+            self.errorAt(expr_idx, "operator '{s}' is not defined for String operands; use '+' for concatenation or a comparison", .{binaryOpName(b.op)});
+            return left_ty;
+        }
         if (left_sem == .pointer or right_sem == .pointer) {
             if (b.op != .add and b.op != .sub) {
                 self.errorAt(expr_idx, "operator '{s}' is not defined for pointer operands", .{binaryOpName(b.op)});
@@ -2496,6 +2532,15 @@ pub const TypeChecker = struct {
             .int, .float => true,
             else => false,
         };
+    }
+
+    /// `String` is the source-level alias for a byte slice. There is no
+    /// separate string semantic type or descriptor layout.
+    pub fn isStringType(self: *const TypeChecker, ty: TypeIdx) bool {
+        const sem = self.type_pool.get(ty);
+        if (sem != .slice) return false;
+        const elem = self.type_pool.get(sem.slice);
+        return elem == .int and !elem.int.signed and elem.int.bits == 8;
     }
 
     /// Whether this expression consists only of numeric literals and operators
@@ -2784,7 +2829,7 @@ pub const TypeChecker = struct {
         if (!std.mem.eql(u8, self.nameSlice(fa.field), "len")) return false;
         var sem = self.type_pool.get(self.getNodeType(fa.object));
         if (sem == .pointer) sem = self.type_pool.get(sem.pointer.elem);
-        return sem == .slice or sem == .string_type;
+        return sem == .slice;
     }
 
     /// The module-level binding at the root of a direct lvalue, if any.
@@ -3274,7 +3319,6 @@ pub const TypeChecker = struct {
     fn typeCanCarryReference(self: *const TypeChecker, ty: TypeIdx) bool {
         return switch (self.type_pool.get(ty)) {
             .pointer,
-            .string_type,
             .struct_type,
             .applied_struct,
             .enum_type,
@@ -4000,6 +4044,7 @@ pub const TypeChecker = struct {
             .bool => self.bool_ty,
             .i64 => self.i64_ty,
             .u64 => self.u64_ty,
+            .i32 => self.i32_ty,
             .f64 => self.f64_ty,
             .void => self.void_ty,
         };
@@ -4773,7 +4818,6 @@ pub const TypeChecker = struct {
         const kind: []const u8 = switch (sem) {
             .array => "array",
             .slice => "slice",
-            .string_type => "String",
             else => return,
         };
 
@@ -4799,7 +4843,6 @@ pub const TypeChecker = struct {
         var sem = self.type_pool.get(obj_ty);
         if (sem == .pointer) sem = self.type_pool.get(sem.pointer.elem);
         return switch (sem) {
-            .string_type => self.i32_ty,
             .array => |a| a.elem,
             .slice => |e| e,
             // A type name used as a generic application (`Option[i32]`) is
@@ -4820,7 +4863,6 @@ pub const TypeChecker = struct {
         var sem = self.type_pool.get(iter_ty);
         if (sem == .pointer) sem = self.type_pool.get(sem.pointer.elem);
         return switch (sem) {
-            .string_type => self.i32_ty,
             .array => |a| a.elem,
             .slice => |e| e,
             else => blk: {
@@ -4941,7 +4983,7 @@ pub const TypeChecker = struct {
         if (a == .struct_type and b == .applied_struct) return a.struct_type == b.applied_struct.decl;
         if (@as(std.meta.Tag(SemType), a) != @as(std.meta.Tag(SemType), b)) return false;
         switch (a) {
-            .void, .bool_type, .string_type, .inferred => return true,
+            .void, .bool_type, .inferred => return true,
             .int => |ai| return ai.signed == b.int.signed and ai.bits == b.int.bits,
             .float => |af| return af == b.float,
             .pointer => |ap| return ap.mutable == b.pointer.mutable and self.typesEqual(ap.elem, b.pointer.elem),
@@ -4978,6 +5020,7 @@ pub const TypeChecker = struct {
     }
 
     fn typeName(self: *TypeChecker, idx: TypeIdx) []const u8 {
+        if (idx == self.string_ty) return "String";
         if (idx == self.usize_ty) return "usize";
         if (idx == self.isize_ty) return "isize";
         const t = self.type_pool.get(idx);
@@ -4992,7 +5035,6 @@ pub const TypeChecker = struct {
             .float => |f| @tagName(f),
             .pointer => |ptr| if (ptr.mutable) "&mut reference" else "shared reference",
             .function => "function",
-            .string_type => "String",
             .struct_type => |decl| self.declName(decl),
             .applied_struct => |a| self.declName(a.decl),
             .enum_type => |decl| self.declName(decl),
@@ -5131,6 +5173,19 @@ fn unaryOpName(op: ast.UnaryOp) []const u8 {
         .ref => "&",
         .mut_ref => "&mut ",
     };
+}
+
+/// Lexicographic byte order, shared by comptime string comparisons and the
+/// runtime-backed ordering operators.
+fn compareBytes(left: []const u8, right: []const u8) i8 {
+    const common_len = @min(left.len, right.len);
+    for (left[0..common_len], right[0..common_len]) |a, b| {
+        if (a < b) return -1;
+        if (a > b) return 1;
+    }
+    if (left.len < right.len) return -1;
+    if (left.len > right.len) return 1;
+    return 0;
 }
 
 /// The comptime value of an integer operation.
@@ -5388,6 +5443,49 @@ test "typecheck: string literal" {
         res.diagnostics.deinit();
     }
     try std.testing.expect(!res.diagnostics.hasErrors());
+}
+
+test "typecheck: String is a byte slice and char is a byte" {
+    var res = try runCheck(std.testing.allocator,
+        \\fn first(text: String) -> char {
+        \\    return text[0]
+        \\}
+        \\fn identity(bytes: []u8) -> String {
+        \\    return bytes
+        \\}
+        \\fn main() -> u8 {
+        \\    let text: String = "abc"
+        \\    let bytes: []u8 = identity(text)
+        \\    let explicit: char = 'x'
+        \\    return first(bytes) + explicit
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(!res.diagnostics.hasErrors());
+}
+
+test "typecheck: string concatenation comparison and prelude helpers" {
+    var res = try runCheck(std.testing.allocator,
+        \\fn main() -> bool {
+        \\    let combined: String = "ab" + "cd"
+        \\    let also_combined = string_concat("a", "b")
+        \\    return combined == "abcd" && combined != also_combined && "a" < "b" && "b" > "a" && "a" <= "a" && "b" >= "a" && string_len(combined) == 4 && string_compare("a", "b") < 0 && string_eq(also_combined, "ab")
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(!res.diagnostics.hasErrors());
+}
+
+test "typecheck: character literals contain exactly one byte" {
+    var res = try runCheck(std.testing.allocator,
+        \\fn main() {
+        \\    let too_many = 'ab'
+        \\    let unknown_escape = '\x'
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expectEqual(@as(usize, 2), res.diagnostics.count(.@"error"));
+    try std.testing.expect(hasMessage(&res.diagnostics, "character literal must contain exactly one byte"));
 }
 
 test "typecheck: bool literal" {
@@ -5733,7 +5831,7 @@ test "typecheck: slice views len indexing mutation iteration and generics" {
         \\        total += value
         \\    }
         \\    let text = "abc"
-        \\    return first(view) + total + all.len + text.len + text[1]
+        \\    return first(view) + total + all.len + text.len + text[1] as i32
         \\}
     );
     defer deinitCheck(&res);
@@ -6217,7 +6315,7 @@ test "typecheck: address-of accepts fields indices and dereferences" {
         \\    }
         \\    write(&mut b.value)
         \\    write(&mut p.*)
-        \\    return field_value + same_value + char_value
+        \\    return field_value + same_value + char_value as i32
         \\}
     );
     defer deinitCheck(&res);

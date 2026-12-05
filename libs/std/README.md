@@ -53,28 +53,32 @@ Conventions:
 | `wfr_std_read` | `i64 (i64, [*]u8, usize)` | Read into a buffer; bytes read, `0` at EOF, or `-1`. |
 | `wfr_std_flush` | `void ()` | No-op — the runtime never buffers across calls. |
 | `wfr_std_exit` | `noreturn (i32)` | Terminate with an exit status. |
-| `wfr_std_string_len` | `i64 (*const String)` | Header length field. |
+| `wfr_std_string_len` | `i64 (*const String)` | Slice length field. |
+| `wfr_std_string_compare` | `i32 (*const String, *const String)` | Lexicographic byte order: `-1`/`0`/`1`. |
 | `wfr_std_string_eq` | `i32 (*const String, *const String)` | Byte-wise equality, not address equality. |
+| `wfr_std_string_concat` | `*String (*const String, *const String)` | Runtime-owned descriptor and copied bytes. |
 | `wfr_std_panic` | `noreturn (*const String)` | `panic: <msg>` to stderr, exit status `1`. |
 | `wfr_std_memcpy` | `i64 ([*]u8, [*]const u8, usize)` | Non-overlapping byte copy, returns the count. |
 | `wfr_std_memset` | `i64 ([*]u8, u8, usize)` | Byte fill, returns the count. |
 
 Descriptors `0`/`1`/`2` are portable stdin/stdout/stderr on both targets. `print` routes
-through `wfr_std_write`. Only `print` and `assert` are reachable from the prelude;
+through `wfr_std_write`. The prelude exposes `print`, `assert`, and the string helpers;
 `alloc`, `free`, and the other low-level operations require explicit extern declarations.
 
-## String layout
+## String and slice layout
 
-A Wolframite `String` is a 16-byte header:
+A Wolframite `String` is exactly a `[]u8` slice with a 16-byte descriptor:
 
 ```text
-[offset 0]  i64   len
-[offset 8]  [*]u8 data
+[offset 0]  [*]u8 data
+[offset 8]  i64   len
 ```
 
 `abi.zig` defines it plus `stringFrom`/`bytesOf`. The compiler emits this exact
-representation (`compiler/codegen/string.zig`). `len` is authoritative: nothing here
-looks for a trailing NUL, so embedded NULs survive a round trip.
+representation for both strings and byte slices. `len` is authoritative: nothing here
+looks for a trailing NUL, so embedded NULs survive a round trip. Concatenation allocates
+one descriptor-and-data block, copies both inputs, and never returns a null safe slice;
+overflow or allocation failure terminates through the runtime panic path.
 
 ## Platform notes
 

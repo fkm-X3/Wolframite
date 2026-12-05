@@ -125,12 +125,50 @@ export fn wfr_std_string_len(s: *const String) i64 {
     return s.len;
 }
 
-/// Compare two `String` headers by their bytes. Returns `1` or `0`.
-export fn wfr_std_string_eq(a: *const String, b: *const String) i32 {
+/// Compare two byte slices lexicographically. Returns `-1`, `0`, or `1`.
+export fn wfr_std_string_compare(a: *const String, b: *const String) i32 {
     const left = bytesOf(a);
     const right = bytesOf(b);
-    if (left.len != right.len) return 0;
-    return if (std.mem.eql(u8, left, right)) 1 else 0;
+    const common_len = @min(left.len, right.len);
+    for (left[0..common_len], right[0..common_len]) |left_byte, right_byte| {
+        if (left_byte < right_byte) return -1;
+        if (left_byte > right_byte) return 1;
+    }
+    if (left.len < right.len) return -1;
+    if (left.len > right.len) return 1;
+    return 0;
+}
+
+/// Compare two byte slices by content. Returns `1` or `0`.
+export fn wfr_std_string_eq(a: *const String, b: *const String) i32 {
+    return if (wfr_std_string_compare(a, b) == 0) 1 else 0;
+}
+
+/// Allocate one runtime-owned descriptor and byte range containing `a ++ b`.
+/// The returned pointer is the representation expected by a Wolframite slice
+/// value. Allocation failure is fatal because the safe String type cannot
+/// represent a null descriptor.
+export fn wfr_std_string_concat(a: *const String, b: *const String) *String {
+    const left = bytesOf(a);
+    const right = bytesOf(b);
+    if (left.len > std.math.maxInt(usize) - right.len) {
+        terminateWithPanic("string concatenation size overflow");
+    }
+    const total_len = left.len + right.len;
+    if (total_len > @as(usize, std.math.maxInt(i64)) or
+        total_len > std.math.maxInt(usize) - @sizeOf(String))
+    {
+        terminateWithPanic("string concatenation size overflow");
+    }
+
+    const allocation = wfr_std_alloc(@sizeOf(String) + total_len);
+    if (allocation == 0) terminateWithPanic("string concatenation allocation failed");
+    const result: *String = @ptrFromInt(allocation);
+    const data: [*]u8 = @ptrFromInt(allocation + @sizeOf(String));
+    result.* = .{ .data = data, .len = @intCast(total_len) };
+    if (left.len != 0) std.mem.copyForwards(u8, data[0..left.len], left);
+    if (right.len != 0) std.mem.copyForwards(u8, data[left.len..total_len], right);
+    return result;
 }
 
 /// Assert that `cond` is nonzero; panic otherwise.
@@ -289,6 +327,38 @@ test "string_eq treats equal content of differing capacity as equal" {
     const a = String{ .len = 5, .data = &first };
     const b = String{ .len = 5, .data = &second };
     try testing.expectEqual(@as(i32, 1), wfr_std_string_eq(&a, &b));
+}
+
+test "string_compare uses lexicographic byte order" {
+    const empty = abi.stringFrom("");
+    const prefix = abi.stringFrom("abc");
+    const longer = abi.stringFrom("abcd");
+    const other = abi.stringFrom("abd");
+    try testing.expectEqual(@as(i32, 0), wfr_std_string_compare(&prefix, &prefix));
+    try testing.expectEqual(@as(i32, -1), wfr_std_string_compare(&empty, &prefix));
+    try testing.expectEqual(@as(i32, -1), wfr_std_string_compare(&prefix, &longer));
+    try testing.expectEqual(@as(i32, 1), wfr_std_string_compare(&longer, &prefix));
+    try testing.expectEqual(@as(i32, -1), wfr_std_string_compare(&prefix, &other));
+    try testing.expectEqual(@as(i32, 1), wfr_std_string_compare(&other, &prefix));
+}
+
+test "string_concat copies both byte ranges into runtime-owned storage" {
+    var left_bytes = [_]u8{ 'a', 0, 'b' };
+    const left = abi.stringFrom(&left_bytes);
+    const right = abi.stringFrom("cd");
+    const joined = wfr_std_string_concat(&left, &right);
+    defer wfr_std_free(@intFromPtr(joined));
+
+    try testing.expectEqual(@as(i64, 5), joined.len);
+    try testing.expectEqualSlices(u8, &.{ 'a', 0, 'b', 'c', 'd' }, bytesOf(joined));
+    left_bytes[0] = 'z';
+    try testing.expectEqual(@as(u8, 'a'), joined.data[0]);
+
+    const empty = abi.stringFrom("");
+    const empty_joined = wfr_std_string_concat(&empty, &empty);
+    defer wfr_std_free(@intFromPtr(empty_joined));
+    try testing.expectEqual(@as(i64, 0), empty_joined.len);
+    try testing.expectEqual(@as(usize, 0), bytesOf(empty_joined).len);
 }
 
 test "write and read report failure on a bad descriptor" {

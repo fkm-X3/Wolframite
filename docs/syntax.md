@@ -64,6 +64,10 @@ newline     ::= physical newline (significant as statement separator)
 Newlines are statement separators (like Python, unlike C); `;` is an accepted synonym.
 Inside `( )` / `[ ]` / `{ }` and between elements the parser skips newlines.
 
+A character literal contains exactly one byte, either directly or as one of the escapes
+`\n`, `\r`, `\t`, `\0`, `\\`, `\"`, or `\'`. Its type is `char`, an alias for `u8`;
+multi-byte and empty character literals are semantic errors.
+
 ## 4. Surface grammar
 
 `*` = zero-or-more, `+` = one-or-more, `?` = optional, `|` = choice.
@@ -716,8 +720,18 @@ itself is not assignable. There is no unchecked slice subscript form. `for
 value in values` iterates exactly `len` elements in order. A view of local array
 storage is subject to the same escape rules as an address of that storage.
 
-`String.len` is likewise read-only, and `text[i]` uses the same checked-index
-rule while producing one byte as an `i32` character.
+`String` is an alias for `[]u8`, and `char` is an alias for `u8`. String literals
+create a slice view over interned global bytes and an explicit length; no separate
+string descriptor or element type exists. Byte arrays and slices use packed storage,
+so a slice of a byte array has the same representation as a string literal. `text.len`
+is read-only, `text[i]` uses the ordinary checked-index rule and yields `u8`, and
+`for byte in text` visits the bytes in order. String slicing, mutation through a
+slice, and bounds traps follow the same rules as every other byte slice.
+
+`+` concatenates two byte slices into newly allocated runtime-owned storage. All six
+comparison operators compare contents lexicographically rather than descriptor
+addresses. The runtime helpers `string_len`, `string_concat`, `string_compare`, and
+`string_eq` expose the corresponding operations directly (§6.2).
 
 ### 4.20 unsafe
 
@@ -839,12 +853,19 @@ All five are generic functions instantiated by the ordinary generic machinery (R
 each lowers through the closure machinery and monomorphizes to direct calls / stack envs
 (zero-cost functional abstractions, `docs/semantics.md` R31).
 
-### 6.2 IO prelude
+### 6.2 Runtime prelude
 
 - `print(x: String)` — writes `x` plus a newline to stdout; lowered to a direct extern
   call to `wfr_std_print`, which routes through `wfr_std_write` (`docs/runtime.md`).
-  Runtime-only: comptime use is rejected. The only IO function in this prelude; formatted
-  or other IO requires explicit extern declarations or future stdlib work (ADR-0001 §2).
+  Runtime-only: comptime use is rejected. Formatted or other IO requires explicit extern
+  declarations or future stdlib work (ADR-0001 §2).
+- `string_len(x: String) -> i64` — returns the byte length through `wfr_std_string_len`.
+- `string_concat(a: String, b: String) -> String` — allocates and returns `a ++ b`
+  through `wfr_std_string_concat`.
+- `string_compare(a: String, b: String) -> i32` — returns `-1`, `0`, or `1` for
+  lexicographic byte order through `wfr_std_string_compare`.
+- `string_eq(a: String, b: String) -> bool` — reports byte equality through
+  `wfr_std_string_eq`.
 
 ### 6.3 Comptime builtins
 
@@ -861,6 +882,7 @@ The grammar above is the target for every rewritten example:
 | `functions.wfr` | fn decl, block + `=` shorthand, no-return fn, call nesting |
 | `externs.wfr` | bodyless `extern fn` declarations, direct calls, scalar extern return values |
 | `runtime.wfr` | runtime allocation/free, raw buffer initialization, portable stdout, explicit process exit |
+| `strings.wfr` | `String`/`[]u8` aliasing, `char`/`u8`, checked byte indexing and iteration, content comparison, runtime concat and helpers |
 | `variables.wfr` | `let`/`mut`, annotations, assignment, inference |
 | `control_flow.wfr` | `if` expr, labeled `while`/`for in a..b`, targeted `break`/`continue`, `defer`, block |
 | `unreachable.wfr` | `unreachable` statement, non-void function terminated by a trap |

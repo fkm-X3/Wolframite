@@ -907,7 +907,7 @@ pub const Builder = struct {
     ///
     /// Returns a pointer to the start of the block. Multiple allocas get
     /// disjoint frame regions, so this is safe for aggregates (structs,
-    /// `[len][ptr]` string representations, etc.) that do not fit in a
+    /// `[ptr][len]` slice representations, etc.) that do not fit in a
     /// single 8-byte slot.
     pub fn buildAllocaBytes(self: *Builder, type_idx: TypeIdx, size_bytes: u32) !Value {
         return self.appendInstruction(.{

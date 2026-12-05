@@ -292,7 +292,8 @@ pub fn decodeInstruction(bytes: []const u8) !DecodedInstruction {
             0x8B => true, // mov r/m32 -> r32
             0x89 => true, // mov r32 -> r/m32
             0x8D => true, // lea
-            0x03, 0x29, 0x2B, 0x23, 0x0B, 0x31 => true, // add/sub/and/or/xor r/m32 -> r32
+            0x03, 0x29, 0x2B, 0x23, 0x0B, 0x31, 0x33 => true, // arithmetic/bitwise register and memory forms
+            0x88 => true, // mov r8 -> r/m8
             0x3B => true, // cmp
             0xFF => true, // indirect call/jump
             0x63 => true, // movsxd r64, r/m32

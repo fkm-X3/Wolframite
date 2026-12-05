@@ -1,30 +1,15 @@
-//! String lowering.
+//! String literal support.
 //!
-//! A W `String` is represented as a pointer to a 16-byte block laid out as:
-//!
-//! ```text
-//! [ len: i64 ][ data: u8* ]
-//! ```
-//!
-//! The block is allocated on the stack with `buildAllocaBytes`, so string
-//! values are copied by pointer and string literals require no heap
-//! allocation. Literal bytes are interned into a per-module pool and emitted
-//! NUL-terminated in the `.data` section by the backend.
-//!
-//! Known simplifications:
-//! - No ref counting / freeing: the lowerer never emits a deallocation for
-//!   the block.
-//! - `len` is a `u64`; the low 32 bits are what the type system exposes.
+//! Literal bytes are interned into a per-module pool and emitted NUL-terminated
+//! in the `.data` section by the backend. The terminator is convenience storage
+//! only: a `String` is a `[]u8` view, so its explicit length remains
+//! authoritative and embedded NUL bytes are preserved.
 
 const std = @import("std");
 const api = @import("Tungsten").api;
 const ast = @import("../parser/ast.zig");
 
 const Allocator = std.mem.Allocator;
-
-pub const len_offset: u64 = 0;
-pub const data_offset: u64 = 8;
-pub const total_size: u32 = 16;
 
 /// Interns string literals into module globals so equal literals share one
 /// copy of their bytes.

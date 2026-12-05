@@ -27,7 +27,7 @@ pub fn isBuiltinTypeName(name: []const u8) bool {
         std.mem.eql(u8, name, "usize") or std.mem.eql(u8, name, "isize") or
         std.mem.eql(u8, name, "f32") or std.mem.eql(u8, name, "f64") or
         std.mem.eql(u8, name, "bool") or std.mem.eql(u8, name, "String") or
-        std.mem.eql(u8, name, "void");
+        std.mem.eql(u8, name, "char") or std.mem.eql(u8, name, "void");
 }
 
 /// The role an expression plays at its use site. Only a `fn` name in
