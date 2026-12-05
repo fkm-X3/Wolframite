@@ -198,9 +198,9 @@ pub const Mangler = struct {
     fn declName(self: *const Mangler, decl: NodeIdx) []const u8 {
         const node = self.arena.get(decl);
         return switch (node.*) {
-            .struct_decl => |s| s.name.slice(self.source),
-            .enum_decl => |e| e.name.slice(self.source),
-            .fn_decl => |f| f.name.slice(self.source),
+            .struct_decl => |s| self.arena.sourceSlice(s.name, self.source),
+            .enum_decl => |e| self.arena.sourceSlice(e.name, self.source),
+            .fn_decl => |f| self.arena.sourceSlice(f.name, self.source),
             else => "anon",
         };
     }

@@ -43,6 +43,7 @@ pub const Resolver = struct {
     type_pool: *TypePool,
     diagnostics: *diag.Diagnostics,
     module_node: NodeIdx,
+    active_module_scope: ?u32 = null,
 
     pub fn init(
         allocator: Allocator,
@@ -68,20 +69,58 @@ pub const Resolver = struct {
     }
 
     pub fn resolve(self: *Resolver) !void {
-        const mod = self.arena.get(self.module_node);
-        const decls = mod.module.decls;
+        _ = try self.beginModule(self.source, self.module_node);
+        try self.resolveCurrentModule();
+    }
 
+    pub fn beginModule(self: *Resolver, source: []const u8, module_node: NodeIdx) !u32 {
+        self.source = source;
+        self.module_node = module_node;
+        const mod = self.arena.get(module_node);
+        const decls = mod.module.decls;
         const module_scope = try self.scopes.pushScope(null);
+        self.active_module_scope = module_scope;
 
         try self.declarePrelude(module_scope);
-
         for (decls.indices) |decl_idx| {
             try self.collectDecl(decl_idx, module_scope);
         }
+        return module_scope;
+    }
 
-        for (decls.indices) |decl_idx| {
+    pub fn activateModule(self: *Resolver, source: []const u8, module_node: NodeIdx, module_scope: u32) void {
+        self.source = source;
+        self.module_node = module_node;
+        self.active_module_scope = module_scope;
+    }
+
+    pub fn resolveCurrentModule(self: *Resolver) !void {
+        const mod = self.arena.get(self.module_node);
+        for (mod.module.decls.indices) |decl_idx| {
             try self.resolveDecl(decl_idx);
         }
+    }
+
+    pub fn bindImport(self: *Resolver, module_scope: u32, decl_idx: NodeIdx, target_scope: u32, target_node: NodeIdx) void {
+        const imp = self.arena.get(decl_idx).import_decl;
+        const name = self.nameSlice(importName(self, imp));
+        const symbol = self.scopes.scopes.items[module_scope].symbols.getPtr(name) orelse return;
+        symbol.module_scope = target_scope;
+        symbol.module_node = target_node;
+    }
+
+    fn currentScope(self: *const Resolver) u32 {
+        const last = self.scopes.currentScope();
+        if (self.scopes.scopes.items[last].depth == 0) {
+            if (self.active_module_scope) |scope| return scope;
+        }
+        return last;
+    }
+
+    fn importName(self: *const Resolver, imp: anytype) StringRef {
+        if (imp.alias) |alias| return alias;
+        const last = self.arena.get(imp.path.indices[imp.path.indices.len - 1]);
+        return last.identifier;
     }
 
     /// Predeclare the prelude roster in the module root scope.
@@ -103,7 +142,7 @@ pub const Resolver = struct {
     }
 
     fn nameSlice(self: *const Resolver, ref: StringRef) []const u8 {
-        return ref.slice(self.source);
+        return self.arena.sourceSlice(ref, self.source);
     }
 
     fn errorAt(self: *Resolver, node: NodeIdx, comptime fmt: []const u8, args: anytype) void {
@@ -126,12 +165,20 @@ pub const Resolver = struct {
         return true;
     }
 
+    fn checkImportCollision(self: *Resolver, node: NodeIdx, name: []const u8) bool {
+        const existing = self.scopes.lookupCurrent(name) orelse return false;
+        if (existing.kind != .module) return false;
+        self.errorAt(node, "declaration '{s}' conflicts with an imported module", .{name});
+        return true;
+    }
+
     fn collectDecl(self: *Resolver, decl_idx: NodeIdx, scope_idx: u32) !void {
         const decl = self.arena.get(decl_idx);
         switch (decl.*) {
             .fn_decl => |f| {
                 const name = self.nameSlice(f.name);
                 if (self.checkPreludeCollision(decl_idx, name)) return;
+                if (self.checkImportCollision(decl_idx, name)) return;
                 if (!f.is_extern and std.mem.startsWith(u8, name, "wfr_std_")) {
                     self.errorAt(decl_idx, "cannot redefine runtime symbol '{s}'", .{name});
                     return;
@@ -152,6 +199,7 @@ pub const Resolver = struct {
             .struct_decl => |s| {
                 const struct_name = self.nameSlice(s.name);
                 if (self.checkPreludeCollision(decl_idx, struct_name)) return;
+                if (self.checkImportCollision(decl_idx, struct_name)) return;
                 try self.scopes.insert(struct_name, .{
                     .name = s.name,
                     .kind = .struct_type,
@@ -177,6 +225,7 @@ pub const Resolver = struct {
             .enum_decl => |e| {
                 const enum_name = self.nameSlice(e.name);
                 if (self.checkPreludeCollision(decl_idx, enum_name)) return;
+                if (self.checkImportCollision(decl_idx, enum_name)) return;
                 try self.scopes.insert(enum_name, .{
                     .name = e.name,
                     .kind = .enum_type,
@@ -202,6 +251,7 @@ pub const Resolver = struct {
             .let_stmt => |l| {
                 const name = self.nameSlice(l.name);
                 if (self.checkPreludeCollision(decl_idx, name)) return;
+                if (self.checkImportCollision(decl_idx, name)) return;
                 try self.scopes.insert(name, .{
                     .name = l.name,
                     .kind = .global,
@@ -210,11 +260,16 @@ pub const Resolver = struct {
                 });
             },
             .import_decl => |imp| {
-                const first_part = self.arena.get(imp.path.indices[0]);
-                const name = self.nameSlice(first_part.identifier);
+                if (imp.path.indices.len == 0) return;
+                const import_name = importName(self, imp);
+                const name = self.nameSlice(import_name);
                 if (self.checkPreludeCollision(decl_idx, name)) return;
+                if (self.scopes.lookupCurrent(name) != null) {
+                    self.errorAt(decl_idx, "import name '{s}' is already declared", .{name});
+                    return;
+                }
                 try self.scopes.insert(name, .{
-                    .name = first_part.identifier,
+                    .name = import_name,
                     .kind = .module,
                     .decl_node = decl_idx,
                     .type_idx = TypeIdx.none,
@@ -244,7 +299,7 @@ pub const Resolver = struct {
     fn resolveTestDecl(self: *Resolver, test_idx: NodeIdx) anyerror!void {
         const test_decl = self.arena.get(test_idx);
         const t = test_decl.test_decl;
-        _ = try self.scopes.pushScope(self.scopes.currentScope());
+        _ = try self.scopes.pushScope(self.currentScope());
 
         if (t.body != NodeIdx.none) {
             try self.resolveStmt(t.body);
@@ -256,7 +311,7 @@ pub const Resolver = struct {
     fn resolveFnDecl(self: *Resolver, fn_idx: NodeIdx) anyerror!void {
         const fn_decl = self.arena.get(fn_idx);
         const f = fn_decl.fn_decl;
-        _ = try self.scopes.pushScope(self.scopes.currentScope());
+        _ = try self.scopes.pushScope(self.currentScope());
 
         for (f.generic_params.indices) |gp_idx| {
             const gp = self.arena.get(gp_idx);
@@ -301,7 +356,7 @@ pub const Resolver = struct {
         const stmt = self.arena.get(stmt_idx);
         switch (stmt.*) {
             .block => |b| {
-                _ = try self.scopes.pushScope(self.scopes.currentScope());
+                _ = try self.scopes.pushScope(self.currentScope());
                 for (b.stmts.indices) |inner| {
                     try self.resolveStmt(inner);
                 }
@@ -348,7 +403,7 @@ pub const Resolver = struct {
             .for_range => |fr| {
                 try self.resolveValue(fr.start);
                 try self.resolveValue(fr.end);
-                _ = try self.scopes.pushScope(self.scopes.currentScope());
+                _ = try self.scopes.pushScope(self.currentScope());
                 if (self.checkPreludeCollision(stmt_idx, self.nameSlice(fr.var_name))) {
                     self.scopes.popScope();
                     return;
@@ -364,7 +419,7 @@ pub const Resolver = struct {
             },
             .for_each => |fe| {
                 try self.resolveValue(fe.iterable);
-                _ = try self.scopes.pushScope(self.scopes.currentScope());
+                _ = try self.scopes.pushScope(self.currentScope());
                 if (self.checkPreludeCollision(stmt_idx, self.nameSlice(fe.var_name))) {
                     self.scopes.popScope();
                     return;
@@ -406,7 +461,7 @@ pub const Resolver = struct {
                 }
             }
             if (variant_info) |vi| {
-                _ = try self.scopes.pushScope(self.scopes.currentScope());
+                _ = try self.scopes.pushScope(self.currentScope());
                 const variant = self.arena.get(vi.variant_node);
                 for (pattern.call.args.indices, 0..) |arg_idx, i| {
                     const arg = self.arena.get(arg_idx);
@@ -446,7 +501,7 @@ pub const Resolver = struct {
         if (std.mem.eql(u8, name, "_")) return null;
         if (isBuiltinTypeName(name)) return null;
         if (ast.findEnumVariant(self.arena, self.source, self.module_node, name) != null) return null;
-        return self.scopes.lookup(name, self.scopes.currentScope()) orelse {
+        return self.scopes.lookup(name, self.currentScope()) orelse {
             self.errorAt(expr_idx, "undefined identifier '{s}'", .{name});
             return null;
         };
@@ -479,7 +534,7 @@ pub const Resolver = struct {
         const expr = self.arena.get(expr_idx);
         if (expr.* != .identifier) return false;
         const name = self.nameSlice(expr.identifier);
-        const sym = self.scopes.lookup(name, self.scopes.currentScope()) orelse return false;
+        const sym = self.scopes.lookup(name, self.currentScope()) orelse return false;
         return sym.kind == .prelude_fn;
     }
 
@@ -489,7 +544,7 @@ pub const Resolver = struct {
         const expr = self.arena.get(expr_idx);
         if (expr.* != .identifier) return false;
         const name = self.nameSlice(expr.identifier);
-        const sym = self.scopes.lookup(name, self.scopes.currentScope()) orelse return false;
+        const sym = self.scopes.lookup(name, self.currentScope()) orelse return false;
         return sym.kind == .function and self.arena.get(sym.decl_node).fn_decl.is_extern;
     }
 
@@ -560,13 +615,13 @@ pub const Resolver = struct {
             },
             .fn_ref => |id| {
                 const name = self.nameSlice(id);
-                const sym = self.scopes.lookup(name, self.scopes.currentScope());
+                const sym = self.scopes.lookup(name, self.currentScope());
                 if (sym == null or sym.?.kind != .function) {
                     self.errorAt(expr_idx, "'{s}' is not a function", .{name});
                 }
             },
             .closure => |cl| {
-                _ = try self.scopes.pushScope(self.scopes.currentScope());
+                _ = try self.scopes.pushScope(self.currentScope());
                 for (cl.params.indices) |param_idx| {
                     const param = self.arena.get(param_idx);
                     if (self.checkPreludeCollision(param_idx, self.nameSlice(param.param.name))) continue;
@@ -611,11 +666,26 @@ pub const Resolver = struct {
                 if (r.allocator) |alloc_ty| {
                     try self.resolveTypeRef(alloc_ty);
                 }
-                _ = try self.scopes.pushScope(self.scopes.currentScope());
+                _ = try self.scopes.pushScope(self.currentScope());
                 try self.resolveStmt(r.body);
                 self.scopes.popScope();
             },
             .field_access => |fa| {
+                const object = self.arena.get(fa.object);
+                if (object.* == .identifier) {
+                    const object_name = self.nameSlice(object.identifier);
+                    if (self.scopes.lookup(object_name, self.currentScope())) |sym| {
+                        if (sym.kind == .module) {
+                            if (sym.module_scope) |target_scope| {
+                                const member_name = self.nameSlice(fa.field);
+                                if (self.scopes.scopes.items[target_scope].symbols.get(member_name) == null) {
+                                    self.errorAt(expr_idx, "module '{s}' has no member '{s}'", .{ object_name, member_name });
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
                 try self.resolveAt(.value, fa.object);
             },
             .index_access => |ia| {
@@ -651,7 +721,7 @@ pub const Resolver = struct {
             },
             .int_literal, .float_literal, .string_literal, .char_literal, .bool_literal, .null_literal => {},
             .block => |b| {
-                _ = try self.scopes.pushScope(self.scopes.currentScope());
+                _ = try self.scopes.pushScope(self.currentScope());
                 for (b.stmts.indices) |stmt| {
                     try self.resolveStmt(stmt);
                 }

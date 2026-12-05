@@ -1,12 +1,12 @@
-//! Single-file compile driver for ore.
+//! Compile drivers for ore.
 //!
-//! Runs the whole Wolframite frontend-to-backend pipeline on one source file:
+//! File-based compilation loads the entry's complete import graph into one
+//! shared frontend and emission context. Source-string compilation remains
+//! available for callers that already have one self-contained module.
 //!
-//!   lexer -> parser -> resolver -> typechecker -> Tungsten lowering
+//!   module graph -> resolver -> typechecker -> Tungsten lowering
 //!
-//! and then emits either textual Tungsten IR or a relocatable object file.
-//! This is the same pipeline exercised by the compiler crate's own tests
-//! (see `lower.zig:runLower`).
+//! Output is either textual Tungsten IR or a relocatable object file.
 
 const std = @import("std");
 const compiler = @import("compiler");
@@ -22,6 +22,7 @@ const resolve_mod = compiler.resolve;
 const typecheck_mod = compiler.typecheck;
 const types_mod = compiler.types;
 const lower_mod = compiler.codegen;
+const module_graph_mod = compiler.module_graph;
 
 /// What to produce once the module has been type-checked and lowered.
 pub const EmitMode = enum {
@@ -102,6 +103,86 @@ pub fn compile(arena: Allocator, source: []const u8, mode: EmitMode, target: fer
     }
 }
 
+/// Compile an entry file and its recursive imports. All source text, graph
+/// state, diagnostics, and output bytes are owned by `arena`, which must
+/// outlive the returned result.
+pub fn compileFile(
+    arena: Allocator,
+    io: std.Io,
+    source_path: []const u8,
+    mode: EmitMode,
+    target: ferro.Target,
+    test_mode: bool,
+) !Result {
+    return compileFileInDir(arena, io, std.Io.Dir.cwd(), source_path, mode, target, test_mode);
+}
+
+pub fn compileFileInDir(
+    arena: Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    source_path: []const u8,
+    mode: EmitMode,
+    target: ferro.Target,
+    test_mode: bool,
+) !Result {
+    var diagnostics = diag_mod.Diagnostics.init(arena);
+    diagnostics.owns_messages = true;
+
+    var graph = module_graph_mod.ModuleGraph.init(arena, &diagnostics);
+    try graph.load(io, dir, source_path);
+    if (diagnostics.hasErrors()) {
+        return .{ .ok = false, .text = null, .diagnostics = diagnostics };
+    }
+
+    var checkers: std.ArrayList(*typecheck_mod.TypeChecker) = .empty;
+    for (graph.modules.items) |module| {
+        const checker = try arena.create(typecheck_mod.TypeChecker);
+        checker.* = typecheck_mod.TypeChecker.initInGraph(
+            arena,
+            &graph.arena,
+            module.source,
+            &graph.type_pool,
+            &diagnostics,
+            &graph.scopes,
+            module.scope,
+            module.node,
+        );
+        try checkers.append(arena, checker);
+        checker.check() catch |err| {
+            const msg = std.fmt.allocPrint(arena, "type checking failed: {s}", .{@errorName(err)}) catch return error.OutOfMemory;
+            try diagnostics.add(.@"error", .semantic, msg, null);
+        };
+    }
+
+    if (diagnostics.hasErrors()) {
+        return .{ .ok = false, .text = null, .diagnostics = diagnostics };
+    }
+    if (mode == .none) {
+        return .{ .ok = true, .text = null, .diagnostics = diagnostics };
+    }
+
+    const ctx = try api.Context.init(arena, target);
+    try lower_mod.lowerGraph(arena, &graph, checkers.items, ctx, test_mode);
+    if (diagnostics.hasErrors()) {
+        return .{ .ok = false, .text = null, .diagnostics = diagnostics };
+    }
+
+    switch (mode) {
+        .ir => {
+            var buf: std.ArrayList(u8) = .empty;
+            var allocating: std.Io.Writer.Allocating = .fromArrayList(arena, &buf);
+            try ctx.print(&allocating.writer);
+            return .{ .ok = true, .text = try allocating.toOwnedSlice(), .diagnostics = diagnostics };
+        },
+        .obj => {
+            const bytes = try ctx.emitObject();
+            return .{ .ok = true, .text = bytes, .diagnostics = diagnostics };
+        },
+        .none => unreachable,
+    }
+}
+
 /// Result of `compileAnnotated`: the relocatable object bytes produced from
 /// a single lowering. Used by `ore build --emit-annotated` (asm output
 /// removed from the project).
@@ -162,4 +243,51 @@ pub fn compileAnnotated(
     const obj_bytes = try ctx.emitObject();
 
     return .{ .ok = true, .obj_bytes = obj_bytes, .diagnostics = diagnostics };
+}
+
+pub fn compileAnnotatedFile(
+    arena: Allocator,
+    io: std.Io,
+    source_path: []const u8,
+    target: ferro.Target,
+    test_mode: bool,
+) !AnnotatedResult {
+    const result = try compileFile(arena, io, source_path, .obj, target, test_mode);
+    return .{
+        .ok = result.ok,
+        .obj_bytes = result.text orelse "",
+        .diagnostics = result.diagnostics,
+    };
+}
+
+test "compileFileInDir: recursive imports emit one object" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "main.wfr", .data =
+        \\import math as m
+        \\fn main() -> i32 { return m.twice(2, 3) - 10 }
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "math.wfr", .data =
+        \\import ops
+        \\fn twice(a: i32, b: i32) -> i32 { return ops.add(a, b) * 2 }
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ops.wfr", .data =
+        \\fn add(a: i32, b: i32) -> i32 { return a + b }
+    });
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try compileFileInDir(
+        arena.allocator(),
+        std.testing.io,
+        tmp.dir,
+        "main.wfr",
+        .obj,
+        .linux_x86_64,
+        false,
+    );
+    try std.testing.expect(result.ok);
+    try std.testing.expect(!result.diagnostics.hasErrors());
+    try std.testing.expect(result.text != null);
+    try std.testing.expect(result.text.?.len != 0);
 }

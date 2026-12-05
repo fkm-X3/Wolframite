@@ -232,7 +232,7 @@ fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8) !u8 {
         const source = readSource(gpa, io, source_path) orelse return 1;
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
-        const result = try compile_mod.compileAnnotated(arena.allocator(), source, target, false);
+        const result = try compile_mod.compileAnnotatedFile(arena.allocator(), io, source_path, target, false);
         if (!result.ok) {
             reportDiagnostics(io, source_path, source, &result.diagnostics);
             reportErr(io, "error: compilation failed\n", .{});
@@ -276,7 +276,9 @@ fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8) !u8 {
 
     const source = readSource(gpa, io, source_path) orelse return 1;
 
-    const result = compile_mod.compile(gpa, source, mode, target, false) catch |err| {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const result = compile_mod.compileFile(arena.allocator(), io, source_path, mode, target, false) catch |err| {
         reportErr(io, "error: {s}\n", .{@errorName(err)});
         return 1;
     };

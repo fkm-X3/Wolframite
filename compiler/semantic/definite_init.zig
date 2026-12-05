@@ -77,7 +77,7 @@ const Analyzer = struct {
     }
 
     fn nameSlice(self: *const Analyzer, ref: StringRef) []const u8 {
-        return ref.slice(self.source);
+        return self.arena.sourceSlice(ref, self.source);
     }
 
     fn errorAt(self: *Analyzer, node: NodeIdx, comptime fmt: []const u8, args: anytype) void {

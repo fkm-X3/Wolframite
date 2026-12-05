@@ -18,6 +18,7 @@ pub const Phase = enum {
 pub const Location = struct {
     line: u32,
     column: u32,
+    source_file: ?ast.SourceFile = null,
 };
 
 pub const Diagnostic = struct {
@@ -81,6 +82,12 @@ pub const Diagnostics = struct {
     /// available. `writer` is any type exposing `print`/`writeAll`/`writeByte`.
     pub fn render(self: *const Diagnostics, writer: anytype, source: []const u8, path: []const u8) !void {
         for (self.items.items) |item| {
+            if (item.location) |loc| {
+                if (loc.source_file) |file| {
+                    try renderDiagnostic(writer, item, file.text, file.path);
+                    continue;
+                }
+            }
             try renderDiagnostic(writer, item, source, path);
         }
     }
@@ -247,7 +254,11 @@ pub fn locationFromNode(arena: *const ast.AstArena, source: []const u8, node: as
         },
         else => null,
     };
-    if (ref) |r| return locationFromOffset(source, r.start);
+    if (ref) |r| {
+        var loc = locationFromOffset(arena.sourceText(r, source), r.start);
+        loc.source_file = arena.sourceFile(r.source_id);
+        return loc;
+    }
     return null;
 }
 

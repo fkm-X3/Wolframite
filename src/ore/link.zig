@@ -163,7 +163,7 @@ pub fn linkBinary(
     defer arena.deinit();
     const arena_alloc = arena.allocator();
 
-    const result = compile_mod.compile(arena_alloc, source, .obj, target, test_mode) catch return error.CompileFailed;
+    const result = compile_mod.compileFile(arena_alloc, io, source_path, .obj, target, test_mode) catch return error.CompileFailed;
     if (!result.ok) {
         var buf: [4096]u8 = undefined;
         var w: std.Io.File.Writer = .init(.stderr(), io, &buf);

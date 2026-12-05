@@ -28,6 +28,7 @@ const typecheck_mod = @import("../semantic/typecheck.zig");
 const generics_mod = @import("../semantic/generics.zig");
 const scope_mod = @import("../semantic/scope.zig");
 const prelude = @import("../prelude.zig");
+const module_graph_mod = @import("../semantic/module_graph.zig");
 const string_mod = @import("string.zig");
 
 const slice_data_offset: u64 = 0;
@@ -240,6 +241,27 @@ const FunctionBody = union(enum) {
     composition: CompositionBody,
 };
 
+const LoweringRegistry = struct {
+    fn_by_node: std.AutoHashMapUnmanaged(NodeIdx, api.FunctionIdx) = .empty,
+    param_types_by_fn: std.AutoHashMapUnmanaged(api.FunctionIdx, []const TypeIdx) = .empty,
+    global_by_node: std.AutoHashMapUnmanaged(NodeIdx, api.GlobalIdx) = .empty,
+
+    fn create(gpa: Allocator) !*LoweringRegistry {
+        const registry = try gpa.create(LoweringRegistry);
+        registry.* = .{};
+        return registry;
+    }
+
+    fn destroy(self: *LoweringRegistry, gpa: Allocator) void {
+        self.fn_by_node.deinit(gpa);
+        var signatures = self.param_types_by_fn.valueIterator();
+        while (signatures.next()) |param_types| gpa.free(param_types.*);
+        self.param_types_by_fn.deinit(gpa);
+        self.global_by_node.deinit(gpa);
+        gpa.destroy(self);
+    }
+};
+
 pub const Lowerer = struct {
     gpa: Allocator,
     arena: *AstArena,
@@ -264,15 +286,12 @@ pub const Lowerer = struct {
     f64_ty: api.TypeIdx,
     ptr_ty: api.TypeIdx,
 
-    /// fn_decl node -> created FunctionIdx.
-    fn_by_node: std.AutoHashMapUnmanaged(NodeIdx, api.FunctionIdx),
-    /// Internal function -> visible semantic parameter types. The slices are
-    /// owned by this lowerer and define the lowered register-class ABI.
-    param_types_by_fn: std.AutoHashMapUnmanaged(api.FunctionIdx, []const TypeIdx),
+    registry: *LoweringRegistry,
+    owns_registry: bool,
+    module_id: ?u32,
+    entry_source_id: ?ast.SourceId,
     /// Function whose body is currently being lowered.
     current_fn: ?api.FunctionIdx = null,
-    /// Top-level let/mut declaration -> initialized data global.
-    global_by_node: std.AutoHashMapUnmanaged(NodeIdx, api.GlobalIdx),
     /// The lowered functions in creation order, for body lowering. Closure and
     /// composition lifting appends entries during body lowering, so this list
     /// is walked by index and the lifted bodies are lowered in the same pass.
@@ -320,6 +339,25 @@ pub const Lowerer = struct {
         ctx: *api.Context,
         test_mode: bool,
     ) !Lowerer {
+        const registry = try LoweringRegistry.create(gpa);
+        errdefer registry.destroy(gpa);
+        return initWithRegistry(gpa, arena, source, type_pool, diagnostics, checker, ctx, test_mode, registry, true, null, null);
+    }
+
+    fn initWithRegistry(
+        gpa: Allocator,
+        arena: *AstArena,
+        source: []const u8,
+        type_pool: *TypePool,
+        diagnostics: *diag.Diagnostics,
+        checker: *typecheck_mod.TypeChecker,
+        ctx: *api.Context,
+        test_mode: bool,
+        registry: *LoweringRegistry,
+        owns_registry: bool,
+        module_id: ?u32,
+        entry_source_id: ?ast.SourceId,
+    ) !Lowerer {
         var self = Lowerer{
             .gpa = gpa,
             .arena = arena,
@@ -342,9 +380,10 @@ pub const Lowerer = struct {
             .f32_ty = try ctx.floatType(.f32),
             .f64_ty = try ctx.floatType(.f64),
             .ptr_ty = undefined,
-            .fn_by_node = .empty,
-            .param_types_by_fn = .empty,
-            .global_by_node = .empty,
+            .registry = registry,
+            .owns_registry = owns_registry,
+            .module_id = module_id,
+            .entry_source_id = entry_source_id,
             .all_functions = .empty,
             .params = .empty,
             .locals = .empty,
@@ -359,11 +398,7 @@ pub const Lowerer = struct {
     }
 
     pub fn deinit(self: *Lowerer) void {
-        self.fn_by_node.deinit(self.gpa);
-        var signatures = self.param_types_by_fn.valueIterator();
-        while (signatures.next()) |param_types| self.gpa.free(param_types.*);
-        self.param_types_by_fn.deinit(self.gpa);
-        self.global_by_node.deinit(self.gpa);
+        if (self.owns_registry) self.registry.destroy(self.gpa);
         self.all_functions.deinit(self.gpa);
         self.test_names.deinit(self.gpa);
         self.test_fns.deinit(self.gpa);
@@ -377,6 +412,12 @@ pub const Lowerer = struct {
 
     /// Lower the entire checked module into `ctx`.
     pub fn run(self: *Lowerer) !void {
+        try self.declareModule();
+        try self.lowerBodies();
+        if (self.test_mode) try self.generateTestMain();
+    }
+
+    fn declareModule(self: *Lowerer) !void {
         const module = self.arena.get(self.checker.module_node);
 
         // Pass 0: materialize module-level constants and mutable globals.
@@ -399,7 +440,7 @@ pub const Lowerer = struct {
                         // arguments (R21 step 4, R22).
                         continue;
                     }
-                    if (self.test_mode and std.mem.eql(u8, self.nameSlice(f.name), "main")) {
+                    if (self.test_mode and self.isEntryMainDecl(decl_idx)) {
                         // In test mode the runner synthesizes `main`; a user
                         // `main` is left un-lowered to avoid a duplicate.
                         continue;
@@ -424,7 +465,9 @@ pub const Lowerer = struct {
         for (self.checker.instances()) |inst| {
             _ = try self.createInstanceFunction(inst);
         }
+    }
 
+    fn lowerBodies(self: *Lowerer) !void {
         // Pass 2: function bodies. Closure and composition lifting append new
         // functions during this walk, so it is index-based to pick those up
         // too.
@@ -433,20 +476,23 @@ pub const Lowerer = struct {
             const f = self.all_functions.items[i];
             try self.lowerFunctionBody(f.body, f.idx);
         }
-
-        // In test mode the runner synthesizes `main` even when the file has
-        // no test declarations: the user `main` was skipped above, so without
-        // this the object would have no entry point at all and every link
-        // would fail with a missing `_main`. Zero tests simply report
-        // "test result: ok" (matching `zig test` on a test-less file).
-        if (self.test_mode) {
-            try self.generateTestMain();
-        }
     }
 
     // ========================================================================
     // Declarations
     // ========================================================================
+
+    fn isEntryMainDecl(self: *const Lowerer, decl_idx: NodeIdx) bool {
+        const f = self.arena.get(decl_idx).fn_decl;
+        if (!std.mem.eql(u8, self.nameSlice(f.name), "main")) return false;
+        if (self.module_id == null) return true;
+        return self.entry_source_id != null and self.entry_source_id.? == f.name.source_id;
+    }
+
+    fn moduleSymbol(self: *Lowerer, name: []const u8) ![]u8 {
+        const id = self.module_id orelse return self.gpa.dupe(u8, name);
+        return std.fmt.allocPrint(self.gpa, "__wfr_m{d}_{s}", .{ id, name });
+    }
 
     fn createGlobal(self: *Lowerer, decl_idx: NodeIdx) !void {
         const l = self.arena.get(decl_idx).let_stmt;
@@ -463,8 +509,10 @@ pub const Lowerer = struct {
         // Zero-length arrays still receive an addressable storage slot, just
         // like their stack-allocated counterparts.
         if (bytes.items.len == 0) try self.appendGlobalWord(&bytes, 0);
-        const global = try self.ctx.addDataGlobal(self.nameSlice(l.name), bytes.items, l.mutable, relocations.items);
-        try self.global_by_node.put(self.gpa, decl_idx, global);
+        const symbol_name = try self.moduleSymbol(self.nameSlice(l.name));
+        defer self.gpa.free(symbol_name);
+        const global = try self.ctx.addDataGlobal(symbol_name, bytes.items, l.mutable, relocations.items);
+        try self.registry.global_by_node.put(self.gpa, decl_idx, global);
     }
 
     fn appendGlobalWord(self: *Lowerer, bytes: *std.ArrayList(u8), word: u64) !void {
@@ -574,7 +622,7 @@ pub const Lowerer = struct {
     }
 
     fn globalAddress(self: *Lowerer, decl_idx: NodeIdx, use_idx: NodeIdx) !api.Value {
-        const global = self.global_by_node.get(decl_idx) orelse {
+        const global = self.registry.global_by_node.get(decl_idx) orelse {
             self.codegenError(use_idx, "global has no static-data lowering", .{});
             return self.ctx.buildIntConst(self.i64_ty, 0);
         };
@@ -591,13 +639,16 @@ pub const Lowerer = struct {
         param_types: []const TypeIdx,
         env_hole: u32,
         sret: bool,
+        preserve_name: bool,
     ) !api.FunctionIdx {
         var param_count: u32 = env_hole + @intFromBool(sret);
         for (param_types) |param_ty| param_count += self.abiParamCount(param_ty);
-        const fidx = try self.ctx.addFunction(name, ret_ir, param_count);
+        const symbol_name = if (preserve_name) try self.gpa.dupe(u8, name) else try self.moduleSymbol(name);
+        defer self.gpa.free(symbol_name);
+        const fidx = try self.ctx.addFunction(symbol_name, ret_ir, param_count);
         const owned_types = try self.gpa.dupe(TypeIdx, param_types);
         errdefer self.gpa.free(owned_types);
-        try self.param_types_by_fn.put(self.gpa, fidx, owned_types);
+        try self.registry.param_types_by_fn.put(self.gpa, fidx, owned_types);
         return fidx;
     }
 
@@ -608,21 +659,23 @@ pub const Lowerer = struct {
         // R14: every lowered function carries a leading hidden env parameter so
         // it can also be called through a fn value with no thunk; `main` is
         // exempt (R15). A large aggregate's return slot follows the env slot.
-        const env_hole: u32 = if (std.mem.eql(u8, name, "main")) 0 else 1;
+        const env_hole: u32 = if (self.isEntryMainDecl(decl_idx)) 0 else 1;
         var param_types = std.ArrayList(TypeIdx).empty;
         defer param_types.deinit(self.gpa);
         for (f.params.indices) |param_idx| {
             try param_types.append(self.gpa, try self.paramType(self.arena.get(param_idx).param.ty));
         }
-        const fidx = try self.addInternalFunction(name, ret_ir, param_types.items, env_hole, self.needsSret(ret_ty));
-        try self.fn_by_node.put(self.gpa, decl_idx, fidx);
+        const fidx = try self.addInternalFunction(name, ret_ir, param_types.items, env_hole, self.needsSret(ret_ty), self.isEntryMainDecl(decl_idx));
+        try self.registry.fn_by_node.put(self.gpa, decl_idx, fidx);
         try self.all_functions.append(self.gpa, .{ .body = .{ .decl = decl_idx }, .idx = fidx });
         return fidx;
     }
 
     fn createTestFunction(self: *Lowerer, decl_idx: NodeIdx, name: []const u8) !api.FunctionIdx {
         const ret_ir = self.void_ty;
-        const fidx = try self.ctx.addFunction(name, ret_ir, 2); // env + failed ptr
+        const symbol_name = try self.moduleSymbol(name);
+        defer self.gpa.free(symbol_name);
+        const fidx = try self.ctx.addFunction(symbol_name, ret_ir, 2); // env + failed ptr
         try self.all_functions.append(self.gpa, .{ .body = .{ .test_decl = decl_idx }, .idx = fidx });
         return fidx;
     }
@@ -643,8 +696,9 @@ pub const Lowerer = struct {
             signature.function.param_types,
             1,
             self.needsSret(inst.return_type),
+            false,
         );
-        try self.fn_by_node.put(self.gpa, inst.clone, fidx);
+        try self.registry.fn_by_node.put(self.gpa, inst.clone, fidx);
         try self.all_functions.append(self.gpa, .{ .body = .{ .decl = inst.clone }, .idx = fidx });
         return fidx;
     }
@@ -686,7 +740,7 @@ pub const Lowerer = struct {
                 // Visible parameters follow the hidden env parameter (`main`
                 // is exempt). A large aggregate's hidden return slot comes
                 // next, keeping direct and fn-value calls on the same layout.
-                const env_hole: u32 = if (std.mem.eql(u8, self.nameSlice(f.name), "main")) 0 else 1;
+                const env_hole: u32 = if (self.isEntryMainDecl(decl_idx)) 0 else 1;
                 var visible_start: u32 = env_hole;
                 if (sret) {
                     self.sret_slot = self.ctx.getParam(env_hole);
@@ -1206,7 +1260,7 @@ pub const Lowerer = struct {
 
     fn currentParamType(self: *Lowerer, index: usize) TypeIdx {
         const fidx = self.current_fn orelse unreachable;
-        const param_types = self.param_types_by_fn.get(fidx) orelse unreachable;
+        const param_types = self.registry.param_types_by_fn.get(fidx) orelse unreachable;
         std.debug.assert(index < param_types.len);
         return param_types[index];
     }
@@ -1344,7 +1398,7 @@ pub const Lowerer = struct {
         if (self.needsSret(ret_ty)) {
             try vals.append(self.gpa, try self.allocVarSlot(ret_ty));
         }
-        const param_types = self.param_types_by_fn.get(fidx) orelse unreachable;
+        const param_types = self.registry.param_types_by_fn.get(fidx) orelse unreachable;
         try self.appendAbiArgs(&vals, args, param_types);
         const result = try self.ctx.buildCall(fidx, self.irTypeFor(ret_ty), vals.items);
         return self.ownCallResult(result, ret_ty);
@@ -2654,6 +2708,44 @@ pub const Lowerer = struct {
         return self.ctx.buildIntConst(self.i64_ty, 0);
     }
 
+    fn moduleFieldSymbol(self: *Lowerer, func: NodeIdx) ?scope_mod.Symbol {
+        const fa = self.arena.get(func).field_access;
+        const object = self.arena.get(fa.object);
+        if (object.* != .identifier) return null;
+        const module_name = self.nameSlice(object.identifier);
+        if (self.locals.contains(module_name) or self.params.contains(module_name)) return null;
+        const module_sym = self.checker.scopes.scopes.items[0].symbols.get(module_name) orelse return null;
+        if (module_sym.kind != .module) return null;
+        const shared_scopes = self.checker.module_scopes orelse return null;
+        const target_scope = module_sym.module_scope orelse return null;
+        return shared_scopes.scopes.items[target_scope].symbols.get(self.nameSlice(fa.field));
+    }
+
+    fn lowerModuleFieldCall(
+        self: *Lowerer,
+        node_idx: NodeIdx,
+        sym: scope_mod.Symbol,
+        args: []const NodeIdx,
+        piped: ?NodeIdx,
+        hole: ?usize,
+    ) !api.Value {
+        const f = self.arena.get(sym.decl_node).fn_decl;
+        const name = self.nameSlice(f.name);
+        var vals = try self.lowerArgs(args, piped, hole);
+        defer vals.deinit(self.gpa);
+        const ret_ty = self.exprType(node_idx);
+        if (f.is_extern) return self.ctx.buildExternCall(name, self.irTypeFor(ret_ty), vals.items);
+        const fidx = self.registry.fn_by_node.get(sym.decl_node) orelse {
+            self.codegenError(node_idx, "function '{s}' has no lowering", .{name});
+            return self.ctx.buildIntConst(self.i64_ty, 0);
+        };
+        const env: ?api.Value = if (self.isEntryMainDecl(sym.decl_node))
+            null
+        else
+            try self.ctx.buildIntConst(self.i64_ty, 0);
+        return self.buildInternalCall(fidx, ret_ty, env, vals.items);
+    }
+
     fn lowerCall(self: *Lowerer, node_idx: NodeIdx, c: anytype) !api.Value {
         // A composition chain: the result of a prelude composition call is
         // applied (`compose(f, g)(x)`, `curry(f)(a)(b)`, `uncurry(h)(a, b)`).
@@ -2722,7 +2814,7 @@ pub const Lowerer = struct {
                 if (self.checker.instanceForCallee(func)) |inst| {
                     return self.lowerInstanceCall(node_idx, inst, args, piped, hole);
                 }
-                const fidx = self.fn_by_node.get(sym.decl_node) orelse {
+                const fidx = self.registry.fn_by_node.get(sym.decl_node) orelse {
                     self.codegenError(node_idx, "function '{s}' has no lowering", .{name});
                     return self.ctx.buildIntConst(self.i64_ty, 0);
                 };
@@ -2730,13 +2822,20 @@ pub const Lowerer = struct {
                 var vals = try self.lowerArgs(args, piped, hole);
                 defer vals.deinit(self.gpa);
                 // R14a: direct named calls pass a null env; `main` is exempt.
-                const env: ?api.Value = if (std.mem.eql(u8, name, "main"))
+                const env: ?api.Value = if (self.isEntryMainDecl(sym.decl_node))
                     null
                 else
                     try self.ctx.buildIntConst(self.i64_ty, 0);
                 return self.buildInternalCall(fidx, ret_ty, env, vals.items);
             },
             .field_access => {
+                if (self.moduleFieldSymbol(func)) |sym| {
+                    if (sym.kind != .function) {
+                        self.codegenError(node_idx, "module member is not a function", .{});
+                        return self.ctx.buildIntConst(self.i64_ty, 0);
+                    }
+                    return self.lowerModuleFieldCall(node_idx, sym, args, piped, hole);
+                }
                 // A struct field of fn type is an ordinary fn value; anything
                 // else that reached here as a callee is a non-callable field.
                 const sem = self.type_pool.get(self.exprType(func));
@@ -2771,7 +2870,7 @@ pub const Lowerer = struct {
         piped: ?NodeIdx,
         hole: ?usize,
     ) !api.Value {
-        const fidx = self.fn_by_node.get(inst.clone) orelse {
+        const fidx = self.registry.fn_by_node.get(inst.clone) orelse {
             self.codegenError(node_idx, "instance '{s}' has no lowering", .{inst.mangled});
             return self.ctx.buildIntConst(self.i64_ty, 0);
         };
@@ -2819,7 +2918,7 @@ pub const Lowerer = struct {
             self.codegenError(node_idx, "'{s}' is not a function", .{name});
             return self.ctx.buildIntConst(self.i64_ty, 0);
         }
-        const fidx = self.fn_by_node.get(sym.decl_node) orelse {
+        const fidx = self.registry.fn_by_node.get(sym.decl_node) orelse {
             self.codegenError(node_idx, "function '{s}' has no lowering", .{name});
             return self.ctx.buildIntConst(self.i64_ty, 0);
         };
@@ -2850,7 +2949,7 @@ pub const Lowerer = struct {
         const name = try std.fmt.allocPrint(self.gpa, "closure_{d}", .{self.closure_counter});
         defer self.gpa.free(name);
         self.closure_counter += 1;
-        const fidx = try self.addInternalFunction(name, ret_ir, fn_sem.function.param_types, 1, self.needsSret(ret_ty));
+        const fidx = try self.addInternalFunction(name, ret_ir, fn_sem.function.param_types, 1, self.needsSret(ret_ty), false);
         try self.all_functions.append(self.gpa, .{ .body = .{ .closure = node_idx }, .idx = fidx });
 
         // Env record: one slot per capture, each copied by value at the site
@@ -3290,7 +3389,7 @@ pub const Lowerer = struct {
             const sym = self.checker.scopes.scopes.items[0].symbols.get(name);
             if (sym != null and sym.?.kind == .function) {
                 const decl = sym.?.decl_node;
-                if (self.fn_by_node.get(decl)) |fidx| {
+                if (self.registry.fn_by_node.get(decl)) |fidx| {
                     return .{ .direct = .{
                         .fidx = fidx,
                         .ret = self.irTypeFor(self.checker.nodeType(decl)),
@@ -3505,7 +3604,7 @@ pub const Lowerer = struct {
         const name = try self.compositionName("compose");
         defer self.gpa.free(name);
         std.debug.assert(sem == .function);
-        const fidx = try self.addInternalFunction(name, ret, sem.function.param_types, 1, self.needsSret(ret_ty));
+        const fidx = try self.addInternalFunction(name, ret, sem.function.param_types, 1, self.needsSret(ret_ty), false);
         try self.all_functions.append(self.gpa, .{
             .body = .{ .composition = .{ .compose = .{ .f = f_capture, .g = g_capture } } },
             .idx = fidx,
@@ -3542,7 +3641,7 @@ pub const Lowerer = struct {
         const inner_name = try self.compositionName("curry_inner");
         defer self.gpa.free(inner_name);
         std.debug.assert(inner_sem == .function);
-        const inner_fidx = try self.addInternalFunction(inner_name, inner_ret, inner_sem.function.param_types, 1, self.needsSret(inner_ret_ty));
+        const inner_fidx = try self.addInternalFunction(inner_name, inner_ret, inner_sem.function.param_types, 1, self.needsSret(inner_ret_ty), false);
         try self.all_functions.append(self.gpa, .{
             .body = .{ .composition = .{ .curry_inner = .{ .f = f_capture, .a = a_capture } } },
             .idx = inner_fidx,
@@ -3553,7 +3652,7 @@ pub const Lowerer = struct {
         defer self.gpa.free(outer_name);
         const outer_sem = self.chainType(chain);
         std.debug.assert(outer_sem == .function);
-        const outer_fidx = try self.addInternalFunction(outer_name, inner_fv_ty, outer_sem.function.param_types, 1, false);
+        const outer_fidx = try self.addInternalFunction(outer_name, inner_fv_ty, outer_sem.function.param_types, 1, false, false);
         try self.all_functions.append(self.gpa, .{
             .body = .{ .composition = .{ .curry_outer = .{
                 .f = f_capture,
@@ -3593,7 +3692,7 @@ pub const Lowerer = struct {
         const name = try self.compositionName("curry_inner");
         defer self.gpa.free(name);
         std.debug.assert(inner_sem == .function);
-        const fidx = try self.addInternalFunction(name, inner_ret, inner_sem.function.param_types, 1, self.needsSret(inner_ret_ty));
+        const fidx = try self.addInternalFunction(name, inner_ret, inner_sem.function.param_types, 1, self.needsSret(inner_ret_ty), false);
         try self.all_functions.append(self.gpa, .{
             .body = .{ .composition = .{ .curry_inner = .{ .f = f_capture, .a = a_capture } } },
             .idx = fidx,
@@ -3627,7 +3726,7 @@ pub const Lowerer = struct {
         const name = try self.compositionName("uncurry");
         defer self.gpa.free(name);
         std.debug.assert(sem == .function);
-        const fidx = try self.addInternalFunction(name, ret, sem.function.param_types, 1, self.needsSret(ret_ty));
+        const fidx = try self.addInternalFunction(name, ret, sem.function.param_types, 1, self.needsSret(ret_ty), false);
         try self.all_functions.append(self.gpa, .{
             .body = .{ .composition = .{ .uncurry = .{ .h = h_capture, .ret = ret, .ret_ty = ret_ty } } },
             .idx = fidx,
@@ -4201,8 +4300,8 @@ pub const Lowerer = struct {
         self.block_terminated = true;
     }
 
-    fn nameSlice(self: *Lowerer, ref: StringRef) []const u8 {
-        return ref.slice(self.source);
+    fn nameSlice(self: *const Lowerer, ref: StringRef) []const u8 {
+        return self.arena.sourceSlice(ref, self.source);
     }
 
     fn codegenError(self: *Lowerer, node: NodeIdx, comptime fmt: []const u8, args: anytype) void {
@@ -4228,6 +4327,50 @@ pub fn lowerAll(
     var lowerer = try Lowerer.init(gpa, arena, source, type_pool, diagnostics, checker, ctx, test_mode);
     defer lowerer.deinit();
     try lowerer.run();
+}
+
+pub fn lowerGraph(
+    gpa: Allocator,
+    graph: *module_graph_mod.ModuleGraph,
+    checkers: []const *typecheck_mod.TypeChecker,
+    ctx: *api.Context,
+    test_mode: bool,
+) !void {
+    std.debug.assert(graph.modules.items.len == checkers.len);
+    const entry_module = graph.entry() orelse return;
+    const entry_id = graph.entry_module.?;
+    const registry = try LoweringRegistry.create(gpa);
+    defer registry.destroy(gpa);
+
+    var lowerers: std.ArrayList(Lowerer) = .empty;
+    defer {
+        for (lowerers.items) |*lowerer| lowerer.deinit();
+        lowerers.deinit(gpa);
+    }
+    try lowerers.ensureTotalCapacity(gpa, graph.modules.items.len);
+
+    for (graph.modules.items, 0..) |module, i| {
+        const is_entry = i == entry_id;
+        const lowerer = try Lowerer.initWithRegistry(
+            gpa,
+            &graph.arena,
+            module.source,
+            &graph.type_pool,
+            graph.diagnostics,
+            checkers[i],
+            ctx,
+            test_mode and is_entry,
+            registry,
+            false,
+            @intCast(i),
+            entry_module.source_id,
+        );
+        lowerers.appendAssumeCapacity(lowerer);
+    }
+
+    for (lowerers.items) |*lowerer| try lowerer.declareModule();
+    for (lowerers.items) |*lowerer| try lowerer.lowerBodies();
+    if (test_mode) try lowerers.items[entry_id].generateTestMain();
 }
 
 // ============================================================================
@@ -4381,6 +4524,70 @@ fn findTestFunction(res: *TestResult, name: []const u8) api.FunctionIdx {
         if (std.mem.eql(u8, res.ctx.getFunctionName(fidx), name)) return fidx;
     }
     unreachable;
+}
+
+test "lower: module graph emits direct cross-module calls with unique symbols" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "main.wfr", .data =
+        \\import math as m
+        \\fn main() -> i32 { return m.value(2, 3) - 10 }
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "math.wfr", .data =
+        \\import ops
+        \\fn value(a: i32, b: i32) -> i32 { return ops.value(a, b) * 2 }
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ops.wfr", .data =
+        \\fn value(a: i32, b: i32) -> i32 { return a + b }
+    });
+
+    var diagnostics = diag.Diagnostics.init(std.testing.allocator);
+    diagnostics.owns_messages = true;
+    defer diagnostics.deinit();
+    var graph = module_graph_mod.ModuleGraph.init(std.testing.allocator, &diagnostics);
+    defer graph.deinit();
+    try graph.load(std.testing.io, tmp.dir, "main.wfr");
+    try std.testing.expect(!diagnostics.hasErrors());
+
+    var checkers: std.ArrayList(*typecheck_mod.TypeChecker) = .empty;
+    defer {
+        for (checkers.items) |checker| {
+            checker.deinit();
+            std.testing.allocator.destroy(checker);
+        }
+        checkers.deinit(std.testing.allocator);
+    }
+    for (graph.modules.items) |module| {
+        const checker = try std.testing.allocator.create(typecheck_mod.TypeChecker);
+        checker.* = typecheck_mod.TypeChecker.initInGraph(
+            std.testing.allocator,
+            &graph.arena,
+            module.source,
+            &graph.type_pool,
+            &diagnostics,
+            &graph.scopes,
+            module.scope,
+            module.node,
+        );
+        try checkers.append(std.testing.allocator, checker);
+        try checker.check();
+    }
+    try std.testing.expect(!diagnostics.hasErrors());
+
+    const ctx = try api.Context.init(std.testing.allocator, .linux_x86_64);
+    defer ctx.deinit();
+    try lowerGraph(std.testing.allocator, &graph, checkers.items, ctx, false);
+    try std.testing.expect(!diagnostics.hasErrors());
+
+    var buf: [32768]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try ctx.print(&writer);
+    const text = buf[0..writer.end];
+    try std.testing.expect(std.mem.indexOf(u8, text, "fn @main()") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "fn @__wfr_m1_value(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "fn @__wfr_m2_value(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "call @fn1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "call @fn2") != null);
 }
 
 test "lower: int return" {

@@ -177,8 +177,25 @@ enum Result[T, E]{ Ok(T)     Err(E) }
 <import_decl> ::= 'import' <identifier> ( '::' <identifier> )* ( 'as' <identifier> )?
 ```
 
-`import math`, `import utils as u`, `import os::path` (namespace import re-exported as `path`).
-From `examples/imports.wfr`.
+A single-component `import math` loads `math.wfr` relative to the file containing the
+import. Imports are followed recursively and each normalized file path is loaded once.
+The import binds the module's final path component, or the name after `as`, in the
+importing module's root scope. Direct non-generic functions are called through that
+binding with field syntax:
+
+```wfr
+import math
+import utils as u
+
+fn main() -> i32 {
+    return math.abs(-5) + u.increment(1)
+}
+```
+
+Imported declarations are not flattened into the importing module's unqualified scope.
+Import cycles and unreadable files are compile errors. Multi-component paths such as
+`import os::path` are parsed, but the file loader currently accepts single-component
+imports only. `examples/imports.wfr` is a complete three-file example.
 
 ### 4.6 Statements & bindings
 

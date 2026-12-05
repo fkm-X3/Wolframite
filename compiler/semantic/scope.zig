@@ -45,6 +45,9 @@ pub const Symbol = struct {
     type_idx: TypeIdx,
     /// Set only for `.prelude_fn`; `PreludeSlot.none` otherwise.
     prelude: PreludeSlot = PreludeSlot.none,
+    /// Root scope and AST root of the imported module for `.module` symbols.
+    module_scope: ?u32 = null,
+    module_node: ast.NodeIdx = ast.NodeIdx.none,
 
     /// The name to print in a diagnostic.
     ///

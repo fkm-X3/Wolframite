@@ -375,8 +375,9 @@ fn f(env: &Env_f, p0: T0, ..., pn: Tn) -> R
   env layout; the caller never needs it. This is what makes `fn(T)->U` safe as a
   first-class type without type erasure or a vtable: the env pointer is opaque at call
   sites (it is just argument 0) and meaningful only inside the lifted callee.
-- **R14c.** Call sites and callees are always in the same module and same toolchain, so
-  this is an internal ABI; nothing else observes it.
+- **R14c.** Call sites and callees are in the same compilation graph and toolchain, so
+  this is an internal ABI; nothing else observes it. Direct calls may cross module
+  boundaries without changing the hidden-env convention.
 
 **Consequence (no thunks).** A plain `fn` referenced as a value uses its own address as
 `fn_ptr`; there is no wrapper function and no thunk. A non-capturing closure's lifted fn
@@ -1043,6 +1044,26 @@ runtime-only fn writing `x` + newline to stdout:
   runtime-owned descriptor and copied decimal bytes; the result is an ordinary `String`
   under R60 and can be printed, concatenated, compared, indexed, or sliced. Allocation
   failure terminates rather than returning a null slice.
+- **R62 (recursive module graph).** One source file is one module. A single-component
+  `import x` resolves to `x.wfr` relative to the importing file and is followed
+  recursively. Normalized paths identify modules, so repeated and diamond imports share
+  one AST, source record, root scope, and lowering. An edge to a module already on the
+  active loading stack is an import-cycle error at the importing declaration; the
+  diagnostic names the cycle and uses the importing file's source location.
+- **R62a (module bindings and direct calls).** Each module has a distinct root scope with
+  its own prelude. An import binds the final path component, or its `as` alias, as a
+  module symbol in the importing root scope; it does not inject the target's declarations
+  as unqualified names. For a direct non-generic call `module.name(args)`, `name` resolves
+  in the target root scope, argument and return checking use the shared type pool, and
+  lowering uses the ordinary direct internal-call ABI. This is module-qualified access,
+  not struct field access or method dispatch. Unknown members, duplicate aliases, and
+  declarations that collide with an import binding are errors.
+- **R62b (graph source identity and emission).** Every AST string reference retains its
+  source-file identity, and diagnostics retain the corresponding path and text. A graph
+  compilation shares one AST arena, type pool, scope graph, and emission context. Every
+  non-entry module-owned symbol has a deterministic module-qualified internal name so
+  identical source names in different files cannot collide; only the entry module's
+  `main` retains its entry-point spelling.
 
 ## 11. Conformance checklist
 
@@ -1061,6 +1082,7 @@ Each `docs/syntax.md` surface construct and its binding rule:
 | `wfr_std` allocation, memory, portable standard I/O, and exit | R59–R59c |
 | `String` as `[]u8`, `char` as `u8`, string operations and helpers | R60–R60a |
 | signed and unsigned integer-to-string conversion | R61 |
+| recursive sibling imports, aliases, and direct cross-module calls | R62–R62b |
 | `compose`/`curry`/`id`/`pipe` zero-cost | R31 |
 | `\|>` pipe + hole | R30 |
 | `print` IO prelude | R39 |

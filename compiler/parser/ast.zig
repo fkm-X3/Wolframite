@@ -1,8 +1,16 @@
 const std = @import("std");
 
+pub const SourceId = u32;
+
+pub const SourceFile = struct {
+    path: []const u8,
+    text: []const u8,
+};
+
 pub const StringRef = struct {
     start: u32,
     end: u32,
+    source_id: SourceId = 0,
 
     pub fn slice(self: StringRef, source: []const u8) []const u8 {
         return source[self.start..self.end];
@@ -197,6 +205,7 @@ pub const AstArena = struct {
     nodes: std.ArrayListUnmanaged(Node),
     allocator: std.mem.Allocator,
     list_allocs: std.ArrayListUnmanaged([]NodeIdx),
+    sources: std.ArrayListUnmanaged(SourceFile) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) AstArena {
         var arena = AstArena{
@@ -214,6 +223,27 @@ pub const AstArena = struct {
         }
         self.list_allocs.deinit(self.allocator);
         self.nodes.deinit(self.allocator);
+        self.sources.deinit(self.allocator);
+    }
+
+    pub fn addSource(self: *AstArena, path: []const u8, text: []const u8) !SourceId {
+        const id: SourceId = @intCast(self.sources.items.len);
+        try self.sources.append(self.allocator, .{ .path = path, .text = text });
+        return id;
+    }
+
+    pub fn sourceFile(self: *const AstArena, id: SourceId) ?SourceFile {
+        if (id >= self.sources.items.len) return null;
+        return self.sources.items[id];
+    }
+
+    pub fn sourceText(self: *const AstArena, ref: StringRef, fallback: []const u8) []const u8 {
+        const file = self.sourceFile(ref.source_id) orelse return fallback;
+        return file.text;
+    }
+
+    pub fn sourceSlice(self: *const AstArena, ref: StringRef, fallback: []const u8) []const u8 {
+        return ref.slice(self.sourceText(ref, fallback));
     }
 
     pub fn append(self: *AstArena, node: Node) !NodeIdx {

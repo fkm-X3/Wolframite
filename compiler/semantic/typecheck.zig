@@ -147,6 +147,7 @@ pub const TypeChecker = struct {
     type_pool: *TypePool,
     diagnostics: *diag.Diagnostics,
     module_node: NodeIdx,
+    module_scopes: ?*const scope_mod.ScopeStack = null,
 
     node_types: std.ArrayListUnmanaged(TypeIdx),
     scopes: scope_mod.ScopeStack,
@@ -250,6 +251,33 @@ pub const TypeChecker = struct {
         resolver_scopes: *const scope_mod.ScopeStack,
         module_node: NodeIdx,
     ) TypeChecker {
+        return initInternal(allocator, arena, source, type_pool, diagnostics, resolver_scopes, 0, module_node, null);
+    }
+
+    pub fn initInGraph(
+        allocator: Allocator,
+        arena: *AstArena,
+        source: []const u8,
+        type_pool: *TypePool,
+        diagnostics: *diag.Diagnostics,
+        resolver_scopes: *const scope_mod.ScopeStack,
+        module_scope: u32,
+        module_node: NodeIdx,
+    ) TypeChecker {
+        return initInternal(allocator, arena, source, type_pool, diagnostics, resolver_scopes, module_scope, module_node, resolver_scopes);
+    }
+
+    fn initInternal(
+        allocator: Allocator,
+        arena: *AstArena,
+        source: []const u8,
+        type_pool: *TypePool,
+        diagnostics: *diag.Diagnostics,
+        resolver_scopes: *const scope_mod.ScopeStack,
+        resolver_module_scope: u32,
+        module_node: NodeIdx,
+        module_scopes: ?*const scope_mod.ScopeStack,
+    ) TypeChecker {
         const void_ty = type_pool.add(.void) catch @panic("OOM");
         const bool_ty = type_pool.add(.bool_type) catch @panic("OOM");
         const i8_ty = type_pool.add(.{ .int = .{ .signed = true, .bits = 8 } }) catch @panic("OOM");
@@ -273,7 +301,7 @@ pub const TypeChecker = struct {
         var scopes = scope_mod.ScopeStack.init(allocator);
         const module_scope = scopes.pushScope(null) catch @panic("OOM");
         if (resolver_scopes.scopeCount() > 0) {
-            var it = resolver_scopes.scopes.items[0].symbols.iterator();
+            var it = resolver_scopes.scopes.items[resolver_module_scope].symbols.iterator();
             while (it.next()) |entry| {
                 scopes.insert(entry.key_ptr.*, entry.value_ptr.*) catch @panic("OOM");
             }
@@ -288,6 +316,7 @@ pub const TypeChecker = struct {
             .diagnostics = diagnostics,
             .scopes = scopes,
             .module_node = module_node,
+            .module_scopes = module_scopes,
             .node_types = node_types,
             .fn_ret_type = void_ty,
             .in_function = false,
@@ -390,7 +419,7 @@ pub const TypeChecker = struct {
     }
 
     fn nameSlice(self: *const TypeChecker, ref: StringRef) []const u8 {
-        return ref.slice(self.source);
+        return self.arena.sourceSlice(ref, self.source);
     }
 
     fn errorAt(self: *TypeChecker, node: NodeIdx, comptime fmt: []const u8, args: anytype) void {
@@ -2195,6 +2224,10 @@ pub const TypeChecker = struct {
                 return self.inferCallType(expr_idx, c);
             },
             .field_access => |fa| {
+                if (self.moduleSymbolForField(expr_idx) != null) {
+                    self.errorAt(expr_idx, "module member access is only supported for direct function calls", .{});
+                    return self.void_ty;
+                }
                 const obj_ty = self.inferExprType(fa.object);
                 const obj_sem_type = self.type_pool.get(obj_ty);
                 if (self.isBuiltinLenField(fa)) return self.i32_ty;
@@ -3830,8 +3863,42 @@ pub const TypeChecker = struct {
     /// (`f(x)` where `f` holds a `fn(...)`). There is no method dispatch —
     /// `recv.f(...)` is a field read typed by `inferExprType`, then a fn-value
     /// call.
+    fn moduleSymbolForField(self: *TypeChecker, expr_idx: NodeIdx) ?scope_mod.Symbol {
+        const fa = self.arena.get(expr_idx).field_access;
+        const object = self.arena.get(fa.object);
+        if (object.* != .identifier) return null;
+        const name = self.nameSlice(object.identifier);
+        const sym = self.scopes.lookup(name, self.scopes.currentScope()) orelse return null;
+        return if (sym.kind == .module) sym else null;
+    }
+
+    fn moduleFieldSymbol(self: *TypeChecker, expr_idx: NodeIdx) ?scope_mod.Symbol {
+        const module_sym = self.moduleSymbolForField(expr_idx) orelse return null;
+        const shared_scopes = self.module_scopes orelse return null;
+        const target_scope = module_sym.module_scope orelse return null;
+        const fa = self.arena.get(expr_idx).field_access;
+        return shared_scopes.scopes.items[target_scope].symbols.get(self.nameSlice(fa.field));
+    }
+
     fn inferCallType(self: *TypeChecker, expr_idx: NodeIdx, c: anytype) TypeIdx {
         const callee = self.arena.get(c.func);
+        if (callee.* == .field_access and self.moduleSymbolForField(c.func) != null) {
+            const sym = self.moduleFieldSymbol(c.func) orelse {
+                for (c.args.indices) |arg| _ = self.inferExprType(arg);
+                return self.void_ty;
+            };
+            if (sym.kind != .function) {
+                self.errorAt(expr_idx, "module member '{s}' is not a function", .{self.nameSlice(callee.field_access.field)});
+                for (c.args.indices) |arg| _ = self.inferExprType(arg);
+                return self.void_ty;
+            }
+            if (self.isGenericDecl(sym.decl_node)) {
+                self.errorAt(expr_idx, "cross-module generic calls are not supported", .{});
+                for (c.args.indices) |arg| _ = self.inferExprType(arg);
+                return self.void_ty;
+            }
+            return self.checkDirectCall(expr_idx, sym, c.args);
+        }
         if (callee.* == .identifier) {
             const name = self.nameSlice(callee.identifier);
             if (ast.findEnumVariant(self.arena, self.source, self.module_node, name)) |vi| {

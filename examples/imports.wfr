@@ -1,7 +1,7 @@
-import math
-import utils as u
-import os::path
+import import_math as math
 
 fn main() -> i32 {
+    let result = math.twice_sum(2, 3)
+    if (result != 10) { return 1 }
     return 0
 }

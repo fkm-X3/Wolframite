@@ -44,6 +44,8 @@ pub const Parser = struct {
     arena: *ast.AstArena,
     diagnostics: *diag.Diagnostics,
     allocator: Allocator,
+    source_id: ast.SourceId = 0,
+    source_path: []const u8 = "",
     /// `?` is a postfix operator on expressions and never part of a type
     /// (`docs/syntax.md` §4.13, §4.17). Set while a type reference is parsed so
     /// `x: i32?` is reported instead of silently typing as `i32`.
@@ -60,6 +62,18 @@ pub const Parser = struct {
         arena: *ast.AstArena,
         diagnostics: *diag.Diagnostics,
     ) Parser {
+        return initWithSourceId(allocator, tokens, source, arena, diagnostics, 0, "");
+    }
+
+    pub fn initWithSourceId(
+        allocator: Allocator,
+        tokens: []const Token,
+        source: []const u8,
+        arena: *ast.AstArena,
+        diagnostics: *diag.Diagnostics,
+        source_id: ast.SourceId,
+        source_path: []const u8,
+    ) Parser {
         return .{
             .tokens = tokens,
             .pos = 0,
@@ -67,6 +81,8 @@ pub const Parser = struct {
             .arena = arena,
             .diagnostics = diagnostics,
             .allocator = allocator,
+            .source_id = source_id,
+            .source_path = source_path,
         };
     }
 
@@ -170,8 +186,8 @@ pub const Parser = struct {
         }
     }
 
-    fn makeStringRef(_: *const Parser, tok: Token) StringRef {
-        return .{ .start = tok.start, .end = tok.end };
+    fn makeStringRef(self: *const Parser, tok: Token) StringRef {
+        return .{ .start = tok.start, .end = tok.end, .source_id = self.source_id };
     }
 
     fn appendNode(self: *Parser, node: Node) NodeIdx {
@@ -184,7 +200,8 @@ pub const Parser = struct {
         const msg = std.fmt.allocPrint(self.allocator, fmt, args) catch |err| {
             std.debug.panic("OOM in parser error: {s}", .{@errorName(err)});
         };
-        const loc = diag.locationFromOffset(self.source, tok.start);
+        var loc = diag.locationFromOffset(self.source, tok.start);
+        if (self.source_path.len != 0) loc.source_file = .{ .path = self.source_path, .text = self.source };
         self.diagnostics.add(.@"error", .parser, msg, loc) catch {};
     }
 
