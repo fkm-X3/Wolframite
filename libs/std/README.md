@@ -57,13 +57,15 @@ Conventions:
 | `wfr_std_string_compare` | `i32 (*const String, *const String)` | Lexicographic byte order: `-1`/`0`/`1`. |
 | `wfr_std_string_eq` | `i32 (*const String, *const String)` | Byte-wise equality, not address equality. |
 | `wfr_std_string_concat` | `*String (*const String, *const String)` | Runtime-owned descriptor and copied bytes. |
+| `wfr_std_itoa` | `*String (i64)` | Runtime-owned decimal String, including the sign of negative values. |
+| `wfr_std_utoa` | `*String (u64)` | Runtime-owned decimal String across the full unsigned range. |
 | `wfr_std_panic` | `noreturn (*const String)` | `panic: <msg>` to stderr, exit status `1`. |
 | `wfr_std_memcpy` | `i64 ([*]u8, [*]const u8, usize)` | Non-overlapping byte copy, returns the count. |
 | `wfr_std_memset` | `i64 ([*]u8, u8, usize)` | Byte fill, returns the count. |
 
 Descriptors `0`/`1`/`2` are portable stdin/stdout/stderr on both targets. `print` routes
-through `wfr_std_write`. The prelude exposes `print`, `assert`, and the string helpers;
-`alloc`, `free`, and the other low-level operations require explicit extern declarations.
+through `wfr_std_write`. The prelude exposes `print`, `assert`, the string helpers, `itoa`,
+and `utoa`; `alloc`, `free`, and the other low-level operations require explicit extern declarations.
 
 ## String and slice layout
 

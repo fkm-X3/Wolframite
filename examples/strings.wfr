@@ -55,7 +55,18 @@ fn main() -> i32 {
         return 11
     }
 
+    let signed = itoa(-9223372036854775807 - 1)
+    let unsigned = utoa((-1 as i64) as u64)
+    if signed != "-9223372036854775808" {
+        return 12
+    }
+    if unsigned != "18446744073709551615" {
+        return 13
+    }
+
     print(combined)
+    print(signed)
+    print(unsigned)
     print("strings ok")
     return 0
 }

@@ -174,6 +174,22 @@ pub const roster: []const PreludeFn = &.{
         .params = &.{},
         .return_type = .void,
     },
+    .{
+        .name = "itoa",
+        .kind = .io,
+        .symbol = "wfr_std_itoa",
+        .shape = null,
+        .params = &.{.i64},
+        .return_type = .string,
+    },
+    .{
+        .name = "utoa",
+        .kind = .io,
+        .symbol = "wfr_std_utoa",
+        .shape = null,
+        .params = &.{.u64},
+        .return_type = .string,
+    },
 };
 
 /// The prelude entry named `name`, or null when `name` is ordinary.
@@ -223,6 +239,24 @@ test "string helpers are runtime entries with value results" {
     try testing.expectEqual(ParamType.bool, eq.return_type);
     const len = lookup("string_len").?;
     try testing.expectEqual(ParamType.i64, len.return_type);
+}
+
+test "integer conversion helpers are runtime entries returning Strings" {
+    const signed = lookup("itoa").?;
+    try testing.expectEqual(Kind.io, signed.kind);
+    try testing.expectEqualStrings("wfr_std_itoa", signed.symbol.?);
+    try testing.expectEqual(@as(usize, 1), signed.params.len);
+    try testing.expectEqual(ParamType.i64, signed.params[0]);
+    try testing.expectEqual(ParamType.string, signed.return_type);
+    try testing.expect(!signed.returnsVoid());
+
+    const unsigned = lookup("utoa").?;
+    try testing.expectEqual(Kind.io, unsigned.kind);
+    try testing.expectEqualStrings("wfr_std_utoa", unsigned.symbol.?);
+    try testing.expectEqual(@as(usize, 1), unsigned.params.len);
+    try testing.expectEqual(ParamType.u64, unsigned.params[0]);
+    try testing.expectEqual(ParamType.string, unsigned.return_type);
+    try testing.expect(!unsigned.returnsVoid());
 }
 
 test "the composition roster is the five ADR-0001 entries" {

@@ -22,23 +22,17 @@ pub fn decimalI64(buf: []u8, value: i64) []const u8 {
     // Negate through the bit pattern: `0 - minInt(i64)` overflows, and
     // `~value +% 1` overflows too when it is done in signed arithmetic.
     const magnitude: u64 = if (value < 0) @as(u64, @bitCast(~value)) +% 1 else @intCast(value);
+    if (value >= 0) return writeDecimal(buf, magnitude);
+    if (buf.len == 0) return buf;
 
-    var digits: [u64_max_len]u8 = undefined;
-    var index: usize = digits.len;
-    index = writeDigits(digits[0..index], magnitude, 10);
-
-    if (value < 0 and index > 0) {
-        index -= 1;
-        digits[index] = '-';
-    }
-    return copyOut(buf, digits[index..]);
+    buf[0] = '-';
+    const digits = writeDecimal(buf[1..], magnitude);
+    return buf[0 .. digits.len + 1];
 }
 
 /// Write `value` in base 10 into `buf`, returning the digits written.
 pub fn decimalU64(buf: []u8, value: u64) []const u8 {
-    var digits: [u64_max_len]u8 = undefined;
-    const index = writeDigits(digits[0..], value, 10);
-    return copyOut(buf, digits[index..]);
+    return writeDecimal(buf, value);
 }
 
 /// Write `value` in base 16 with a `0x` prefix into `buf`.
@@ -74,6 +68,42 @@ pub fn decimalF64(buf: []u8, value: f64) []const u8 {
     var writer: std.Io.Writer = .fixed(buf);
     writer.print("{d}", .{value}) catch return buf[0..0];
     return buf[0..writer.end];
+}
+
+/// Write the leading decimal digits through a moving pointer, then reverse
+/// them in place. No temporary digit array is needed, and a short buffer keeps
+/// the most significant digits.
+fn writeDecimal(buf: []u8, value: u64) []const u8 {
+    var total: usize = 1;
+    var remaining = value;
+    while (remaining >= 10) : (total += 1) remaining /= 10;
+
+    const take = @min(buf.len, total);
+    var skip = total - take;
+    var rest = value;
+    while (skip != 0) : (skip -= 1) rest /= 10;
+
+    var out = buf.ptr;
+    var written: usize = 0;
+    while (written < take) : (written += 1) {
+        const digit: u8 = @intCast(rest % 10);
+        out[0] = '0' + digit;
+        out += 1;
+        rest /= 10;
+    }
+
+    if (take >= 2) {
+        var left = buf.ptr;
+        var right = buf.ptr + take - 1;
+        while (@intFromPtr(left) < @intFromPtr(right)) {
+            const tmp = left[0];
+            left[0] = right[0];
+            right[0] = tmp;
+            left += 1;
+            right -= 1;
+        }
+    }
+    return buf[0..take];
 }
 
 /// Fill `scratch` from the right with `value` in `base`, returning the index

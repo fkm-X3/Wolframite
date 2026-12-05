@@ -144,6 +144,28 @@ export fn wfr_std_string_eq(a: *const String, b: *const String) i32 {
     return if (wfr_std_string_compare(a, b) == 0) 1 else 0;
 }
 
+/// Allocate a runtime-owned String containing `value` in decimal.
+export fn wfr_std_itoa(value: i64) *String {
+    var buf: [fmt.i64_max_len]u8 = undefined;
+    return copyDecimalString(fmt.decimalI64(&buf, value));
+}
+
+/// Allocate a runtime-owned String containing `value` in decimal.
+export fn wfr_std_utoa(value: u64) *String {
+    var buf: [fmt.u64_max_len]u8 = undefined;
+    return copyDecimalString(fmt.decimalU64(&buf, value));
+}
+
+fn copyDecimalString(bytes: []const u8) *String {
+    const allocation = wfr_std_alloc(@sizeOf(String) + bytes.len);
+    if (allocation == 0) terminateWithPanic("integer conversion allocation failed");
+    const result: *String = @ptrFromInt(allocation);
+    const data: [*]u8 = @ptrFromInt(allocation + @sizeOf(String));
+    result.* = .{ .data = data, .len = @intCast(bytes.len) };
+    std.mem.copyForwards(u8, data[0..bytes.len], bytes);
+    return result;
+}
+
 /// Allocate one runtime-owned descriptor and byte range containing `a ++ b`.
 /// The returned pointer is the representation expected by a Wolframite slice
 /// value. Allocation failure is fatal because the safe String type cannot
@@ -359,6 +381,24 @@ test "string_concat copies both byte ranges into runtime-owned storage" {
     defer wfr_std_free(@intFromPtr(empty_joined));
     try testing.expectEqual(@as(i64, 0), empty_joined.len);
     try testing.expectEqual(@as(usize, 0), bytesOf(empty_joined).len);
+}
+
+test "integer conversion returns runtime-owned decimal strings" {
+    const zero = wfr_std_itoa(0);
+    defer wfr_std_free(@intFromPtr(zero));
+    try testing.expectEqualStrings("0", bytesOf(zero));
+
+    const negative = wfr_std_itoa(std.math.minInt(i64));
+    defer wfr_std_free(@intFromPtr(negative));
+    try testing.expectEqualStrings("-9223372036854775808", bytesOf(negative));
+
+    const positive = wfr_std_itoa(std.math.maxInt(i64));
+    defer wfr_std_free(@intFromPtr(positive));
+    try testing.expectEqualStrings("9223372036854775807", bytesOf(positive));
+
+    const unsigned = wfr_std_utoa(std.math.maxInt(u64));
+    defer wfr_std_free(@intFromPtr(unsigned));
+    try testing.expectEqualStrings("18446744073709551615", bytesOf(unsigned));
 }
 
 test "write and read report failure on a bad descriptor" {

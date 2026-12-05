@@ -5249,6 +5249,23 @@ test "lower: string operators and helpers call the runtime" {
     try std.testing.expect(std.mem.indexOf(u8, text, "icmp slt") != null);
 }
 
+test "lower: integer conversion helpers call the runtime" {
+    var res = try checkLower(std.testing.allocator,
+        \\fn signed() -> String {
+        \\    return itoa(-42)
+        \\}
+        \\fn unsigned(value: u64) -> String {
+        \\    return utoa(value)
+        \\}
+    );
+    defer res.deinit();
+
+    var buf: [16384]u8 = undefined;
+    const text = res.text(&buf);
+    try std.testing.expect(std.mem.indexOf(u8, text, "extern_call wfr_std_itoa(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "extern_call wfr_std_utoa(") != null);
+}
+
 test "lower: char and String use their byte and slice representations" {
     var res = try checkLower(std.testing.allocator,
         \\fn first(text: []u8) -> char {

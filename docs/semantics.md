@@ -700,9 +700,9 @@ runtime-only fn writing `x` + newline to stdout:
   It is not zero-cost-monomorphized — it is IO.
 - **R39b.** `print` in any comptime context is a compile error ("cannot call IO prelude at
   comptime").
-- **R39c.** `print` is the only prelude fn that is not a composition fn; it obeys §9.2's
-  name reservation (R31d). Formatted or other IO functions are outside the prelude
-  (future stdlib).
+- **R39c.** `print` and the other runtime-prelude helpers obey §9.2's name reservation
+  (R31d). Integer-to-string conversion is specified by R61; other formatted IO functions
+  are outside the prelude (future stdlib).
 
 ## 10. Interaction rules
 
@@ -1036,6 +1036,13 @@ runtime-only fn writing `x` + newline to stdout:
   `string_compare(String, String) -> i32`, and `string_eq(String, String) -> bool`, backed
   by their corresponding runtime symbols. The runtime's C predicate result is `i32`; the
   prelude equality helper normalizes it to `bool`.
+- **R61 (integer-to-string conversion).** The prelude exposes `itoa(i64) -> String` and
+  `utoa(u64) -> String`, lowered as direct extern calls to `wfr_std_itoa` and
+  `wfr_std_utoa`. The runtime renders base ten without leading zeroes, includes `-` for
+  negative signed inputs, and covers both full 64-bit ranges. Every call returns a new
+  runtime-owned descriptor and copied decimal bytes; the result is an ordinary `String`
+  under R60 and can be printed, concatenated, compared, indexed, or sliced. Allocation
+  failure terminates rather than returning a null slice.
 
 ## 11. Conformance checklist
 
@@ -1053,6 +1060,7 @@ Each `docs/syntax.md` surface construct and its binding rule:
 | `extern fn` declarations, direct C calls, and extern return values | R17, R55b, R58–R58b |
 | `wfr_std` allocation, memory, portable standard I/O, and exit | R59–R59c |
 | `String` as `[]u8`, `char` as `u8`, string operations and helpers | R60–R60a |
+| signed and unsigned integer-to-string conversion | R61 |
 | `compose`/`curry`/`id`/`pipe` zero-cost | R31 |
 | `\|>` pipe + hole | R30 |
 | `print` IO prelude | R39 |

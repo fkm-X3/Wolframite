@@ -136,6 +136,7 @@ runtime also exports these convenience functions:
 | `wfr_std_string_compare(String, String)` | Return `-1`, `0`, or `1` for lexicographic byte order. |
 | `wfr_std_string_eq(String, String)` | Return `1` for equal bytes and `0` otherwise; the prelude's `string_eq` normalizes this to `bool`. |
 | `wfr_std_string_concat(String, String)` | Allocate and return a new descriptor and copied byte range containing both inputs. |
+| `wfr_std_itoa(i64)`, `wfr_std_utoa(u64)` | Allocate and return a String containing the complete decimal representation, including `-` for negative signed values. |
 | `wfr_std_assert(bool)` | Write an assertion panic and exit with status `1` when false. |
 | `wfr_std_panic(String)` | Write `panic: ` and the message to stderr, then exit with status `1`. |
 | `wfr_std_flush()` | No-op; runtime writes are not buffered across calls. |
@@ -150,6 +151,12 @@ returns the descriptor pointer. The copied bytes never alias either input. Size 
 or allocation failure writes a panic and exits with status `1`, since a safe slice cannot
 represent a null result. The runtime owns this storage; manual `free` is not exposed by the
 prelude.
+
+Integer conversion uses the same ownership model. `wfr_std_itoa` covers the full signed
+64-bit range, including `-9223372036854775808`; `wfr_std_utoa` covers the full unsigned
+64-bit range through `18446744073709551615`. Each call copies the complete decimal text into
+a new descriptor-and-data allocation. Allocation failure terminates through the runtime
+panic path. The prelude exposes these as `itoa(i64) -> String` and `utoa(u64) -> String`.
 
 ## Building and verification
 

@@ -866,6 +866,9 @@ each lowers through the closure machinery and monomorphizes to direct calls / st
   lexicographic byte order through `wfr_std_string_compare`.
 - `string_eq(a: String, b: String) -> bool` — reports byte equality through
   `wfr_std_string_eq`.
+- `itoa(value: i64) -> String` / `utoa(value: u64) -> String` — allocate and return the
+  decimal representation through `wfr_std_itoa` / `wfr_std_utoa`. The result is runtime-owned
+  and can be printed, concatenated, compared, indexed, or sliced like any other `String`.
 
 ### 6.3 Comptime builtins
 
@@ -882,7 +885,7 @@ The grammar above is the target for every rewritten example:
 | `functions.wfr` | fn decl, block + `=` shorthand, no-return fn, call nesting |
 | `externs.wfr` | bodyless `extern fn` declarations, direct calls, scalar extern return values |
 | `runtime.wfr` | runtime allocation/free, raw buffer initialization, portable stdout, explicit process exit |
-| `strings.wfr` | `String`/`[]u8` aliasing, `char`/`u8`, checked byte indexing and iteration, content comparison, runtime concat and helpers |
+| `strings.wfr` | `String`/`[]u8` aliasing, `char`/`u8`, checked byte indexing and iteration, content comparison, runtime concat, string helpers, signed/unsigned decimal conversion |
 | `variables.wfr` | `let`/`mut`, annotations, assignment, inference |
 | `control_flow.wfr` | `if` expr, labeled `while`/`for in a..b`, targeted `break`/`continue`, `defer`, block |
 | `unreachable.wfr` | `unreachable` statement, non-void function terminated by a trap |

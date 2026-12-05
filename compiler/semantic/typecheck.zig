@@ -5476,6 +5476,27 @@ test "typecheck: string concatenation comparison and prelude helpers" {
     try std.testing.expect(!res.diagnostics.hasErrors());
 }
 
+test "typecheck: integer conversion helpers return Strings" {
+    var res = try runCheck(std.testing.allocator,
+        \\fn main() -> String {
+        \\    let signed: String = itoa(-42)
+        \\    let unsigned: String = utoa(42)
+        \\    return signed + unsigned
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(!res.diagnostics.hasErrors());
+
+    var wrong_type = try runCheck(std.testing.allocator,
+        \\fn main() -> String {
+        \\    return itoa("42")
+        \\}
+    );
+    defer deinitCheck(&wrong_type);
+    try std.testing.expect(wrong_type.diagnostics.hasErrors());
+    try std.testing.expect(hasMessage(&wrong_type.diagnostics, "'itoa' expects 'i64', got 'String'"));
+}
+
 test "typecheck: character literals contain exactly one byte" {
     var res = try runCheck(std.testing.allocator,
         \\fn main() {
