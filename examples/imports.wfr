@@ -5,3 +5,7 @@ fn main() -> i32 {
     if (result != 10) { return 1 }
     return 0
 }
+
+test "entry module" {
+    assert(math.twice_sum(1, 2) == 6)
+}

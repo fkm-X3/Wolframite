@@ -1,9 +1,9 @@
 //! ore — the Wolframite package manager.
 //!
-//! Currently a single-file build tool wrapping the full compiler pipeline
-//! (see `compile.zig`), with package scaffolding (`init`), a run mode that
-//! compiles to an object + links via Ferro (`run`, `build --emit-bin`),
-//! zero-config cross-compilation to a target triple
+//! A multi-file build tool wrapping the full compiler pipeline (see
+//! `compile.zig`). Builds follow an entry's recursive import graph, link via
+//! Ferro, and execute previously built programs with `run`. Also provides
+//! package scaffolding (`init`), zero-config cross-compilation to a target triple
 //! (`build --target <triple>`, see `docs/cross-compilation.md`), and a
 //! self-update command that installs new ore releases (which bundle the
 //! compiler) from GitHub (`update`).
@@ -968,7 +968,7 @@ fn printHelp(io: Io) void {
     printOut(io,
         \\ore {s} — the Wolframite package manager
         \\
-        \\Compiles and runs single Wolframite source files today; dependency
+        \\Compiles Wolframite entry files and their recursive imports; dependency
         \\management is on the roadmap.
         \\
         \\Usage:
@@ -1001,7 +1001,7 @@ fn printBuildHelp(io: Io) void {
         \\Usage:
         \\  ore build [options] [file]
         \\
-        \\Compile a single Wolframite source file and link it into an
+        \\Compile a Wolframite entry file and its recursive imports into one
         \\executable via Ferro. Default output is wfr-bin/<input>.exe.
         \\With --target, the default output is instead a relocatable object
         \\for the target: cross-compiling needs no linker and no runtime.
@@ -1147,8 +1147,8 @@ fn printTestHelp(io: Io) void {
         \\Usage:
         \\  ore test [options] [file] [args...]
         \\
-        \\Build a Wolframite program and run it as an integrated test.
-        \\The test passes when the program exits with status 0.
+        \\Build a Wolframite program and run every test declaration in its
+        \\recursive import graph. The test passes when all tests succeed.
         \\
         \\Options:
         \\  -o, --output <path>  Build/run the executable at <path>

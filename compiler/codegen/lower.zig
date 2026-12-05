@@ -4375,7 +4375,15 @@ pub fn lowerGraph(
 
     for (lowerers.items) |*lowerer| try lowerer.declareModule();
     for (lowerers.items) |*lowerer| try lowerer.lowerBodies();
-    if (test_mode) try lowerers.items[entry_id].generateTestMain();
+    if (test_mode) {
+        const entry_lowerer = &lowerers.items[entry_id];
+        for (lowerers.items, 0..) |*lowerer, i| {
+            if (i == entry_id) continue;
+            try entry_lowerer.test_names.appendSlice(gpa, lowerer.test_names.items);
+            try entry_lowerer.test_fns.appendSlice(gpa, lowerer.test_fns.items);
+        }
+        try entry_lowerer.generateTestMain();
+    }
 }
 
 // ============================================================================

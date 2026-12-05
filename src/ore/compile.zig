@@ -293,3 +293,84 @@ test "compileFileInDir: recursive imports emit one object" {
     try std.testing.expect(result.text != null);
     try std.testing.expect(result.text.?.len != 0);
 }
+
+test "compileFileInDir: imported diagnostics retain their source file" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "main.wfr", .data =
+        \\import math
+        \\fn main() -> i32 { return math.value() }
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "math.wfr", .data =
+        \\fn value() -> i32 {
+        \\    return "wrong"
+        \\}
+    });
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try compileFileInDir(
+        arena.allocator(),
+        std.testing.io,
+        tmp.dir,
+        "main.wfr",
+        .none,
+        .linux_x86_64,
+        false,
+    );
+    try std.testing.expect(!result.ok);
+    try std.testing.expectEqual(@as(usize, 1), result.diagnostics.count(.@"error"));
+
+    const diagnostic = result.diagnostics.items.items[0];
+    const location = diagnostic.location.?;
+    const source_file = location.source_file.?;
+    try std.testing.expectEqualStrings("math.wfr", source_file.path);
+    try std.testing.expectEqual(@as(u32, 2), location.line);
+    try std.testing.expectEqual(@as(u32, 12), location.column);
+
+    var buf: [4096]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try result.diagnostics.render(&writer, "wrong entry source", "main.wfr");
+    const rendered = buf[0..writer.end];
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "math.wfr:2:12") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "return \"wrong\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "wrong entry source") == null);
+}
+
+test "compileFileInDir: test runner schedules tests from the whole graph" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "main.wfr", .data =
+        \\import math
+        \\fn main() -> i32 { return math.value() - 7 }
+        \\test "entry" { assert(math.value() == 7) }
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "math.wfr", .data =
+        \\import ops
+        \\fn value() -> i32 { return ops.seven() }
+        \\test "imported" { assert(value() == 7) }
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ops.wfr", .data =
+        \\fn seven() -> i32 { return 7 }
+        \\test "transitive" { assert(seven() == 7) }
+    });
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try compileFileInDir(
+        arena.allocator(),
+        std.testing.io,
+        tmp.dir,
+        "main.wfr",
+        .ir,
+        .linux_x86_64,
+        true,
+    );
+    try std.testing.expect(result.ok);
+    try std.testing.expect(!result.diagnostics.hasErrors());
+    const text = result.text.?;
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "fn @main()"));
+    try std.testing.expect(std.mem.indexOf(u8, text, "test: \\\"entry\\\"\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "test: \\\"imported\\\"\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "test: \\\"transitive\\\"\n") != null);
+}

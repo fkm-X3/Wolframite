@@ -3,3 +3,7 @@ import import_ops
 fn twice_sum(a: i32, b: i32) -> i32 {
     return import_ops.add(a, b) * 2
 }
+
+test "imported module" {
+    assert(twice_sum(2, 3) == 10)
+}

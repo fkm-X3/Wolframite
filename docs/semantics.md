@@ -1076,6 +1076,12 @@ runtime-only fn writing `x` + newline to stdout:
   module's root scope. Each `(decl_node, args)` function instance is emitted exactly once,
   by its defining module. R22 nominal type arguments include their source-module
   identity, and the defining module's R62b prefix qualifies the emitted function symbol.
+- **R62d (graph-wide tests).** Test-mode graph emission replaces only the entry module's
+  `main` with a synthetic runner. That runner invokes every test declaration in the entry
+  and all reachable imported modules exactly once, including tests behind repeated or
+  diamond imports. Tests run in deterministic order: entry-module declarations first,
+  followed by non-entry modules in graph load order and declarations in source order.
+  Imported test functions retain their R62b module-qualified symbols.
 
 ## 11. Conformance checklist
 
@@ -1094,7 +1100,7 @@ Each `docs/syntax.md` surface construct and its binding rule:
 | `wfr_std` allocation, memory, portable standard I/O, and exit | R59–R59c |
 | `String` as `[]u8`, `char` as `u8`, string operations and helpers | R60–R60a |
 | signed and unsigned integer-to-string conversion | R61 |
-| recursive sibling imports, aliases, cross-module calls/types, shared monomorphization | R62–R62c |
+| recursive sibling imports, aliases, cross-module calls/types, shared monomorphization, graph-wide tests | R62–R62d |
 | `compose`/`curry`/`id`/`pipe` zero-cost | R31 |
 | `\|>` pipe + hole | R30 |
 | `print` IO prelude | R39 |

@@ -1,4 +1,4 @@
-//! Link pipeline for `ore run` / `ore build --emit-bin`.
+//! Link pipeline for `ore build`, `ore test`, and smelt-driven program runs.
 //!
 //! Ore compiles the source to a relocatable object (via Tungsten's object
 //! emission) and links it into an executable using Ferro — the Tungsten

@@ -202,6 +202,12 @@ Import cycles and unreadable files are compile errors. Multi-component paths suc
 imports only. `examples/imports.wfr` is a complete three-file example;
 `examples/module_generics.wfr` exercises cross-module generics and aggregate types.
 
+`ore build` compiles the entry and every reachable imported file through one shared
+emission context, and `ore run` executes that built binary. Diagnostics identify the
+originating file, line, and column. `ore test` follows the same graph and runs every
+test declaration in the entry and imported modules, including transitively imported
+modules.
+
 ### 4.6 Statements & bindings
 
 ```
