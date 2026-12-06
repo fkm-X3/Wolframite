@@ -47,8 +47,11 @@ Conventions:
 | `wfr_std_print_u64` | `void (u64)` | Decimal plus newline. |
 | `wfr_std_print_f64` | `void (f64)` | Decimal plus newline. |
 | `wfr_std_print_hex` | `void (u64)` | `0x`-prefixed hex plus newline. |
-| `wfr_std_alloc` | `usize (usize)` | Allocate writable storage; address or `0` on failure. |
-| `wfr_std_free` | `void (usize)` | Release an allocation; `free(0)` is a no-op. |
+| `wfr_std_alloc` | `usize (usize)` | Allocate writable storage; address or `0` on failure. Uses the active region when present. |
+| `wfr_std_free` | `void (usize)` | Release an ordinary allocation; `free(0)` and region-owned addresses are no-ops. |
+| `wfr_std_region_new` | `usize ()` | Create and activate a nested arena; return its opaque handle. |
+| `wfr_std_region_reset` | `void (usize)` | Release the innermost arena and restore its parent. |
+| `wfr_std_allocation_count` | `usize ()` | Number of live nonzero `wfr_std_alloc` results, excluding arena metadata. |
 | `wfr_std_write` | `i64 (i64, [*]const u8, usize)` | Write the full buffer; bytes written or `-1`. |
 | `wfr_std_read` | `i64 (i64, [*]u8, usize)` | Read into a buffer; bytes read, `0` at EOF, or `-1`. |
 | `wfr_std_flush` | `void ()` | No-op — the runtime never buffers across calls. |
@@ -98,8 +101,9 @@ unsupported and fail at comptime.
 ## Tests
 
 `zig build test-std` from the repository root, or `zig build test` in this directory,
-runs tests covering the String ABI, allocation/free, memory operations, integer/hex/float
-formatting, short-write and error paths on rejected handles, and the platform handle layer.
+runs tests covering the String ABI, allocation/free, nested region reset and accounting,
+memory operations, integer/hex/float formatting, short-write and error paths on rejected
+handles, and the platform handle layer.
 Cross-target archive builds compile the other platform's OS paths.
 
 There is deliberately no test that writes to stdout: the runtime writes straight to

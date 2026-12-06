@@ -1092,6 +1092,35 @@ runtime-only fn writing `x` + newline to stdout:
   the same name, qualified access is ambiguous and the second binding is a compile error,
   even when the imports denote different directory paths; distinct aliases disambiguate
   them. A non-import declaration that collides with an import binding is likewise an error.
+- **R63 (region-scoped arenas).** `region name { body }` is a void expression. Lowering calls
+  `wfr_std_region_new` before `body` and associates the resulting opaque handle with the
+  source scope. Every nonzero runtime allocation during the body's dynamic extent uses the
+  innermost active arena, including allocations made by callees and runtime helpers. This
+  covers string concatenation, `itoa`/`utoa`, closure environment records, fn-value records,
+  and explicit `wfr_std_alloc` calls; the backend's `malloc` opcode reaches the same runtime
+  allocator. Arena allocations are at least 16-byte aligned and are released together rather
+  than individually. The region name is not a value binding. The optional custom allocator
+  annotation is reserved and rejected; only the default runtime arena is currently valid.
+- **R63a (nested regions and cleanup).** Regions form a last-in-first-out stack. Creating an
+  inner region does not allocate its metadata in the parent, and resetting it restores the
+  parent as the active allocation scope. `wfr_std_region_reset` requires the innermost active
+  handle. On ordinary block exit, all pending defers in the region body run before its reset.
+  A function return, error propagation, `break`, or `continue` resets every region it unwinds,
+  innermost first, after the corresponding defers. Copying a large return value into its
+  caller-owned return slot completes before arena reset. Region-owned storage is invalid
+  after reset; `wfr_std_free` on an allocation owned by an active region is a no-op.
+- **R63b (region allocation accounting).** `wfr_std_allocation_count() -> usize` reports live
+  nonzero results of `wfr_std_alloc`, excluding region handles and arena chunk metadata. A
+  region allocation increments the count and its region's outstanding-allocation total;
+  reset subtracts exactly that total and releases all its chunks. Consequently, with no
+  independent concurrent allocation, the count immediately after a region equals the count
+  immediately before it. Zero-sized and failed allocations do not change the count.
+- **R63c (region runtime boundary).** `wfr_std_region_new`, `wfr_std_region_reset`, and
+  `wfr_std_allocation_count` use the native C ABI and are resolved from the `wfr_std` archive
+  like R59's core symbols. Region creation failure and an invalid reset are fatal runtime
+  errors because neither source-level regions nor arena reset has a fallible result. The
+  hooks are not prelude functions; explicit extern declarations are a low-level diagnostics
+  and conformance surface.
 
 ## 11. Conformance checklist
 
@@ -1137,7 +1166,7 @@ Each `docs/syntax.md` surface construct and its binding rule:
 | aggregate argument register classes and caller-owned large copies | R56–R56c |
 | aggregate return ABI and caller-owned results | R55–R55b |
 | enum sum types | R2 |
-| region / implicit memory model | M1–M6, R10, R12 |
+| region / implicit memory model | M1–M6, R10, R12, R63–R63c |
 | no `impl`/`interface`/`Self`/vtable | R6, R17, R18, R38 |
 
 A semantic pass or lowering change is complete when:

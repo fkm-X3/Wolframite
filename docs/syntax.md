@@ -651,9 +651,16 @@ expressed through this roster (computed on substituted types, `docs/semantics.md
 <region_expr> ::= 'region' <identifier> (':' <type_repr>)? '{' <stmt>* '}'
 ```
 
-Arena scope: `region r { ... }` allocates into the `r` arena (optionally typed by an
-allocator type), freed at block exit. Memory safety and ownership follow implicit region /
-value semantics.
+Arena scope: `region r { ... }` activates a runtime arena for the dynamic extent of the
+body. Runtime allocations in the body and its callees — including string operations,
+integer-to-string conversion, and closure records — allocate from the innermost active
+arena. Pending defers run before the arena is reset at block exit; nested arenas reset in
+last-in-first-out order. Memory safety and ownership follow implicit region / value
+semantics (R63–R63c in `docs/semantics.md`).
+
+The optional `: allocator_type` grammar is reserved for a future allocator interface and is
+currently rejected with a diagnostic. Omit it to select the default runtime arena. The
+region name identifies the source scope; it is not a runtime value binding.
 
 ### 4.16 move
 

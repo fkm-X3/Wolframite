@@ -77,6 +77,7 @@ const LoopTarget = struct {
     break_block: api.BasicBlockIdx,
     continue_block: api.BasicBlockIdx,
     defer_marker: usize,
+    region_marker: usize,
 };
 
 /// A statically known module-level `fn` a composition calls directly.
@@ -309,6 +310,8 @@ pub const Lowerer = struct {
     shadows: std.ArrayListUnmanaged(struct { name: []const u8, prev: ?Binding }),
     /// Deferred expressions, innermost scope last.
     pending_defers: std.ArrayListUnmanaged(NodeIdx),
+    /// Runtime handles for active regions, innermost last.
+    active_regions: std.ArrayListUnmanaged(api.Value),
     /// Active loops, innermost last.
     loop_targets: std.ArrayListUnmanaged(LoopTarget),
     /// The composition the expression being lowered materialized, if any
@@ -389,6 +392,7 @@ pub const Lowerer = struct {
             .locals = .empty,
             .shadows = .empty,
             .pending_defers = .empty,
+            .active_regions = .empty,
             .loop_targets = .empty,
             .test_mode = test_mode,
         };
@@ -406,6 +410,7 @@ pub const Lowerer = struct {
         self.locals.deinit(self.gpa);
         self.shadows.deinit(self.gpa);
         self.pending_defers.deinit(self.gpa);
+        self.active_regions.deinit(self.gpa);
         self.loop_targets.deinit(self.gpa);
         self.strings.deinit();
     }
@@ -712,6 +717,7 @@ pub const Lowerer = struct {
         self.locals.clearRetainingCapacity();
         self.shadows.clearRetainingCapacity();
         self.pending_defers.clearRetainingCapacity();
+        self.active_regions.clearRetainingCapacity();
         self.loop_targets.clearRetainingCapacity();
         self.pending_materialized = null;
         self.block_terminated = false;
@@ -1097,6 +1103,7 @@ pub const Lowerer = struct {
 
         const resolved = target.?;
         try self.emitDefersFrom(resolved.defer_marker);
+        try self.emitRegionResetsFrom(resolved.region_marker);
         const destination = switch (control) {
             .break_loop => resolved.break_block,
             .continue_loop => resolved.continue_block,
@@ -1138,6 +1145,16 @@ pub const Lowerer = struct {
         while (i > marker) {
             i -= 1;
             _ = try self.lowerExpr(self.pending_defers.items[i]);
+        }
+    }
+
+    /// Reset every region unwound by an early exit, innermost first. Normal
+    /// region exits emit their own reset after the body's pending defers.
+    fn emitRegionResetsFrom(self: *Lowerer, marker: usize) !void {
+        var i = self.active_regions.items.len;
+        while (i > marker) {
+            i -= 1;
+            _ = try self.ctx.buildExternCall("wfr_std_region_reset", self.void_ty, &.{self.active_regions.items[i]});
         }
     }
 
@@ -1436,12 +1453,11 @@ pub const Lowerer = struct {
 
     /// Return a non-void value through the current function's ABI.
     fn returnValue(self: *Lowerer, value: api.Value, ret_ty: TypeIdx) !void {
-        if (self.sret_slot) |sret| {
-            try self.copyAggregate(sret, value, ret_ty);
-            _ = try self.ctx.buildRet(sret);
-        } else {
-            _ = try self.ctx.buildRet(value);
-        }
+        // Copy a large result into caller-owned storage before releasing any
+        // arena that owns the source value.
+        if (self.sret_slot) |sret| try self.copyAggregate(sret, value, ret_ty);
+        try self.emitRegionResetsFrom(0);
+        _ = try self.ctx.buildRet(self.sret_slot orelse value);
     }
 
     fn lowerReturn(self: *Lowerer, r: anytype) !void {
@@ -1451,6 +1467,7 @@ pub const Lowerer = struct {
             const val = try self.lowerExpr(val_idx);
             try self.returnValue(val, self.sret_ty orelse self.exprType(val_idx));
         } else {
+            try self.emitRegionResetsFrom(0);
             _ = try self.ctx.buildRetVoid();
         }
         self.terminated();
@@ -1550,6 +1567,7 @@ pub const Lowerer = struct {
             .break_block = end,
             .continue_block = header,
             .defer_marker = defer_marker,
+            .region_marker = self.active_regions.items.len,
         });
         try self.lowerStmt(w.body);
         self.loop_targets.items.len -= 1;
@@ -1586,6 +1604,7 @@ pub const Lowerer = struct {
             .break_block = exit,
             .continue_block = incr,
             .defer_marker = defer_marker,
+            .region_marker = self.active_regions.items.len,
         });
         try self.lowerStmt(fr.body);
         self.loop_targets.items.len -= 1;
@@ -1665,6 +1684,7 @@ pub const Lowerer = struct {
             .break_block = exit,
             .continue_block = incr,
             .defer_marker = defer_marker,
+            .region_marker = self.active_regions.items.len,
         });
         try self.lowerStmt(fe.body);
         self.loop_targets.items.len -= 1;
@@ -2230,6 +2250,7 @@ pub const Lowerer = struct {
             // An `unsafe` block has no runtime representation (R50): its inner
             // block lowers as an ordinary value-producing block.
             .unsafe_block => |inner| return self.lowerExpr(inner),
+            .region_expr => |r| return self.lowerRegion(r),
             .while_expr, .for_range, .for_each => {
                 self.codegenError(node_idx, "loops in expression position are not supported", .{});
                 return self.ctx.buildIntConst(self.i64_ty, 0);
@@ -2266,6 +2287,28 @@ pub const Lowerer = struct {
 
         if (has_value) return last_val;
         return self.ctx.buildIntConst(self.i64_ty, 0);
+    }
+
+    /// Activate a runtime arena for the dynamic extent of `body`. All runtime
+    /// allocations, including those in callees, join this arena until its
+    /// reset. The body's defers run while the arena is still active.
+    fn lowerRegion(self: *Lowerer, r: anytype) !api.Value {
+        // Materialize the void stand-in before the body: an early exit must not
+        // leave a non-terminator instruction after its cleanup and return.
+        const result = try self.ctx.buildIntConst(self.i64_ty, 0);
+        const handle = try self.ctx.buildExternCall("wfr_std_region_new", self.u64_ty, &.{});
+        try self.active_regions.append(self.gpa, handle);
+        const defer_marker = self.pending_defers.items.len;
+
+        try self.lowerStmt(r.body);
+        if (self.pending_defers.items.len > defer_marker) {
+            self.pending_defers.items.len = defer_marker;
+        }
+        if (!self.block_terminated) {
+            _ = try self.ctx.buildExternCall("wfr_std_region_reset", self.void_ty, &.{handle});
+        }
+        self.active_regions.items.len -= 1;
+        return result;
     }
 
     /// Lower `operand as T` (docs/semantics.md R52/R52a) to the conversion
@@ -2400,6 +2443,7 @@ pub const Lowerer = struct {
             _ = try self.ctx.buildStore(self.i64_ty, dst_addr, payload);
         }
         try self.emitDefersFrom(0);
+        try self.emitRegionResetsFrom(0);
         _ = try self.ctx.buildRet(err_value);
         self.terminated();
 
@@ -6104,6 +6148,102 @@ test "lower: a named fn used as a value becomes a fn value" {
     try std.testing.expect(std.mem.indexOf(u8, text, "iconst 0") != null);
     // Calling through the local is indirect: no direct `call @fn0` remains.
     try std.testing.expect(std.mem.indexOf(u8, text, "call_ptr") != null);
+}
+
+test "lower: region allocations run before defers and arena reset" {
+    var res = try checkLower(std.testing.allocator,
+        \\fn main() -> i32 {
+        \\    region work {
+        \\        let base = 40
+        \\        let add = |x| x + base
+        \\        let text = "a" + "b"
+        \\        defer assert(add(2) == 42)
+        \\    }
+        \\    return 0
+        \\}
+    );
+    defer res.deinit();
+
+    var buf: [16384]u8 = undefined;
+    const text = res.text(&buf);
+    const region_new = std.mem.indexOf(u8, text, "extern_call wfr_std_region_new()").?;
+    const env_alloc = std.mem.indexOfPos(u8, text, region_new, "malloc").?;
+    const concat = std.mem.indexOfPos(u8, text, env_alloc, "extern_call wfr_std_string_concat(").?;
+    const deferred_call = std.mem.indexOfPos(u8, text, concat, "call_ptr").?;
+    const assertion = std.mem.indexOfPos(u8, text, deferred_call, "extern_call wfr_std_assert(").?;
+    const reset = std.mem.indexOfPos(u8, text, assertion, "extern_call wfr_std_region_reset(").?;
+    try std.testing.expect(region_new < env_alloc);
+    try std.testing.expect(env_alloc < concat);
+    try std.testing.expect(concat < deferred_call);
+    try std.testing.expect(deferred_call < assertion);
+    try std.testing.expect(assertion < reset);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "extern_call wfr_std_region_reset("));
+}
+
+test "lower: nested region return resets innermost first without trailing instructions" {
+    var res = try checkLower(std.testing.allocator,
+        \\fn choose() -> i32 {
+        \\    region outer {
+        \\        region inner {
+        \\            return 7
+        \\        }
+        \\    }
+        \\    return 0
+        \\}
+        \\fn main() -> i32 { return choose() }
+    );
+    defer res.deinit();
+
+    var buf: [16384]u8 = undefined;
+    const text = res.text(&buf);
+    const outer_new = std.mem.indexOf(u8, text, "extern_call wfr_std_region_new()").?;
+    const inner_new = std.mem.indexOfPos(u8, text, outer_new + 1, "extern_call wfr_std_region_new()").?;
+    const inner_reset = std.mem.indexOfPos(u8, text, inner_new, "extern_call wfr_std_region_reset(").?;
+    const outer_reset = std.mem.indexOfPos(u8, text, inner_reset + 1, "extern_call wfr_std_region_reset(").?;
+    const returned = std.mem.indexOfPos(u8, text, outer_reset, "ret ").?;
+    try std.testing.expect(outer_new < inner_new);
+    try std.testing.expect(inner_new < inner_reset);
+    try std.testing.expect(inner_reset < outer_reset);
+    try std.testing.expect(outer_reset < returned);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "extern_call wfr_std_region_reset("));
+}
+
+test "lower: loop exit resets only regions it unwinds" {
+    var res = try checkLower(std.testing.allocator,
+        \\fn main() -> i32 {
+        \\    region outer {
+        \\        while true {
+        \\            region inner {
+        \\                break
+        \\            }
+        \\        }
+        \\    }
+        \\    return 0
+        \\}
+    );
+    defer res.deinit();
+
+    var buf: [16384]u8 = undefined;
+    const text = res.text(&buf);
+    const outer_new = std.mem.indexOf(u8, text, "extern_call wfr_std_region_new()").?;
+    const inner_new = std.mem.indexOfPos(u8, text, outer_new + 1, "extern_call wfr_std_region_new()").?;
+    const inner_reset = std.mem.indexOfPos(u8, text, inner_new, "extern_call wfr_std_region_reset(").?;
+    const outer_reset = std.mem.indexOfPos(u8, text, inner_reset + 1, "extern_call wfr_std_region_reset(").?;
+    try std.testing.expect(outer_new < inner_new);
+    try std.testing.expect(inner_new < inner_reset);
+    try std.testing.expect(inner_reset < outer_reset);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "extern_call wfr_std_region_reset("));
+}
+
+test "lower: custom region allocator annotations are rejected" {
+    var res = try runLower(std.testing.allocator,
+        \\fn main() -> i32 {
+        \\    region work: i32 { }
+        \\    return 0
+        \\}
+    );
+    defer res.deinit();
+    try std.testing.expect(res.diagnostics.hasErrors());
 }
 
 test "lower: closure literal lifts to a function and is called indirectly" {

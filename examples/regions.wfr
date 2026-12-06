@@ -1,0 +1,44 @@
+extern fn wfr_std_allocation_count() -> usize
+
+fn make_text(value: i64) -> String {
+    return "value=" + itoa(value)
+}
+
+fn early_return() -> i32 {
+    region work {
+        let text = "early" + itoa(1)
+        return text.len as i32
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    let baseline = wfr_std_allocation_count()
+
+    assert(early_return() == 6)
+    assert(wfr_std_allocation_count() == baseline)
+
+    region outer {
+        let base = 40
+        mut i: i64 = 0
+        while i < 12 {
+            let text = make_text(i)
+            assert(text.len >= 7)
+
+            let add = |x| x + base
+            assert(add(2) == 42)
+
+            region inner {
+                let inner_text = "!" + text
+                assert(inner_text.len == text.len + 1)
+            }
+            i += 1
+        }
+
+        defer assert(wfr_std_allocation_count() > baseline)
+    }
+
+    assert(wfr_std_allocation_count() == baseline)
+    print("regions ok")
+    return 0
+}

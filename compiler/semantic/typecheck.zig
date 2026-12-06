@@ -2522,6 +2522,7 @@ pub const TypeChecker = struct {
             .region_expr => |r| {
                 if (r.allocator) |alloc_ty| {
                     _ = self.inferExprType(alloc_ty);
+                    self.errorAt(expr_idx, "custom region allocators are not supported; omit the allocator annotation", .{});
                 }
                 tryStd(self.checkStmt(r.body));
                 return self.void_ty;

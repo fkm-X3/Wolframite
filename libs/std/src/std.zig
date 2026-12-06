@@ -234,11 +234,33 @@ const windows_heap = if (builtin.os.tag == .windows) struct {
 // the length needed by munmap.
 const allocation_header_size: usize = 2 * @sizeOf(usize);
 
-/// Allocate `size` bytes, returning their address or `0` on failure.
-///
-/// A zero-sized request returns `0`. The allocation is not zero-initialized;
-/// use `wfr_std_memset` when its initial contents matter.
-export fn wfr_std_alloc(size: usize) usize {
+const region_alignment: usize = 16;
+const region_chunk_capacity: usize = 64 * 1024;
+
+const RegionChunk = struct {
+    next: ?*RegionChunk,
+    used: usize,
+    capacity: usize,
+};
+
+const Region = struct {
+    parent: ?*Region,
+    chunks: ?*RegionChunk = null,
+    allocations: usize = 0,
+};
+
+const region_chunk_header_size = (@sizeOf(RegionChunk) + region_alignment - 1) & ~(region_alignment - 1);
+
+/// The active arena is dynamic so allocations made by callees and runtime
+/// helpers join the region of their caller. The language currently exposes no
+/// threads, so one stack is sufficient.
+var active_region: ?*Region = null;
+var live_allocation_count: usize = 0;
+
+/// Allocate directly from the OS, bypassing both arena routing and the live
+/// allocation counter. Region metadata uses this path so creating an inner
+/// region cannot consume storage in its parent.
+fn allocateRaw(size: usize) usize {
     if (size == 0) return 0;
     if (builtin.os.tag == .windows) {
         const heap = windows_heap.GetProcessHeap() orelse return 0;
@@ -262,13 +284,7 @@ export fn wfr_std_alloc(size: usize) usize {
     return base + allocation_header_size;
 }
 
-/// Release an address returned by `wfr_std_alloc`. `free(0)` is a no-op.
-///
-/// As with C `free`, any other address must have come from `wfr_std_alloc` and
-/// must not have been freed already. The runtime deliberately does not expose
-/// this operation through the safe prelude.
-export fn wfr_std_free(address: usize) void {
-    if (address == 0) return;
+fn freeRaw(address: usize) void {
     if (builtin.os.tag == .windows) {
         const heap = windows_heap.GetProcessHeap() orelse return;
         _ = windows_heap.HeapFree(heap, 0, @ptrFromInt(address));
@@ -280,6 +296,115 @@ export fn wfr_std_free(address: usize) void {
     const mapping_len = header.*;
     const mapping: [*]const u8 = @ptrFromInt(base);
     _ = std.os.linux.munmap(mapping, mapping_len);
+}
+
+fn allocateFromChunk(chunk: *RegionChunk, size: usize) usize {
+    const data_start = @intFromPtr(chunk) + region_chunk_header_size;
+    const current = data_start + chunk.used;
+    const aligned = (current + region_alignment - 1) & ~(region_alignment - 1);
+    const offset = aligned - data_start;
+    if (offset > chunk.capacity or size > chunk.capacity - offset) return 0;
+    chunk.used = offset + size;
+    return aligned;
+}
+
+fn allocateFromRegion(region: *Region, size: usize) usize {
+    if (region.chunks) |chunk| {
+        const allocation = allocateFromChunk(chunk, size);
+        if (allocation != 0) return allocation;
+    }
+
+    const capacity = @max(region_chunk_capacity, size);
+    if (capacity > std.math.maxInt(usize) - region_chunk_header_size) return 0;
+    const address = allocateRaw(region_chunk_header_size + capacity);
+    if (address == 0) return 0;
+    const chunk: *RegionChunk = @ptrFromInt(address);
+    chunk.* = .{ .next = region.chunks, .used = 0, .capacity = capacity };
+    region.chunks = chunk;
+    return allocateFromChunk(chunk, size);
+}
+
+fn activeRegionOwns(address: usize) bool {
+    var region = active_region;
+    while (region) |current_region| : (region = current_region.parent) {
+        var chunk = current_region.chunks;
+        while (chunk) |current_chunk| : (chunk = current_chunk.next) {
+            const data_start = @intFromPtr(current_chunk) + region_chunk_header_size;
+            const data_end = data_start + current_chunk.used;
+            if (address >= data_start and address < data_end) return true;
+        }
+    }
+    return false;
+}
+
+/// Create and activate a fresh arena. Failure is fatal because a Wolframite
+/// region has no fallible result to inspect.
+export fn wfr_std_region_new() usize {
+    const address = allocateRaw(@sizeOf(Region));
+    if (address == 0) terminateWithPanic("region creation allocation failed");
+    const region: *Region = @ptrFromInt(address);
+    region.* = .{ .parent = active_region };
+    active_region = region;
+    return address;
+}
+
+/// Release every allocation in the active arena and restore its parent.
+/// Resetting any region other than the innermost one indicates mismatched
+/// compiler cleanup and is rejected rather than corrupting the arena stack.
+export fn wfr_std_region_reset(region_address: usize) void {
+    const region: *Region = @ptrFromInt(region_address);
+    const current = active_region orelse terminateWithPanic("invalid region reset");
+    if (current != region) terminateWithPanic("out-of-order region reset");
+
+    active_region = region.parent;
+    live_allocation_count -= region.allocations;
+    var chunk = region.chunks;
+    while (chunk) |current_chunk| {
+        const next = current_chunk.next;
+        freeRaw(@intFromPtr(current_chunk));
+        chunk = next;
+    }
+    freeRaw(region_address);
+}
+
+/// Number of live allocations returned by `wfr_std_alloc`. Region metadata is
+/// excluded; resetting a region removes exactly its outstanding allocations.
+export fn wfr_std_allocation_count() usize {
+    return live_allocation_count;
+}
+
+/// Allocate `size` bytes, returning their address or `0` on failure.
+///
+/// A zero-sized request returns `0`. The allocation is not zero-initialized;
+/// use `wfr_std_memset` when its initial contents matter. While a region is
+/// active, storage comes from that region and is released by its reset.
+export fn wfr_std_alloc(size: usize) usize {
+    if (size == 0) return 0;
+    if (active_region) |region| {
+        const allocation = allocateFromRegion(region, size);
+        if (allocation != 0) {
+            region.allocations += 1;
+            live_allocation_count += 1;
+        }
+        return allocation;
+    }
+
+    const allocation = allocateRaw(size);
+    if (allocation != 0) live_allocation_count += 1;
+    return allocation;
+}
+
+/// Release an address returned by `wfr_std_alloc`. `free(0)` is a no-op.
+/// Region-owned addresses remain live until their region reset, so an
+/// individual free of one is deliberately a no-op.
+///
+/// As with C `free`, any other address must have come from `wfr_std_alloc` and
+/// must not have been freed already. The runtime deliberately does not expose
+/// this operation through the safe prelude.
+export fn wfr_std_free(address: usize) void {
+    if (address == 0 or activeRegionOwns(address)) return;
+    freeRaw(address);
+    live_allocation_count -= 1;
 }
 
 /// Copy `len` bytes from `src` into `dst` and return the count, or `-1`.
@@ -399,6 +524,72 @@ test "integer conversion returns runtime-owned decimal strings" {
     const unsigned = wfr_std_utoa(std.math.maxInt(u64));
     defer wfr_std_free(@intFromPtr(unsigned));
     try testing.expectEqualStrings("18446744073709551615", bytesOf(unsigned));
+}
+
+test "regions reclaim nested allocations and restore the live counter" {
+    const baseline = wfr_std_allocation_count();
+    const outer = wfr_std_region_new();
+    const first = wfr_std_alloc(24);
+    const second = wfr_std_alloc(80);
+
+    const inner = wfr_std_region_new();
+    const third = wfr_std_alloc(32);
+    const during_inner = wfr_std_allocation_count();
+    wfr_std_region_reset(inner);
+    const after_inner = wfr_std_allocation_count();
+
+    const fourth = wfr_std_alloc(48);
+    wfr_std_free(first);
+    const before_outer_reset = wfr_std_allocation_count();
+    wfr_std_region_reset(outer);
+
+    try testing.expect(first != 0);
+    try testing.expect(second != 0);
+    try testing.expect(third != 0);
+    try testing.expect(fourth != 0);
+    try testing.expectEqual(baseline + 3, during_inner);
+    try testing.expectEqual(baseline + 2, after_inner);
+    // Individual frees do not invalidate arena-owned storage early.
+    try testing.expectEqual(baseline + 3, before_outer_reset);
+    try testing.expectEqual(baseline, wfr_std_allocation_count());
+}
+
+test "region chunks align allocations and support oversized requests" {
+    const baseline = wfr_std_allocation_count();
+    const region = wfr_std_region_new();
+    const sizes = [_]usize{ 1, 17, 4096, region_chunk_capacity + 123 };
+    var addresses: [sizes.len]usize = undefined;
+    for (sizes, 0..) |size, i| addresses[i] = wfr_std_alloc(size);
+    const during = wfr_std_allocation_count();
+    wfr_std_region_reset(region);
+
+    try testing.expectEqual(baseline + sizes.len, during);
+    for (addresses) |address| {
+        try testing.expect(address != 0);
+        try testing.expectEqual(@as(usize, 0), address % region_alignment);
+    }
+    try testing.expectEqual(baseline, wfr_std_allocation_count());
+}
+
+test "string and integer helpers allocate in the active region" {
+    const baseline = wfr_std_allocation_count();
+    const region = wfr_std_region_new();
+    const left = abi.stringFrom("region");
+    const right = abi.stringFrom(" storage");
+    const joined = wfr_std_string_concat(&left, &right);
+    const signed = wfr_std_itoa(-42);
+    const unsigned = wfr_std_utoa(42);
+    const joined_ok = std.mem.eql(u8, bytesOf(joined), "region storage");
+    const signed_ok = std.mem.eql(u8, bytesOf(signed), "-42");
+    const unsigned_ok = std.mem.eql(u8, bytesOf(unsigned), "42");
+    const during = wfr_std_allocation_count();
+    wfr_std_region_reset(region);
+
+    try testing.expect(joined_ok);
+    try testing.expect(signed_ok);
+    try testing.expect(unsigned_ok);
+    try testing.expectEqual(baseline + 3, during);
+    try testing.expectEqual(baseline, wfr_std_allocation_count());
 }
 
 test "write and read report failure on a bad descriptor" {
