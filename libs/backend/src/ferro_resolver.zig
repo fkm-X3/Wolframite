@@ -33,6 +33,18 @@ pub fn resolveSymbols(
         }
     }
 
+    // Separate-object builds leave a symbol undefined in every module that
+    // references it, while exactly one program input defines it. Those
+    // references are already satisfied by the combined program and must not
+    // be mistaken for runtime dependencies.
+    var program_defined: std.StringHashMap(void) = std.StringHashMap(void).init(gpa);
+    defer program_defined.deinit();
+    for (program.symbols.items) |sym| {
+        if (sym.section != null) {
+            program_defined.put(sym.name, {}) catch return LinkError.WriteFailed;
+        }
+    }
+
     var result = ResolvedSymbols{
         .undefined = .empty,
         .resolved = std.StringHashMap(ResolvedSymbol).init(gpa),
@@ -46,6 +58,7 @@ pub fn resolveSymbols(
             // PE's TLS index is synthesized by the relocation/layout stage;
             // the loader initializes it before the process entry point.
             if (target == .windows_x86_64 and std.mem.eql(u8, sym.name, "_tls_index")) continue;
+            if (program_defined.contains(sym.name)) continue;
             if (runtime_defined.get(sym.name)) |addr| {
                 result.resolved.put(sym.name, addr) catch |err| switch (err) {
                     else => return LinkError.WriteFailed,

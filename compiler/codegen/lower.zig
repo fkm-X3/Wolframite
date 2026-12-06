@@ -393,7 +393,7 @@ pub const Lowerer = struct {
             .test_mode = test_mode,
         };
         self.ptr_ty = try ctx.ptrType(self.i64_ty);
-        self.strings = string_mod.LiteralPool.init(gpa, ctx);
+        self.strings = string_mod.LiteralPool.initModule(gpa, ctx, module_id);
         return self;
     }
 
@@ -4334,6 +4334,18 @@ pub fn lowerAll(
     try lowerer.run();
 }
 
+/// The source module that owns each lowered function and global. Object
+/// emission uses these indices to define each symbol in exactly one object.
+pub const GraphOwnership = struct {
+    functions: []u32,
+    globals: []u32,
+
+    pub fn deinit(self: *GraphOwnership, gpa: Allocator) void {
+        gpa.free(self.functions);
+        gpa.free(self.globals);
+    }
+};
+
 pub fn lowerGraph(
     gpa: Allocator,
     graph: *module_graph_mod.ModuleGraph,
@@ -4341,11 +4353,32 @@ pub fn lowerGraph(
     ctx: *api.Context,
     test_mode: bool,
 ) !void {
+    var ownership = try lowerGraphTracked(gpa, graph, checkers, ctx, test_mode);
+    ownership.deinit(gpa);
+}
+
+pub fn lowerGraphTracked(
+    gpa: Allocator,
+    graph: *module_graph_mod.ModuleGraph,
+    checkers: []const *typecheck_mod.TypeChecker,
+    ctx: *api.Context,
+    test_mode: bool,
+) !GraphOwnership {
     std.debug.assert(graph.modules.items.len == checkers.len);
-    const entry_module = graph.entry() orelse return;
+    const entry_module = graph.entry() orelse {
+        const functions = try gpa.alloc(u32, 0);
+        errdefer gpa.free(functions);
+        const globals = try gpa.alloc(u32, 0);
+        return .{ .functions = functions, .globals = globals };
+    };
     const entry_id = graph.entry_module.?;
     const registry = try LoweringRegistry.create(gpa);
     defer registry.destroy(gpa);
+
+    var function_owners: std.ArrayListUnmanaged(u32) = .empty;
+    errdefer function_owners.deinit(gpa);
+    var global_owners: std.ArrayListUnmanaged(u32) = .empty;
+    errdefer global_owners.deinit(gpa);
 
     var lowerers: std.ArrayList(Lowerer) = .empty;
     defer {
@@ -4373,9 +4406,23 @@ pub fn lowerGraph(
         lowerers.appendAssumeCapacity(lowerer);
     }
 
-    for (lowerers.items) |*lowerer| try lowerer.declareModule();
-    for (lowerers.items) |*lowerer| try lowerer.lowerBodies();
+    for (lowerers.items, 0..) |*lowerer, i| {
+        const function_start = ctx.getFunctionCount();
+        const global_start = ctx.getGlobalCount();
+        try lowerer.declareModule();
+        for (function_start..ctx.getFunctionCount()) |_| try function_owners.append(gpa, @intCast(i));
+        for (global_start..ctx.getGlobalCount()) |_| try global_owners.append(gpa, @intCast(i));
+    }
+    for (lowerers.items, 0..) |*lowerer, i| {
+        const function_start = ctx.getFunctionCount();
+        const global_start = ctx.getGlobalCount();
+        try lowerer.lowerBodies();
+        for (function_start..ctx.getFunctionCount()) |_| try function_owners.append(gpa, @intCast(i));
+        for (global_start..ctx.getGlobalCount()) |_| try global_owners.append(gpa, @intCast(i));
+    }
     if (test_mode) {
+        const function_start = ctx.getFunctionCount();
+        const global_start = ctx.getGlobalCount();
         const entry_lowerer = &lowerers.items[entry_id];
         for (lowerers.items, 0..) |*lowerer, i| {
             if (i == entry_id) continue;
@@ -4383,7 +4430,14 @@ pub fn lowerGraph(
             try entry_lowerer.test_fns.appendSlice(gpa, lowerer.test_fns.items);
         }
         try entry_lowerer.generateTestMain();
+        for (function_start..ctx.getFunctionCount()) |_| try function_owners.append(gpa, @intCast(entry_id));
+        for (global_start..ctx.getGlobalCount()) |_| try global_owners.append(gpa, @intCast(entry_id));
     }
+
+    const functions = try function_owners.toOwnedSlice(gpa);
+    errdefer gpa.free(functions);
+    const globals = try global_owners.toOwnedSlice(gpa);
+    return .{ .functions = functions, .globals = globals };
 }
 
 // ============================================================================
@@ -5538,7 +5592,7 @@ test "lower: string literal pool" {
 
     var buf: [8192]u8 = undefined;
     const text = res.text(&buf);
-    try std.testing.expect(std.mem.indexOf(u8, text, "global @str_0 = string \"hi\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "global @__wfr_$str_0 = string \"hi\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "alloca 16") != null);
 }
 
@@ -5598,7 +5652,7 @@ test "lower: char and String use their byte and slice representations" {
     var buf: [16384]u8 = undefined;
     const text = res.text(&buf);
     try std.testing.expect(std.mem.indexOf(u8, text, "alloca 16") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "global_addr @str_0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "global_addr @__wfr_$str_0") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "icmp ult") != null);
 }
 
@@ -5741,7 +5795,7 @@ test "lower: string global uses slice layout and points at interned bytes" {
 
     var buf: [16384]u8 = undefined;
     const text = res.text(&buf);
-    try std.testing.expect(std.mem.indexOf(u8, text, "global @greeting = const data [0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0] reloc [0:@str_0]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "global @greeting = const data [0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0] reloc [0:@__wfr_$str_0]") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "global @letters = const data [104, 105]") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "global_addr @greeting") != null);
 }

@@ -1,0 +1,9 @@
+import separate_core as core
+
+fn compute(value: i32) -> i32 {
+    return core.identity[i32](value) * 2
+}
+
+fn label() -> String {
+    return "right\n"
+}

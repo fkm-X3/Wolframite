@@ -1,0 +1,13 @@
+let base: i32 = 3
+
+fn identity[T](value: T) -> T {
+    return value
+}
+
+fn triple(value: i32) -> i32 {
+    return value * base
+}
+
+fn base_value() -> i32 {
+    return base
+}

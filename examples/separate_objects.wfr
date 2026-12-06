@@ -1,0 +1,16 @@
+import separate_left as left
+import separate_right as right
+import separate_core as core
+import separate_util as util
+
+fn main() -> i32 {
+    if (left.compute(4) != 5) { return 1 }
+    if (right.compute(4) != 8) { return 2 }
+    if (util.expected() != 12) { return 3 }
+    if (core.base_value() != 3) { return 4 }
+
+    print(left.label())
+    print(right.label())
+    print(util.summary())
+    return 0
+}

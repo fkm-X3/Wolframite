@@ -156,6 +156,16 @@ fn defaultBinPath(gpa: Allocator, source_path: []const u8) ![]u8 {
     return std.fmt.allocPrint(gpa, "wfr-bin{c}{s}.exe", .{ std.fs.path.sep, stem });
 }
 
+const SeparateObjectOptionsError = error{
+    AnnotatedConflict,
+    RequiresBinary,
+};
+
+fn validateSeparateObjectOptions(separate_objects: bool, emit_annotated: bool, emit_bin: bool) SeparateObjectOptionsError!void {
+    if (separate_objects and emit_annotated) return error.AnnotatedConflict;
+    if (separate_objects and !emit_bin) return error.RequiresBinary;
+}
+
 fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8) !u8 {
     var out_path: ?[]const u8 = null;
     var mode: compile_mod.EmitMode = .obj;
@@ -163,6 +173,7 @@ fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8) !u8 {
     var emit_bin_explicit = false;
     var dump_image = false;
     var emit_annotated = false;
+    var separate_objects = false;
     var target = hostTarget();
     var target_given = false;
     var file: ?[]const u8 = null;
@@ -202,6 +213,8 @@ fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8) !u8 {
         } else if (std.mem.eql(u8, arg, "--emit-annotated")) {
             emit_annotated = true;
             emit_bin = false;
+        } else if (std.mem.eql(u8, arg, "--separate-objects")) {
+            separate_objects = true;
         } else if (arg.len > 0 and arg[0] == '-') {
             reportErr(io, "error: unknown option '{s}'\n", .{arg});
             return 2;
@@ -217,7 +230,6 @@ fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8) !u8 {
         reportErr(io, "error: --emit-bin cannot be combined with --ir\n", .{});
         return 2;
     }
-
     // Cross-compiling with --target defaults to emitting a relocatable object
     // for the target: that needs nothing but the compiler, while the Ferro
     // link step also needs the target's runtime archive. --emit-bin opts into
@@ -225,6 +237,14 @@ fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8) !u8 {
     if (target_given and !emit_bin_explicit and !emit_annotated and mode == .obj) {
         emit_bin = false;
     }
+
+    validateSeparateObjectOptions(separate_objects, emit_annotated, emit_bin) catch |err| {
+        switch (err) {
+            error.AnnotatedConflict => reportErr(io, "error: --separate-objects cannot be combined with --emit-annotated\n", .{}),
+            error.RequiresBinary => reportErr(io, "error: --separate-objects requires executable output; add --emit-bin or remove --obj/--ir/--emit-annotated\n", .{}),
+        }
+        return 2;
+    };
 
     const source_path = (try resolveSource(gpa, io, file)) orelse return 2;
 
@@ -250,7 +270,11 @@ fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8) !u8 {
             // Keep built binaries out of the source tree.
             std.Io.Dir.cwd().createDirPath(io, "wfr-bin") catch {};
         }
-        link_mod.linkBinary(io, gpa, source_path, exe_path, dump_image, false, target) catch |err| switch (err) {
+        const linked = if (separate_objects)
+            link_mod.linkBinarySeparate(io, gpa, source_path, exe_path, dump_image, false, target)
+        else
+            link_mod.linkBinary(io, gpa, source_path, exe_path, dump_image, false, target);
+        linked catch |err| switch (err) {
             link_mod.LinkError.CompileFailed => {
                 reportErr(io, "error: compilation failed\n", .{});
                 return 1;
@@ -271,6 +295,10 @@ fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8) !u8 {
             },
         };
         printOut(io, "wrote {s}\n", .{exe_path});
+        if (separate_objects) {
+            const object_dir = try link_mod.separateObjectDir(gpa, exe_path);
+            printOut(io, "module objects: {s}\n", .{object_dir});
+        }
         return 0;
     }
 
@@ -304,6 +332,13 @@ fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8) !u8 {
             return 0;
         },
     }
+}
+
+test "separate-object validation rejects output bypasses" {
+    try std.testing.expectError(error.RequiresBinary, validateSeparateObjectOptions(true, false, false));
+    try std.testing.expectError(error.AnnotatedConflict, validateSeparateObjectOptions(true, true, true));
+    try validateSeparateObjectOptions(true, false, true);
+    try validateSeparateObjectOptions(false, false, false);
 }
 
 // ============================================================================
@@ -1003,6 +1038,7 @@ fn printBuildHelp(io: Io) void {
         \\
         \\Compile a Wolframite entry file and its recursive imports into one
         \\executable via Ferro. Default output is wfr-bin/<input>.exe.
+        \\Use --separate-objects to emit and link one object per source module.
         \\With --target, the default output is instead a relocatable object
         \\for the target: cross-compiling needs no linker and no runtime.
         \\
@@ -1027,6 +1063,8 @@ fn printBuildHelp(io: Io) void {
         \\                         to stderr before writing the executable
         \\      --emit-annotated   Emit a relocatable object file (.o / .obj)
         \\                         without asm output
+        \\      --separate-objects Emit one object per source module into
+        \\                         wfr-bin/<input>.modules, then link them all
         \\  -h, --help             Show this help
         \\
         \\Exit codes:

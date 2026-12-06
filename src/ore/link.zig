@@ -1,7 +1,7 @@
 //! Link pipeline for `ore build`, `ore test`, and smelt-driven program runs.
 //!
-//! Ore compiles the source to a relocatable object (via Tungsten's object
-//! emission) and links it into an executable using Ferro — the Tungsten
+//! Ore compiles the source to one relocatable object or separate per-module
+//! objects and links them into an executable using Ferro — the Tungsten
 //! backend's internal linker. Runtime: prelude calls such as `print` lower to
 //! extern calls into the Wolframite runtime, `libs/std`, built by `zig build`
 //! and linked here as a static object/archive. Ferro reads the runtime
@@ -129,15 +129,13 @@ pub fn replaceExt(gpa: Allocator, path: []const u8, new_ext: []const u8) ![]u8 {
     return std.fmt.allocPrint(gpa, "{s}{c}{s}.{s}", .{ dir, std.fs.path.sep, stem, new_ext });
 }
 
-/// Compile `source_path` to an object file at `obj_path` (via Tungsten object
-/// emission) and link it with the Wolframite runtime into `exe_path` via Ferro.
+/// Compile `source_path` to one object alongside `exe_path` and link it with
+/// the Wolframite runtime via Ferro.
 ///
 /// `target` is the platform to build for — the host platform by default, or a
 /// `--target` triple chosen on the ore command line. The same target drives
 /// object emission and linking, so cross-compiling (`--target ... --emit-bin`)
 /// produces an executable for the target, not the host.
-///
-/// The object file is written as an intermediate alongside the executable.
 ///
 /// When `dump_image` is true, Ferro prints the merged image (section sizes,
 /// symbol addresses, relocations before/after application) to stderr before
@@ -151,8 +149,43 @@ pub fn linkBinary(
     test_mode: bool,
     target: ferro.Target,
 ) LinkError!void {
-    const obj_path = replaceExt(gpa, exe_path, targetObjectExt(target)) catch return error.LinkFailed;
-    defer gpa.free(obj_path);
+    return linkBinaryImpl(io, gpa, source_path, exe_path, dump_image, test_mode, target, false);
+}
+
+/// Emit one object per module into the directory derived from `exe_path`,
+/// then link the complete object set with the same options as `linkBinary`.
+pub fn linkBinarySeparate(
+    io: std.Io,
+    gpa: Allocator,
+    source_path: []const u8,
+    exe_path: []const u8,
+    dump_image: bool,
+    test_mode: bool,
+    target: ferro.Target,
+) LinkError!void {
+    return linkBinaryImpl(io, gpa, source_path, exe_path, dump_image, test_mode, target, true);
+}
+
+/// Directory containing separately emitted objects for an executable.
+pub fn separateObjectDir(gpa: Allocator, exe_path: []const u8) ![]u8 {
+    return replaceExt(gpa, exe_path, "modules");
+}
+
+fn linkBinaryImpl(
+    io: std.Io,
+    gpa: Allocator,
+    source_path: []const u8,
+    exe_path: []const u8,
+    dump_image: bool,
+    test_mode: bool,
+    target: ferro.Target,
+    separate_objects: bool,
+) LinkError!void {
+    const obj_path = if (!separate_objects)
+        replaceExt(gpa, exe_path, targetObjectExt(target)) catch return error.LinkFailed
+    else
+        null;
+    defer if (obj_path) |path| gpa.free(path);
 
     const source = std.Io.Dir.cwd().readFileAlloc(io, source_path, gpa, .unlimited) catch return error.CompileFailed;
     defer gpa.free(source);
@@ -163,7 +196,10 @@ pub fn linkBinary(
     defer arena.deinit();
     const arena_alloc = arena.allocator();
 
-    const result = compile_mod.compileFile(arena_alloc, io, source_path, .obj, target, test_mode) catch return error.CompileFailed;
+    const result = if (separate_objects)
+        compile_mod.compileFileSeparate(arena_alloc, io, source_path, target, test_mode) catch return error.CompileFailed
+    else
+        compile_mod.compileFile(arena_alloc, io, source_path, .obj, target, test_mode) catch return error.CompileFailed;
     if (!result.ok) {
         var buf: [4096]u8 = undefined;
         var w: std.Io.File.Writer = .init(.stderr(), io, &buf);
@@ -172,20 +208,43 @@ pub fn linkBinary(
         return error.CompileFailed;
     }
 
-    const obj_bytes = result.text orelse return error.CompileFailed;
-    const write_obj = std.Io.Dir.cwd().writeFile(io, .{
-        .sub_path = obj_path,
-        .data = obj_bytes,
-    }) catch return error.CompileFailed;
-
-    _ = write_obj;
+    var object_paths: std.ArrayList([]const u8) = .empty;
+    defer object_paths.deinit(gpa);
+    if (separate_objects) {
+        const object_dir = separateObjectDir(arena_alloc, exe_path) catch return error.LinkFailed;
+        std.Io.Dir.cwd().createDirPath(io, object_dir) catch return error.CompileFailed;
+        for (result.objects, 0..) |object, module_idx| {
+            const module_stem = std.fs.path.stem(object.module_path);
+            const object_path = std.fmt.allocPrint(
+                arena_alloc,
+                "{s}{c}{d}_{s}.{s}",
+                .{ object_dir, std.fs.path.sep, module_idx, module_stem, targetObjectExt(target) },
+            ) catch return error.LinkFailed;
+            std.Io.Dir.cwd().writeFile(io, .{
+                .sub_path = object_path,
+                .data = object.bytes,
+            }) catch return error.CompileFailed;
+            object_paths.append(gpa, object_path) catch return error.LinkFailed;
+        }
+    } else {
+        const obj_bytes = result.text orelse return error.CompileFailed;
+        std.Io.Dir.cwd().writeFile(io, .{
+            .sub_path = obj_path.?,
+            .data = obj_bytes,
+        }) catch return error.CompileFailed;
+        object_paths.append(gpa, obj_path.?) catch return error.LinkFailed;
+    }
 
     const wfr_std_lib = try findWfrStdLib(io, gpa, target);
     defer gpa.free(wfr_std_lib);
 
     var opts = ferro.defaultLinkOptions(target);
     opts.dump = dump_image;
-    if (ferro.linkObject(io, gpa, obj_path, wfr_std_lib, exe_path, opts)) |_| {} else |err| {
+    const linked = if (separate_objects)
+        ferro.linkObjects(io, gpa, object_paths.items, wfr_std_lib, exe_path, opts)
+    else
+        ferro.linkObject(io, gpa, object_paths.items[0], wfr_std_lib, exe_path, opts);
+    if (linked) |_| {} else |err| {
         // Name the underlying Ferro error: "link failed" alone gives the
         // user nothing to act on (undefined symbol vs. bad object vs. I/O).
         var buf: [4096]u8 = undefined;

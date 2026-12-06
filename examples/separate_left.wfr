@@ -1,0 +1,11 @@
+import separate_core as core
+
+let str_0: i32 = 42
+
+fn compute(value: i32) -> i32 {
+    return core.identity(value) + 1 + str_0 - 42
+}
+
+fn label() -> String {
+    return "left\n"
+}

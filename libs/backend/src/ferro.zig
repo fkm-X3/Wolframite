@@ -335,6 +335,170 @@ pub fn writeExecutable(
     }
 }
 
+/// Combine Tungsten-emitted program objects into the single program view used
+/// by relocation and executable writing. Symbol values and relocation offsets
+/// are rebased into concatenated `.text` and `.data` sections; undefined
+/// symbols stay undefined so the resolver can match them with definitions
+/// from another input or the runtime.
+fn mergeProgramObjects(gpa: Allocator, path: []const u8, objects: []const Object) !Object {
+    if (objects.len == 0) return error.ObjectReadFailed;
+
+    var text_size: u64 = 0;
+    var data_size: u64 = 0;
+    var bss_size: u64 = 0;
+    for (objects) |*object| {
+        if (object.format != objects[0].format) return error.ObjectReadFailed;
+        text_size += sectionSize(object, ".text");
+        data_size += sectionSize(object, ".data");
+        bss_size += sectionSize(object, ".bss");
+    }
+
+    var merged = Object{
+        .path = path,
+        .format = objects[0].format,
+        .file_bytes = try gpa.alloc(u8, 0),
+        .sections = .empty,
+        .symbols = .empty,
+        .relocations = .empty,
+        .owns_symbol_names = true,
+    };
+    errdefer merged.deinit(gpa);
+    merged.owned_text = try gpa.alloc(u8, @intCast(text_size));
+    merged.owned_data = try gpa.alloc(u8, @intCast(data_size));
+
+    const text = merged.owned_text.?;
+    const data = merged.owned_data.?;
+    try merged.sections.append(gpa, .{
+        .name = ".text",
+        .offset = 0,
+        .size = text_size,
+        .flags = 0,
+        .type_ = 0,
+        .content = text,
+    });
+    try merged.sections.append(gpa, .{
+        .name = ".data",
+        .offset = 0,
+        .size = data_size,
+        .flags = 0,
+        .type_ = 0,
+        .content = data,
+    });
+    try merged.sections.append(gpa, .{
+        .name = ".bss",
+        .offset = 0,
+        .size = bss_size,
+        .flags = 0,
+        .type_ = 0,
+        .content = &.{},
+    });
+
+    var text_base: u64 = 0;
+    var data_base: u64 = 0;
+    var bss_base: u64 = 0;
+    for (objects) |*object| {
+        const object_text = sectionContent(object, 1) orelse return error.ObjectReadFailed;
+        const object_data = sectionContent(object, 2) orelse return error.ObjectReadFailed;
+        @memcpy(text[@intCast(text_base)..@intCast(text_base + object_text.len)], object_text);
+        @memcpy(data[@intCast(data_base)..@intCast(data_base + object_data.len)], object_data);
+
+        for (object.symbols.items) |symbol| {
+            var section: ?[]const u8 = null;
+            var value: u64 = 0;
+            if (symbol.section) |symbol_section| {
+                if (std.mem.eql(u8, symbol_section, ".text")) {
+                    section = ".text";
+                    value = text_base + symbol.value;
+                } else if (std.mem.eql(u8, symbol_section, ".data")) {
+                    section = ".data";
+                    value = data_base + symbol.value;
+                } else if (std.mem.eql(u8, symbol_section, ".bss")) {
+                    section = ".bss";
+                    value = bss_base + symbol.value;
+                } else {
+                    continue;
+                }
+            }
+            try merged.symbols.append(gpa, .{
+                .name = try gpa.dupe(u8, symbol.name),
+                .section = section,
+                .value = value,
+                .size = symbol.size,
+                .binding = symbol.binding,
+            });
+        }
+
+        for (object.relocations.items) |relocation| {
+            const offset_base = switch (relocation.section_idx) {
+                1 => text_base,
+                2 => data_base,
+                else => return error.ObjectReadFailed,
+            };
+            try merged.relocations.append(gpa, .{
+                .section_idx = relocation.section_idx,
+                .offset = offset_base + relocation.offset,
+                .symbol = try gpa.dupe(u8, relocation.symbol),
+                .kind = relocation.kind,
+                .addend = relocation.addend,
+            });
+        }
+
+        text_base += object_text.len;
+        data_base += object_data.len;
+        bss_base += sectionSize(object, ".bss");
+    }
+
+    return merged;
+}
+
+fn linkProgramWithRuntime(
+    io: std.Io,
+    gpa: Allocator,
+    program: *Object,
+    runtime: *Object,
+    exe_path: []const u8,
+    options: LinkOptions,
+) !void {
+    var resolved = try resolveSymbols(program, runtime, options.target, gpa);
+    defer resolved.deinit(gpa);
+
+    var image = try applyRelocations(program, runtime, &resolved, gpa, options.target);
+    defer image.deinit(gpa);
+
+    if (options.dump) {
+        dumpMergedImage(io, &image, program, runtime, options);
+    }
+
+    try writeExecutable(&image, exe_path, options, gpa, io);
+}
+
+/// Link separate Tungsten-emitted module objects and the Wolframite runtime.
+pub fn linkObjects(
+    io: std.Io,
+    gpa: Allocator,
+    object_paths: []const []const u8,
+    runtime_lib: []const u8,
+    exe_path: []const u8,
+    options: LinkOptions,
+) !void {
+    if (object_paths.len == 0) return error.ObjectMissing;
+
+    var objects = std.ArrayList(Object).empty;
+    defer {
+        for (objects.items) |*object| object.deinit(gpa);
+        objects.deinit(gpa);
+    }
+    for (object_paths) |object_path| {
+        try objects.append(gpa, try readObject(io, gpa, object_path));
+    }
+
+    var program = try mergeProgramObjects(gpa, exe_path, objects.items);
+    defer program.deinit(gpa);
+    var runtime = try readObject(io, gpa, runtime_lib);
+    defer runtime.deinit(gpa);
+    try linkProgramWithRuntime(io, gpa, &program, &runtime, exe_path, options);
+}
+
 /// Link `object_path` (a Tungsten-emitted object) with the Wolframite runtime
 /// `runtime_lib` into the executable `exe_path`.
 ///
@@ -365,18 +529,7 @@ pub fn linkObject(
 
     var runtime = try readObject(io, gpa, runtime_lib);
     defer runtime.deinit(gpa);
-
-    var resolved = try resolveSymbols(&object, &runtime, options.target, gpa);
-    defer resolved.deinit(gpa);
-
-    var image = try applyRelocations(&object, &runtime, &resolved, gpa, options.target);
-    defer image.deinit(gpa);
-
-    if (options.dump) {
-        dumpMergedImage(io, &image, &object, &runtime, options);
-    }
-
-    try writeExecutable(&image, exe_path, options, gpa, io);
+    try linkProgramWithRuntime(io, gpa, &object, &runtime, exe_path, options);
 }
 
 // ============================================================================
@@ -835,6 +988,55 @@ test "resolveSymbols reports UndefinedSymbol when the runtime does not define it
     }
 }
 
+test "resolveSymbols accepts a definition from a sibling program object" {
+    const gpa = std.testing.allocator;
+    var program = Object{
+        .path = "combined-modules",
+        .format = .elf64,
+        .file_bytes = try gpa.alloc(u8, 0),
+        .sections = .empty,
+        .symbols = .empty,
+        .relocations = .empty,
+    };
+    defer program.deinit(gpa);
+    try program.symbols.append(gpa, .{
+        .name = "_main",
+        .section = ".text",
+        .value = 0,
+        .size = 4,
+        .binding = .global,
+    });
+    try program.symbols.append(gpa, .{
+        .name = "_shared",
+        .section = null,
+        .value = 0,
+        .size = 0,
+        .binding = .global,
+    });
+    try program.symbols.append(gpa, .{
+        .name = "_shared",
+        .section = ".text",
+        .value = 4,
+        .size = 2,
+        .binding = .global,
+    });
+
+    var runtime = Object{
+        .path = "empty-runtime",
+        .format = .elf64,
+        .file_bytes = try gpa.alloc(u8, 0),
+        .sections = .empty,
+        .symbols = .empty,
+        .relocations = .empty,
+    };
+    defer runtime.deinit(gpa);
+
+    var resolved = try resolveSymbols(&program, &runtime, .linux_x86_64, gpa);
+    defer resolved.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), resolved.undefined.items.len);
+    try std.testing.expect(resolved.resolved.get("_shared") == null);
+}
+
 test "applyRelocations merges sections and applies PC32 + ADDR64 relocations" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -1066,6 +1268,154 @@ test "linkObject writes an ELF executable whose entry _start calls _main" {
     try std.testing.expectEqual(0xe8, exe_bytes[stub_off]); // call rel32
     // disp = main_addr(0) - start_offset(2) - 5 = -7 = 0xfffffff9 (little-endian: f9 ff ff ff).
     try std.testing.expectEqualSlices(u8, exe_bytes[stub_off + 1 .. stub_off + 5], &[_]u8{ 0xf9, 0xff, 0xff, 0xff });
+}
+
+test "linkObjects resolves a relocated call between ELF module objects" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const obj_elf = @import("obj_elf.zig");
+
+    const main_text = [_]u8{ 0xe8, 0, 0, 0, 0 };
+    const main_symbols = &.{
+        obj_elf.Symbol{ .name = "_main", .section_idx = 1, .value = 0, .size = 5, .binding = .global, .is_func = true },
+        obj_elf.Symbol{ .name = "_other", .section_idx = 0, .value = 0, .size = 0, .binding = .global, .is_func = true },
+    };
+    const main_relocs = &.{
+        obj_elf.Reloc{ .section_idx = 1, .offset = 1, .symbol = "_other", .kind = .pc32, .addend = -4 },
+    };
+    var main_writer = obj_elf.Writer.init(gpa);
+    defer main_writer.deinit();
+    const main_bytes = try main_writer.writeObject(.{
+        .text = &main_text,
+        .data = &.{},
+        .bss_size = 0,
+        .symbols = main_symbols,
+        .relocs = main_relocs,
+    });
+    defer gpa.free(main_bytes);
+    const main_path = "ferro_multi_main.o";
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = main_path, .data = main_bytes });
+    defer std.Io.Dir.cwd().deleteFile(io, main_path) catch {};
+
+    // Padding makes the patched forward displacement nonzero: S(8) + A(-4)
+    // - P(1) = 3. A linker that leaves the placeholder untouched fails below.
+    const other_text = [_]u8{ 0x90, 0x90, 0x90, 0xc3 };
+    const other_symbols = &.{
+        obj_elf.Symbol{ .name = "_other", .section_idx = 1, .value = 3, .size = 1, .binding = .global, .is_func = true },
+    };
+    var other_writer = obj_elf.Writer.init(gpa);
+    defer other_writer.deinit();
+    const other_bytes = try other_writer.writeObject(.{
+        .text = &other_text,
+        .data = &.{},
+        .bss_size = 0,
+        .symbols = other_symbols,
+        .relocs = &.{},
+    });
+    defer gpa.free(other_bytes);
+    const other_path = "ferro_multi_other.o";
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = other_path, .data = other_bytes });
+    defer std.Io.Dir.cwd().deleteFile(io, other_path) catch {};
+
+    const runtime_text = [_]u8{0x90};
+    var runtime_writer = obj_elf.Writer.init(gpa);
+    defer runtime_writer.deinit();
+    const runtime_bytes = try runtime_writer.writeObject(.{
+        .text = &runtime_text,
+        .data = &.{},
+        .bss_size = 0,
+        .symbols = &.{},
+        .relocs = &.{},
+    });
+    defer gpa.free(runtime_bytes);
+    const runtime_path = "ferro_multi_runtime.o";
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = runtime_path, .data = runtime_bytes });
+    defer std.Io.Dir.cwd().deleteFile(io, runtime_path) catch {};
+
+    const exe_path = "ferro_multi.exe";
+    defer std.Io.Dir.cwd().deleteFile(io, exe_path) catch {};
+    try linkObjects(io, gpa, &.{ main_path, other_path }, runtime_path, exe_path, defaultLinkOptions(.linux_x86_64));
+
+    const exe_bytes = try std.Io.Dir.cwd().readFileAlloc(io, exe_path, gpa, .unlimited);
+    defer gpa.free(exe_bytes);
+    try std.testing.expectEqualSlices(u8, exe_bytes[0..4], &.{ 0x7f, 'E', 'L', 'F' });
+    const text_file_off: usize = 64 + 2 * 56;
+    try std.testing.expectEqualSlices(u8, exe_bytes[text_file_off .. text_file_off + 5], &.{ 0xe8, 3, 0, 0, 0 });
+    try std.testing.expectEqualSlices(u8, exe_bytes[text_file_off + 5 .. text_file_off + 9], &other_text);
+    try std.testing.expectEqual(@as(u8, 0x90), exe_bytes[text_file_off + 9]);
+}
+
+test "linkObjects resolves a relocated call between COFF module objects" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const obj_pe = @import("obj_pe.zig");
+
+    const main_text = [_]u8{ 0xe8, 0, 0, 0, 0 };
+    const main_symbols = &.{
+        obj_pe.Symbol{ .name = "_main", .section_idx = 1, .value = 0, .size = 5, .binding = .global, .is_func = true },
+        obj_pe.Symbol{ .name = "_other", .section_idx = 0, .value = 0, .size = 0, .binding = .global, .is_func = true },
+    };
+    const main_relocs = &.{
+        obj_pe.Reloc{ .section_idx = 1, .offset = 1, .symbol = "_other", .kind = .pc32, .addend = 0 },
+    };
+    var main_writer = obj_pe.Writer.init(gpa);
+    defer main_writer.deinit();
+    const main_bytes = try main_writer.writeObject(.{
+        .text = &main_text,
+        .data = &.{},
+        .bss_size = 0,
+        .symbols = main_symbols,
+        .relocs = main_relocs,
+    });
+    defer gpa.free(main_bytes);
+    const main_path = "ferro_multi_main.obj";
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = main_path, .data = main_bytes });
+    defer std.Io.Dir.cwd().deleteFile(io, main_path) catch {};
+
+    const other_text = [_]u8{ 0x90, 0x90, 0x90, 0xc3 };
+    const other_symbols = &.{
+        obj_pe.Symbol{ .name = "_other", .section_idx = 1, .value = 3, .size = 1, .binding = .global, .is_func = true },
+    };
+    var other_writer = obj_pe.Writer.init(gpa);
+    defer other_writer.deinit();
+    const other_bytes = try other_writer.writeObject(.{
+        .text = &other_text,
+        .data = &.{},
+        .bss_size = 0,
+        .symbols = other_symbols,
+        .relocs = &.{},
+    });
+    defer gpa.free(other_bytes);
+    const other_path = "ferro_multi_other.obj";
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = other_path, .data = other_bytes });
+    defer std.Io.Dir.cwd().deleteFile(io, other_path) catch {};
+
+    const runtime_text = [_]u8{0x90};
+    var runtime_writer = obj_pe.Writer.init(gpa);
+    defer runtime_writer.deinit();
+    const runtime_bytes = try runtime_writer.writeObject(.{
+        .text = &runtime_text,
+        .data = &.{},
+        .bss_size = 0,
+        .symbols = &.{},
+        .relocs = &.{},
+    });
+    defer gpa.free(runtime_bytes);
+    const runtime_path = "ferro_multi_runtime.obj";
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = runtime_path, .data = runtime_bytes });
+    defer std.Io.Dir.cwd().deleteFile(io, runtime_path) catch {};
+
+    const exe_path = "ferro_multi_pe.exe";
+    defer std.Io.Dir.cwd().deleteFile(io, exe_path) catch {};
+    try linkObjects(io, gpa, &.{ main_path, other_path }, runtime_path, exe_path, defaultLinkOptions(.windows_x86_64));
+
+    const exe_bytes = try std.Io.Dir.cwd().readFileAlloc(io, exe_path, gpa, .unlimited);
+    defer gpa.free(exe_bytes);
+    try std.testing.expectEqualSlices(u8, exe_bytes[0..2], &.{ 'M', 'Z' });
+    const text_file_off: usize = 512;
+    try std.testing.expectEqualSlices(u8, exe_bytes[text_file_off .. text_file_off + 5], &.{ 0xe8, 3, 0, 0, 0 });
+    try std.testing.expectEqualSlices(u8, exe_bytes[text_file_off + 5 .. text_file_off + 9], &other_text);
+    try std.testing.expectEqual(@as(u8, 0x90), exe_bytes[text_file_off + 9]);
 }
 
 test "linkObject writes a PE executable whose entry main calls _main" {

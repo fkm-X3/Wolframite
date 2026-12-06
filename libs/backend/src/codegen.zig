@@ -7,6 +7,15 @@ const Allocator = std.mem.Allocator;
 
 pub const table_switch_symbol_prefix = "__wfr_switch_";
 
+/// Selects which function and global definitions are emitted into an object.
+/// Unselected definitions remain available as undefined symbol references, so
+/// another object can provide them at link time. Each slice is indexed by the
+/// corresponding IR handle's backing integer.
+pub const EmitSelection = struct {
+    functions: []const bool,
+    globals: []const bool,
+};
+
 const PendingTableSwitch = struct {
     operands: []const u32,
     current_block: u32,
@@ -41,6 +50,7 @@ pub const CodeGen = struct {
     obj_data: std.ArrayList(u8),
     obj_relocs: std.ArrayList(obj_elf.Reloc),
     obj_symbols: std.ArrayList(obj_elf.Symbol),
+    selection: ?EmitSelection = null,
 
     pub fn init(gpa: Allocator, module: *const ir.Module) @This() {
         return .{
@@ -57,6 +67,12 @@ pub const CodeGen = struct {
             .obj_relocs = .empty,
             .obj_symbols = .empty,
         };
+    }
+
+    pub fn initSelected(gpa: Allocator, module: *const ir.Module, selection: EmitSelection) @This() {
+        var self = init(gpa, module);
+        self.selection = selection;
+        return self;
     }
 
     pub fn deinit(self: *@This()) void {
@@ -92,11 +108,24 @@ pub const CodeGen = struct {
     /// input model feeds both the ELF64 and PE/COFF writers).
     pub fn emitObjectModule(self: *@This()) !obj_elf.ObjectInput {
         const data_section: u16 = 2;
+        if (self.selection) |selection| {
+            if (selection.functions.len != self.module.functions.items.len or
+                selection.globals.len != self.module.globals.items.len)
+            {
+                return error.InvalidEmitSelection;
+            }
+        }
 
         // Emit globals first so their addresses are known when referenced.
         if (self.module.globals.items.len > 0) {
-            for (self.module.globals.items) |global| {
+            for (self.module.globals.items, 0..) |global, global_idx| {
                 const gname = self.module.strings.get(global.name);
+                if (self.selection) |selection| {
+                    if (!selection.globals[global_idx]) {
+                        try self.appendUndefinedSymbol(gname);
+                        continue;
+                    }
+                }
                 const data_off = @as(u64, @intCast(self.obj_data.items.len));
                 switch (global.kind) {
                     .string => |data| {
@@ -153,19 +182,21 @@ pub const CodeGen = struct {
         // Emit externs as undefined symbols.
         for (self.module.externs.items) |ext| {
             const ename = self.module.strings.get(ext.name);
-            const name = try self.gpa.dupe(u8, ename);
-            try self.obj_symbols.append(self.gpa, .{
-                .name = name,
-                .section_idx = 0, // SHN_UNDEF / COFF undefined
-                .value = 0,
-                .size = 0,
-                .binding = .global,
-                .is_func = false,
-            });
+            try self.appendUndefinedSymbol(ename);
         }
 
-        // Emit each function's machine code.
-        for (self.module.functions.items) |*func| {
+        // Emit selected function bodies. Other functions become undefined
+        // symbols and are supplied by their owning objects at link time.
+        for (self.module.functions.items, 0..) |*func, function_idx| {
+            if (self.selection) |selection| {
+                if (!selection.functions[function_idx]) {
+                    const name = self.module.strings.get(func.name);
+                    const symbol = try std.fmt.allocPrint(self.gpa, "_{s}", .{name});
+                    defer self.gpa.free(symbol);
+                    try self.appendUndefinedSymbol(symbol);
+                    continue;
+                }
+            }
             try self.emitFunctionObject(func);
         }
 
@@ -199,6 +230,17 @@ pub const CodeGen = struct {
             .symbols = self.obj_symbols.items,
             .relocs = self.obj_relocs.items,
         };
+    }
+
+    fn appendUndefinedSymbol(self: *@This(), name: []const u8) !void {
+        try self.obj_symbols.append(self.gpa, .{
+            .name = try self.gpa.dupe(u8, name),
+            .section_idx = 0,
+            .value = 0,
+            .size = 0,
+            .binding = .global,
+            .is_func = false,
+        });
     }
 
     fn emitFunctionObject(self: *@This(), func: *const ir.Function) !void {
@@ -1911,6 +1953,52 @@ test "object emission: trap emits int3" {
     defer cg.deinit();
     const input = try cg.emitObjectModule();
     try std.testing.expect(std.mem.indexOfScalar(u8, input.text, 0xcc) != null);
+}
+
+test "object emission: selection leaves other definitions undefined" {
+    var module = ir.Module.empty;
+    defer module.deinit(std.testing.allocator);
+    var builder = ir.Builder.init(std.testing.allocator, &module);
+    const i64_ty = try builder.addIntType(true, 64);
+    const caller = try builder.addFunction("caller", i64_ty, 0);
+    const callee = try builder.addFunction("callee", i64_ty, 0);
+    const shared = try builder.addStringGlobal("shared", "bytes");
+
+    builder.setCurrentFunction(caller);
+    const caller_entry = try builder.appendBlock();
+    builder.setCurrentBlock(caller_entry);
+    _ = try builder.buildRet(try builder.buildCall(callee, i64_ty, &.{}));
+
+    builder.setCurrentFunction(callee);
+    const callee_entry = try builder.appendBlock();
+    builder.setCurrentBlock(callee_entry);
+    _ = try builder.buildRet(try builder.buildIntConst(i64_ty, 7));
+
+    var cg = CodeGen.initSelected(std.testing.allocator, &module, .{
+        .functions = &.{ true, false },
+        .globals = &.{false},
+    });
+    defer cg.deinit();
+    const input = try cg.emitObjectModule();
+    _ = shared;
+
+    var caller_defined = false;
+    var callee_undefined = false;
+    var global_undefined = false;
+    for (input.symbols) |symbol| {
+        if (std.mem.eql(u8, symbol.name, "_caller")) {
+            caller_defined = symbol.section_idx == 1;
+        } else if (std.mem.eql(u8, symbol.name, "_callee")) {
+            callee_undefined = symbol.section_idx == 0;
+        } else if (std.mem.eql(u8, symbol.name, "shared")) {
+            global_undefined = symbol.section_idx == 0;
+        }
+    }
+    try std.testing.expect(caller_defined);
+    try std.testing.expect(callee_undefined);
+    try std.testing.expect(global_undefined);
+    try std.testing.expectEqual(@as(usize, 0), input.data.len);
+    try std.testing.expect(input.text.len != 0);
 }
 
 test "object emission: narrow integer memory access uses its actual width" {

@@ -1,0 +1,9 @@
+import separate_core as core
+
+fn expected() -> i32 {
+    return core.triple(4)
+}
+
+fn summary() -> String {
+    return "separate objects\n"
+}

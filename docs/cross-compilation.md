@@ -48,7 +48,9 @@ With no file, the `entry` from `ore.toml` is used, as with a plain
 
 `--target` composes with `--obj`, `--ir`, and `--emit-annotated` as expected;
 the object extension follows the *target* platform, not the host. Use
-`-o/--output` to choose the output path, as usual.
+`-o/--output` to choose the output path, as usual. Separate per-module objects
+are also available with `--separate-objects --emit-bin`; see
+`docs/ore-separate-objects.md`.
 
 ## Accepted targets
 

@@ -6,7 +6,8 @@
 //!
 //!   module graph -> resolver -> typechecker -> Tungsten lowering
 //!
-//! Output is either textual Tungsten IR or a relocatable object file.
+//! Output is textual Tungsten IR, one relocatable object, or a separate
+//! relocatable object for each module in the graph.
 
 const std = @import("std");
 const compiler = @import("compiler");
@@ -34,10 +35,17 @@ pub const EmitMode = enum {
     obj,
 };
 
+pub const ModuleObject = struct {
+    module_path: []const u8,
+    bytes: []const u8,
+};
+
 pub const Result = struct {
     ok: bool,
     /// Output text when `ok` and `mode != .none`. Owned by the arena.
     text: ?[]const u8,
+    /// Per-module objects for separate-object compilation. Owned by the arena.
+    objects: []const ModuleObject = &.{},
     /// All diagnostics produced along the way. May be non-empty even when
     /// `ok` (warnings).
     diagnostics: diag_mod.Diagnostics,
@@ -126,6 +134,40 @@ pub fn compileFileInDir(
     target: ferro.Target,
     test_mode: bool,
 ) !Result {
+    return compileFileInDirImpl(arena, io, dir, source_path, mode, target, test_mode, false);
+}
+
+pub fn compileFileSeparate(
+    arena: Allocator,
+    io: std.Io,
+    source_path: []const u8,
+    target: ferro.Target,
+    test_mode: bool,
+) !Result {
+    return compileFileSeparateInDir(arena, io, std.Io.Dir.cwd(), source_path, target, test_mode);
+}
+
+pub fn compileFileSeparateInDir(
+    arena: Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    source_path: []const u8,
+    target: ferro.Target,
+    test_mode: bool,
+) !Result {
+    return compileFileInDirImpl(arena, io, dir, source_path, .obj, target, test_mode, true);
+}
+
+fn compileFileInDirImpl(
+    arena: Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    source_path: []const u8,
+    mode: EmitMode,
+    target: ferro.Target,
+    test_mode: bool,
+    separate_objects: bool,
+) !Result {
     var diagnostics = diag_mod.Diagnostics.init(arena);
     diagnostics.owns_messages = true;
 
@@ -165,9 +207,41 @@ pub fn compileFileInDir(
     }
 
     const ctx = try api.Context.init(arena, target);
-    try lower_mod.lowerGraph(arena, &graph, checkers.items, ctx, test_mode);
+    var ownership: ?lower_mod.GraphOwnership = null;
+    defer if (ownership) |*owned| owned.deinit(arena);
+    if (separate_objects) {
+        ownership = try lower_mod.lowerGraphTracked(arena, &graph, checkers.items, ctx, test_mode);
+    } else {
+        try lower_mod.lowerGraph(arena, &graph, checkers.items, ctx, test_mode);
+    }
     if (diagnostics.hasErrors()) {
         return .{ .ok = false, .text = null, .diagnostics = diagnostics };
+    }
+
+    if (separate_objects) {
+        std.debug.assert(mode == .obj);
+        const owned = ownership.?;
+        const objects = try arena.alloc(ModuleObject, graph.modules.items.len);
+        const selected_functions = try arena.alloc(bool, owned.functions.len);
+        const selected_globals = try arena.alloc(bool, owned.globals.len);
+        for (graph.modules.items, 0..) |module, module_idx| {
+            @memset(selected_functions, false);
+            @memset(selected_globals, false);
+            for (owned.functions, 0..) |owner, function_idx| {
+                selected_functions[function_idx] = owner == module_idx;
+            }
+            for (owned.globals, 0..) |owner, global_idx| {
+                selected_globals[global_idx] = owner == module_idx;
+            }
+            objects[module_idx] = .{
+                .module_path = module.path,
+                .bytes = try ctx.emitObjectSubset(.{
+                    .functions = selected_functions,
+                    .globals = selected_globals,
+                }),
+            };
+        }
+        return .{ .ok = true, .text = null, .objects = objects, .diagnostics = diagnostics };
     }
 
     switch (mode) {
@@ -373,4 +447,75 @@ test "compileFileInDir: test runner schedules tests from the whole graph" {
     try std.testing.expect(std.mem.indexOf(u8, text, "test: \\\"entry\\\"\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "test: \\\"imported\\\"\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "test: \\\"transitive\\\"\n") != null);
+}
+
+test "compileFileSeparateInDir: five modules emit five linked-symbol objects" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "main.wfr", .data =
+        \\import m1
+        \\fn main() -> i32 { return m1.value() - 3 }
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "m1.wfr", .data =
+        \\import m2
+        \\let str_0: i32 = 42
+        \\fn value() -> i32 { return m2.value() + 1 }
+        \\fn label() -> String { return "one" }
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "m2.wfr", .data =
+        \\import m3
+        \\fn value() -> i32 { return m3.value() + 1 }
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "m3.wfr", .data =
+        \\import m4
+        \\fn value() -> i32 { return m4.value() + 1 }
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "m4.wfr", .data =
+        \\fn value() -> i32 { return 0 }
+        \\fn label() -> String { return "four" }
+    });
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const result = try compileFileSeparateInDir(gpa, std.testing.io, tmp.dir, "main.wfr", .linux_x86_64, false);
+    try std.testing.expect(result.ok);
+    try std.testing.expect(!result.diagnostics.hasErrors());
+    try std.testing.expectEqual(@as(usize, 5), result.objects.len);
+
+    var definitions = std.StringHashMap(void).init(gpa);
+    for (result.objects, 0..) |object, module_idx| {
+        try std.testing.expect(object.bytes.len != 0);
+        const filename = try std.fmt.allocPrint(gpa, "module_{d}.o", .{module_idx});
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = filename, .data = object.bytes });
+        const object_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", tmp.sub_path[0..], filename });
+        var parsed = try ferro.readObject(std.testing.io, gpa, object_path);
+        defer parsed.deinit(gpa);
+
+        var owner_buf: [128]u8 = undefined;
+        const owner_name = if (module_idx == 0)
+            "_main"
+        else
+            try std.fmt.bufPrint(&owner_buf, "___wfr_m{d}_value", .{module_idx});
+        var dependency_buf: [128]u8 = undefined;
+        const dependency_name = if (module_idx < 4)
+            try std.fmt.bufPrint(&dependency_buf, "___wfr_m{d}_value", .{module_idx + 1})
+        else
+            "";
+
+        var owner_defined = false;
+        var dependency_undefined = false;
+        for (parsed.symbols.items) |symbol| {
+            if (std.mem.eql(u8, symbol.name, owner_name) and symbol.section != null) owner_defined = true;
+            if (dependency_name.len != 0 and std.mem.eql(u8, symbol.name, dependency_name) and symbol.section == null) {
+                dependency_undefined = true;
+            }
+            if (symbol.section != null and symbol.name.len > 0 and symbol.name[0] != '.') {
+                try std.testing.expect(!definitions.contains(symbol.name));
+                try definitions.put(try gpa.dupe(u8, symbol.name), {});
+            }
+        }
+        try std.testing.expect(owner_defined);
+        if (module_idx < 4) try std.testing.expect(dependency_undefined);
+    }
 }

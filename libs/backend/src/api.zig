@@ -57,6 +57,7 @@ pub const EnvField = ir.EnvField;
 pub const PhiIncoming = ir.PhiIncoming;
 pub const GlobalIdx = ir.GlobalIdx;
 pub const GlobalDataRelocation = ir.DataRelocation;
+pub const ObjectSelection = codegen.EmitSelection;
 
 /// Byte size of a fn-value record: `{ fn_ptr: u64, env_ptr: u64 }`.
 pub const fn_value_size = ir.fn_value_size;
@@ -605,7 +606,20 @@ pub const Context = struct {
     /// Returns an allocated byte slice that the caller must free with
     /// `ctx.gpa.free(result)`.
     pub fn emitObject(self: *Context) ![]u8 {
-        var cg = codegen.CodeGen.init(self.gpa, &self.module);
+        return self.emitObjectInternal(null);
+    }
+
+    /// Emit only the selected function and global definitions. References to
+    /// unselected definitions are written as undefined symbols for the linker.
+    pub fn emitObjectSubset(self: *Context, selection: ObjectSelection) ![]u8 {
+        return self.emitObjectInternal(selection);
+    }
+
+    fn emitObjectInternal(self: *Context, selection: ?ObjectSelection) ![]u8 {
+        var cg = if (selection) |selected|
+            codegen.CodeGen.initSelected(self.gpa, &self.module, selected)
+        else
+            codegen.CodeGen.init(self.gpa, &self.module);
         defer cg.deinit();
         const input = try cg.emitObjectModule();
         var bytes: []u8 = undefined;

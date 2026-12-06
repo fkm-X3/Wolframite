@@ -17,6 +17,7 @@ pub const LiteralPool = struct {
     gpa: Allocator,
     ctx: *api.Context,
     globals: std.StringHashMapUnmanaged(api.GlobalIdx),
+    module_id: ?u32 = null,
 
     pub fn init(gpa: Allocator, ctx: *api.Context) LiteralPool {
         return .{
@@ -24,6 +25,12 @@ pub const LiteralPool = struct {
             .ctx = ctx,
             .globals = .empty,
         };
+    }
+
+    pub fn initModule(gpa: Allocator, ctx: *api.Context, module_id: ?u32) LiteralPool {
+        var pool = init(gpa, ctx);
+        pool.module_id = module_id;
+        return pool;
     }
 
     pub fn deinit(self: *LiteralPool) void {
@@ -38,7 +45,12 @@ pub const LiteralPool = struct {
     /// bytes of `bytes`. The pool owns a copy of the key.
     pub fn globalFor(self: *LiteralPool, bytes: []const u8) !api.GlobalIdx {
         if (self.globals.get(bytes)) |g| return g;
-        const name = try std.fmt.allocPrint(self.gpa, "str_{d}", .{self.globals.count()});
+        // `$` cannot appear in a source identifier, so literal symbols cannot
+        // collide with user globals or other source-derived mangled names.
+        const name = if (self.module_id) |module_id|
+            try std.fmt.allocPrint(self.gpa, "__wfr_m{d}_$str_{d}", .{ module_id, self.globals.count() })
+        else
+            try std.fmt.allocPrint(self.gpa, "__wfr_$str_{d}", .{self.globals.count()});
         defer self.gpa.free(name);
         const owned = try self.gpa.dupe(u8, bytes);
         errdefer self.gpa.free(owned);
