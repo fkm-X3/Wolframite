@@ -264,8 +264,12 @@ pub const Resolver = struct {
                 const import_name = importName(self, imp);
                 const name = self.nameSlice(import_name);
                 if (self.checkPreludeCollision(decl_idx, name)) return;
-                if (self.scopes.lookupCurrent(name) != null) {
-                    self.errorAt(decl_idx, "import name '{s}' is already declared", .{name});
+                if (self.scopes.lookupCurrent(name)) |existing| {
+                    if (existing.kind == .module) {
+                        self.errorAt(decl_idx, "import name '{s}' is already declared; qualified access is ambiguous, so rename one import with 'as'", .{name});
+                    } else {
+                        self.errorAt(decl_idx, "import name '{s}' is already declared", .{name});
+                    }
                     return;
                 }
                 try self.scopes.insert(name, .{

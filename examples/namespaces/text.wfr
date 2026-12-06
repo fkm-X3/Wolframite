@@ -1,0 +1,7 @@
+fn adjustment() -> i32 {
+    return 2
+}
+
+fn message() -> String {
+    return "namespaces ok"
+}

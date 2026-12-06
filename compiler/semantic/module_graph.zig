@@ -174,16 +174,20 @@ pub const ModuleGraph = struct {
                 const decl = self.arena.get(decl_idx);
                 if (decl.* != .import_decl) continue;
                 const imp = decl.import_decl;
-                if (imp.path.indices.len != 1) {
-                    try self.errorAt(source, decl_idx, "nested module imports are not supported", .{});
-                    continue;
+                if (imp.path.indices.len == 0) continue;
+
+                var path_parts = std.ArrayList([]const u8).empty;
+                defer path_parts.deinit(self.allocator);
+                try path_parts.append(self.allocator, std.fs.path.dirname(path) orelse "");
+                for (imp.path.indices[0 .. imp.path.indices.len - 1]) |part_idx| {
+                    const part = self.arena.get(part_idx).identifier;
+                    try path_parts.append(self.allocator, part.slice(source));
                 }
-                const part = self.arena.get(imp.path.indices[0]).identifier;
-                const import_name = part.slice(source);
-                const filename = try std.fmt.allocPrint(self.allocator, "{s}.wfr", .{import_name});
+                const last_part = self.arena.get(imp.path.indices[imp.path.indices.len - 1]).identifier;
+                const filename = try std.fmt.allocPrint(self.allocator, "{s}.wfr", .{last_part.slice(source)});
                 defer self.allocator.free(filename);
-                const dirname = std.fs.path.dirname(path) orelse "";
-                const child_path = try std.fs.path.join(self.allocator, &.{ dirname, filename });
+                try path_parts.append(self.allocator, filename);
+                const child_path = try std.fs.path.join(self.allocator, path_parts.items);
                 defer self.allocator.free(child_path);
 
                 const child = try self.loadModule(io, dir, resolver, child_path, module_id, decl_idx);
@@ -292,6 +296,65 @@ test "module graph: recursive imports share one arena and bind aliases" {
     try std.testing.expectEqual(import_decl, alias.decl_node);
 }
 
+test "module graph: nested imports bind final components and aliases" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "util");
+    try writeTestFile(tmp.dir, "main.wfr",
+        \\import util::math
+        \\import util::text as strings
+        \\fn main() -> i32 { return math.twice(3) + strings.extra() - 8 }
+    );
+    try writeTestFile(tmp.dir, "util/math.wfr",
+        \\import ops
+        \\fn twice(value: i32) -> i32 { return ops.add(value, value) }
+    );
+    try writeTestFile(tmp.dir, "util/ops.wfr",
+        \\fn add(a: i32, b: i32) -> i32 { return a + b }
+    );
+    try writeTestFile(tmp.dir, "util/text.wfr",
+        \\fn extra() -> i32 { return 2 }
+    );
+
+    var diagnostics = diag.Diagnostics.init(std.testing.allocator);
+    diagnostics.owns_messages = true;
+    defer diagnostics.deinit();
+    var graph = ModuleGraph.init(std.testing.allocator, &diagnostics);
+    defer graph.deinit();
+    try graph.load(std.testing.io, tmp.dir, "main.wfr");
+
+    try std.testing.expect(!diagnostics.hasErrors());
+    try std.testing.expectEqual(@as(usize, 4), graph.modules.items.len);
+    for (graph.modules.items) |module| {
+        var checker = typecheck_mod.TypeChecker.initInGraphShared(
+            std.testing.allocator,
+            &graph.arena,
+            module.source,
+            &graph.type_pool,
+            &diagnostics,
+            &graph.scopes,
+            module.scope,
+            module.node,
+            module.source_id,
+            &graph.semantic_state,
+        );
+        defer checker.deinit();
+        try checker.check();
+    }
+    try std.testing.expect(!diagnostics.hasErrors());
+
+    const main_module = graph.entry().?;
+    const root_symbols = graph.scopes.scopes.items[main_module.scope].symbols;
+    try std.testing.expectEqual(graph.modules.items[1].scope, root_symbols.get("math").?.module_scope.?);
+    try std.testing.expectEqual(graph.modules.items[3].scope, root_symbols.get("strings").?.module_scope.?);
+    const math_suffix = try std.fs.path.join(std.testing.allocator, &.{ "util", "math.wfr" });
+    defer std.testing.allocator.free(math_suffix);
+    const text_suffix = try std.fs.path.join(std.testing.allocator, &.{ "util", "text.wfr" });
+    defer std.testing.allocator.free(text_suffix);
+    try std.testing.expect(std.mem.endsWith(u8, graph.modules.items[1].path, math_suffix));
+    try std.testing.expect(std.mem.endsWith(u8, graph.modules.items[3].path, text_suffix));
+}
+
 test "module graph: diamond imports are loaded once" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -386,6 +449,28 @@ test "module graph: duplicate aliases are diagnosed" {
 
     try std.testing.expect(diagnostics.hasErrors());
     try std.testing.expect(hasMessage(&diagnostics, "import name 'm' is already declared"));
+}
+
+test "module graph: nested imports with the same final component are ambiguous" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestFile(tmp.dir, "main.wfr",
+        \\import left::util
+        \\import right::util
+        \\fn main() -> i32 { return 0 }
+    );
+
+    var diagnostics = diag.Diagnostics.init(std.testing.allocator);
+    diagnostics.owns_messages = true;
+    defer diagnostics.deinit();
+    var graph = ModuleGraph.init(std.testing.allocator, &diagnostics);
+    defer graph.deinit();
+    try graph.load(std.testing.io, tmp.dir, "main.wfr");
+
+    try std.testing.expectEqual(@as(usize, 1), diagnostics.count(.@"error"));
+    try std.testing.expect(hasMessage(&diagnostics, "import name 'util' is already declared"));
+    try std.testing.expect(hasMessage(&diagnostics, "qualified access is ambiguous"));
+    try std.testing.expect(hasMessage(&diagnostics, "rename one import with 'as'"));
 }
 
 test "module graph: unknown imported member is diagnosed" {

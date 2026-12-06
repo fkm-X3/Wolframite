@@ -178,17 +178,22 @@ enum Result[T, E]{ Ok(T)     Err(E) }
 ```
 
 A single-component `import math` loads `math.wfr` relative to the file containing the
-import. Imports are followed recursively and each normalized file path is loaded once.
+import. In a multi-component import, every component before the last names a subdirectory:
+`import os::path` loads `os/path.wfr` beside the importing file. Imports are followed
+recursively and each normalized file path is loaded once. Relative imports inside nested
+modules are resolved from that module's own directory.
+
 The import binds the module's final path component, or the name after `as`, in the
 importing module's root scope. Functions, generic functions, and struct/enum type names
 are used through that binding with field syntax:
 
 ```wfr
 import math
-import utils as u
+import os::path
+import util::helpers as u
 
 fn main() -> i32 {
-    return math.abs(-5) + u.increment(1)
+    return math.abs(-5) + path.increment(1) + u.increment(1)
 }
 ```
 
@@ -196,11 +201,16 @@ Imported generic calls use the same inferred or explicit type arguments as local
 (`u.identity(1)` and `u.identity[i32](1)`). Qualified generic types are also ordinary type
 references, as in `let p: types.Pair[i32, i32] = types.make_pair(1, 2)`.
 
-Imported declarations are not flattened into the importing module's unqualified scope.
-Import cycles and unreadable files are compile errors. Multi-component paths such as
-`import os::path` are parsed, but the file loader currently accepts single-component
-imports only. `examples/imports.wfr` is a complete three-file example;
-`examples/module_generics.wfr` exercises cross-module generics and aggregate types.
+All user-written module declarations are exported by default; there is no `pub` keyword or
+visibility annotation. An import makes the target's declarations available through its
+module binding, not as unqualified names in the importer. Two imports that bind the same
+name are ambiguous and are rejected even when their paths differ; use `as` to give them
+distinct names. Declarations that collide with an import binding are also errors.
+
+Import cycles and unreadable files are compile errors. `examples/imports.wfr` is a complete
+three-file example, `examples/namespaces.wfr` exercises nested directory modules with
+qualified and aliased access, and `examples/module_generics.wfr` exercises cross-module
+generics and aggregate types.
 
 `ore build` compiles the entry and every reachable imported file through one shared
 emission context, and `ore run` executes that built binary. Diagnostics identify the
@@ -922,7 +932,8 @@ The grammar above is the target for every rewritten example:
 | `structs.wfr` | pure-data struct, struct init, field access, free fns |
 | `generics.wfr` | generic fn `first[T]`, generic struct `Pair[A,B]`, generic enum, generic app |
 | `interfaces.wfr` | rewritten: free-fn module + comptime-generic constraint demo |
-| `imports.wfr` | `import a`, `import a as b`, `import a::b`, namespace use |
+| `imports.wfr` | `import a`, `import a as b`, namespace use |
+| `namespaces.wfr` | `import a::b`, nested-directory relative imports, final-component bindings, aliases |
 | `module_generics.wfr` | diamond imports, shared generic instances, qualified generic calls/types, cross-module struct/enum flow |
 | `classes.wfr` | **deleted** (superseded by composition demo in `structs.wfr`/new examples) |
 | `closures.wfr` (new) | `\|x\| expr`, `\|x\|\{...\}`, captures, fn values, closure→`fn(T)->U` |

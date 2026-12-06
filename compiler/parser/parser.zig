@@ -2052,12 +2052,16 @@ test "parser: module with multiple declarations" {
     try std.testing.expectEqual(@as(usize, 2), getMod(&res).module.decls.indices.len);
 }
 
-test "parser: namespace import" {
-    var res = try runTest(std.testing.allocator, "import os::path");
+test "parser: namespace import with alias" {
+    const source = "import os::path as p";
+    var res = try runTest(std.testing.allocator, source);
     defer res.arena.deinit();
     const decl = res.arena.get(getMod(&res).module.decls.indices[0]);
     try std.testing.expectEqual(@as(std.meta.Tag(Node), .import_decl), tagOf(decl));
     try std.testing.expectEqual(@as(usize, 2), decl.import_decl.path.indices.len);
+    try std.testing.expectEqualStrings("os", res.arena.get(decl.import_decl.path.indices[0]).identifier.slice(source));
+    try std.testing.expectEqualStrings("path", res.arena.get(decl.import_decl.path.indices[1]).identifier.slice(source));
+    try std.testing.expectEqualStrings("p", decl.import_decl.alias.?.slice(source));
 }
 
 test "parser: closure expression" {

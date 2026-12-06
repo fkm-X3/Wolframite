@@ -368,6 +368,42 @@ test "compileFileInDir: recursive imports emit one object" {
     try std.testing.expect(result.text.?.len != 0);
 }
 
+test "compileFileInDir: nested modules support qualified aliases and separate objects" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "support");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "main.wfr", .data =
+        \\import support::math
+        \\import support::text as words
+        \\fn main() -> i32 { return math.calculate(4) + words.bias() - 11 }
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "support/math.wfr", .data =
+        \\import ops
+        \\fn calculate(value: i32) -> i32 { return ops.add(value, 2) }
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "support/ops.wfr", .data =
+        \\fn add(a: i32, b: i32) -> i32 { return a + b }
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "support/text.wfr", .data =
+        \\fn bias() -> i32 { return 5 }
+    });
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const unified = try compileFileInDir(gpa, std.testing.io, tmp.dir, "main.wfr", .ir, .linux_x86_64, false);
+    try std.testing.expect(unified.ok);
+    try std.testing.expect(!unified.diagnostics.hasErrors());
+    try std.testing.expect(std.mem.indexOf(u8, unified.text.?, "fn @main()") != null);
+    try std.testing.expect(std.mem.indexOf(u8, unified.text.?, "__wfr_m1_calculate") != null);
+
+    const separated = try compileFileSeparateInDir(gpa, std.testing.io, tmp.dir, "main.wfr", .linux_x86_64, false);
+    try std.testing.expect(separated.ok);
+    try std.testing.expect(!separated.diagnostics.hasErrors());
+    try std.testing.expectEqual(@as(usize, 4), separated.objects.len);
+    for (separated.objects) |object| try std.testing.expect(object.bytes.len != 0);
+}
+
 test "compileFileInDir: imported diagnostics retain their source file" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

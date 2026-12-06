@@ -1048,9 +1048,11 @@ runtime-only fn writing `x` + newline to stdout:
   runtime-owned descriptor and copied decimal bytes; the result is an ordinary `String`
   under R60 and can be printed, concatenated, compared, indexed, or sliced. Allocation
   failure terminates rather than returning a null slice.
-- **R62 (recursive module graph).** One source file is one module. A single-component
-  `import x` resolves to `x.wfr` relative to the importing file and is followed
-  recursively. Normalized paths identify modules, so repeated and diamond imports share
+- **R62 (recursive module graph).** One source file is one module. `import x` resolves to
+  `x.wfr` relative to the importing file, and each component before the final component of
+  a multi-component import names a subdirectory: `import a::b` resolves to `a/b.wfr`.
+  Imports are followed recursively, with each edge relative to its own importing file.
+  Normalized paths identify modules, so repeated and diamond imports share
   one AST, source record, root scope, and lowering. An edge to a module already on the
   active loading stack is an import-cycle error at the importing declaration; the
   diagnostic names the cycle and uses the importing file's source location.
@@ -1082,6 +1084,14 @@ runtime-only fn writing `x` + newline to stdout:
   diamond imports. Tests run in deterministic order: entry-module declarations first,
   followed by non-entry modules in graph load order and declarations in source order.
   Imported test functions retain their R62b module-qualified symbols.
+- **R62e (module namespaces and export visibility).** Every user-written module declaration
+  is exported by default; there is no `pub` keyword or visibility annotation. An import
+  makes the target declarations visible through the imported module binding without
+  flattening them into the importer's unqualified scope. The binding name is the final
+  path component unless `as` supplies an alias. If two imports in one module would bind
+  the same name, qualified access is ambiguous and the second binding is a compile error,
+  even when the imports denote different directory paths; distinct aliases disambiguate
+  them. A non-import declaration that collides with an import binding is likewise an error.
 
 ## 11. Conformance checklist
 
@@ -1100,7 +1110,7 @@ Each `docs/syntax.md` surface construct and its binding rule:
 | `wfr_std` allocation, memory, portable standard I/O, and exit | R59–R59c |
 | `String` as `[]u8`, `char` as `u8`, string operations and helpers | R60–R60a |
 | signed and unsigned integer-to-string conversion | R61 |
-| recursive sibling imports, aliases, cross-module calls/types, shared monomorphization, graph-wide tests | R62–R62d |
+| recursive and nested imports, aliases, export-by-default namespaces, cross-module calls/types, shared monomorphization, graph-wide tests | R62–R62e |
 | `compose`/`curry`/`id`/`pipe` zero-cost | R31 |
 | `\|>` pipe + hole | R30 |
 | `print` IO prelude | R39 |
