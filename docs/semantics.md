@@ -30,6 +30,7 @@ Implementation targets, per layer:
 | `compiler/semantic/scope.zig` | `SymbolKind` (no `class_type`/`interface_type`), fn-name-as-value symbols |
 | `compiler/semantic/resolve.zig` | capture-env inference, generic instance registration, fn-value resolution |
 | `compiler/semantic/definite_init.zig` | flow-sensitive delayed-binding checks and closure-capture initialization (R46) |
+| `compiler/semantic/move_check.zig` | explicit-move availability, partial aggregate moves, and control-flow joins (R64–R64d) |
 | `compiler/semantic/typecheck.zig` | typing rules R4–R53, `?` rules R26–R29, constraint eval ordering |
 | `libs/backend/src/ir.zig` + `api.zig` | `function_value` IR type, env-placed direct calls, call-through-ptr with env |
 | `compiler/codegen/lower.zig` | closure lifting + env record construction, hidden-env-param ABI, `?` branch-to-return, monomorphized function emission |
@@ -1121,6 +1122,39 @@ runtime-only fn writing `x` + newline to stdout:
   errors because neither source-level regions nor arena reset has a fallible result. The
   hooks are not prelude functions; explicit extern declarations are a low-level diagnostics
   and conformance surface.
+- **R64 (explicit moves).** `move operand` has exactly the operand's type and runtime value.
+  When the operand denotes a local or parameter place of affine type, that place becomes
+  unavailable after the move. Moving an rvalue is legal and has no source place to invalidate.
+  These are explicit, affine source-availability rules: ordinary initialization, assignment,
+  argument passing, returns, and closure capture retain their existing copy behavior and do
+  not become implicit moves.
+- **R64a (copy and affine types).** Booleans, integers, floats, compile-time type values, and
+  shared `&T` references are copy types for this rule. Applying `move` to one still evaluates
+  and yields its value but leaves the source usable. Structs, enums, fixed-length arrays,
+  slices and Strings, fn values, and exclusive `&mut T` references are affine under an
+  explicit move. In particular, `let new_ref = move old_ref` legally transfers an exclusive
+  reference and subsequent use of `old_ref` is an error. Element or field types do not change
+  an aggregate's own classification.
+- **R64b (places, fields, and restoration).** Moving a whole binding rejects every later read
+  of that binding or any of its projections. Moving a struct field rejects later reads of
+  that field and reads of an enclosing aggregate as a whole, but independent sibling fields
+  remain usable. Array-element and dereference projections conservatively share their base
+  place. A direct assignment to a moved binding restores the whole binding; assignment to an
+  owned struct field restores that field and its nested projections. A compound assignment is
+  a read and therefore requires an available source. Diagnostics identify the invalid use and
+  include a note at the move that made it unavailable.
+- **R64c (control flow and closure boundaries).** Move availability is flow-sensitive. After
+  a branch, match, short-circuit expression, or loop, a place moved on only some reachable
+  paths is possibly moved and reads are rejected conservatively. Loop-carried states include
+  fallthrough, `break`, and `continue` paths. A direct restoring assignment participates in
+  the same joins. Deferred expressions are checked at their scope exit in last-in-first-out
+  order. A closure is checked against the states visible at its creation, while moves inside
+  its by-value capture environment do not consume the enclosing function's bindings.
+- **R64d (identity lowering).** Move checking has no runtime representation. Lowering `move
+  operand` is identical to lowering `operand`: it adds no opcode, copy, drop, ownership bit,
+  or ABI argument. Existing destination copies and aggregate calling conventions remain in
+  force, so identical programs with and without a semantically redundant explicit move emit
+  identical IR.
 
 ## 11. Conformance checklist
 
@@ -1167,11 +1201,12 @@ Each `docs/syntax.md` surface construct and its binding rule:
 | aggregate return ABI and caller-owned results | R55–R55b |
 | enum sum types | R2 |
 | region / implicit memory model | M1–M6, R10, R12, R63–R63c |
+| explicit moves, copy types, field transfers, and use-after-move checks | R64–R64d |
 | no `impl`/`interface`/`Self`/vtable | R6, R17, R18, R38 |
 
 A semantic pass or lowering change is complete when:
 1. every rule in the sections that layer owns is implemented and mirrored by a test
-   (compiler tests for R4–R29 and R40–R53; backend tests for R3/R16/R42/R58b; lowerer tests for R13–R18,
+   (compiler tests for R4–R29, R40–R53, and R64–R64d; backend tests for R3/R16/R42/R58b; lowerer tests for R13–R18,
    R28, R31, R40–R58); and
 2. `examples/closures.wfr`, `composition.wfr`, `result_errors.wfr`, `pipeline.wfr`,
    and the generic examples all type-check and lower to IR with **zero**

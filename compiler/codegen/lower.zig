@@ -2222,6 +2222,9 @@ pub const Lowerer = struct {
             .match_expr => return self.lowerMatchExpr(node_idx),
             .cast_expr => |c| return self.lowerCast(node_idx, c),
             .try_propagate => |inner| return self.lowerPropagate(node_idx, inner),
+            // Move checking is entirely semantic; the value and its existing
+            // copy/ABI behavior are identical to lowering the operand directly.
+            .move_expr => |inner| return self.lowerExpr(inner),
             .comptime_block => {
                 const block = node.comptime_block;
                 const bnode = self.arena.get(block);
@@ -6634,4 +6637,29 @@ test "lower: materialized curry(f) produces a fn value with env record" {
     const text = res.text(&buf);
     // Materialized forms use fn values/indirect calls
     try std.testing.expect(std.mem.indexOf(u8, text, "func_addr") != null or std.mem.indexOf(u8, text, "call_ptr") != null);
+}
+
+test "lower: move is identical to lowering its operand" {
+    var ordinary = try checkLower(std.testing.allocator,
+        \\struct Box { value: i32 }
+        \\fn main() -> i32 {
+        \\    let original = Box{ .value = 42 }
+        \\    let transferred = original
+        \\    return transferred.value
+        \\}
+    );
+    defer ordinary.deinit();
+    var explicit = try checkLower(std.testing.allocator,
+        \\struct Box { value: i32 }
+        \\fn main() -> i32 {
+        \\    let original = Box{ .value = 42 }
+        \\    let transferred = move original
+        \\    return transferred.value
+        \\}
+    );
+    defer explicit.deinit();
+
+    var ordinary_buf: [16384]u8 = undefined;
+    var explicit_buf: [16384]u8 = undefined;
+    try std.testing.expectEqualStrings(ordinary.text(&ordinary_buf), explicit.text(&explicit_buf));
 }

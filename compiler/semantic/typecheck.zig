@@ -6,6 +6,7 @@ const types_mod = @import("types.zig");
 const scope_mod = @import("scope.zig");
 const generics_mod = @import("generics.zig");
 const definite_init = @import("definite_init.zig");
+const move_check = @import("move_check.zig");
 
 const Allocator = std.mem.Allocator;
 const AstArena = ast.AstArena;
@@ -523,6 +524,21 @@ pub const TypeChecker = struct {
         return self.arena.sourceSlice(ref, self.source);
     }
 
+    fn checkMoves(self: *TypeChecker, params: NodeList, body: NodeIdx) void {
+        if (body == .none) return;
+        move_check.checkFunction(
+            self.allocator,
+            self.arena,
+            self.source,
+            self.type_pool,
+            self.diagnostics,
+            self.module_node,
+            self.state.node_types.items,
+            params,
+            body,
+        );
+    }
+
     fn errorAt(self: *TypeChecker, node: NodeIdx, comptime fmt: []const u8, args: anytype) void {
         const msg = std.fmt.allocPrint(self.allocator, fmt, args) catch |err| {
             std.debug.panic("OOM in typechecker: {s}", .{@errorName(err)});
@@ -666,6 +682,7 @@ pub const TypeChecker = struct {
 
         if (t.body != NodeIdx.none) {
             try self.checkStmt(t.body);
+            self.checkMoves(.{ .indices = &.{} }, t.body);
         }
 
         self.popBorrowScope();
@@ -737,6 +754,7 @@ pub const TypeChecker = struct {
 
         if (f.body != NodeIdx.none) {
             try self.checkStmt(f.body);
+            self.checkMoves(f.params, f.body);
         }
 
         self.popBorrowScope();
@@ -1054,6 +1072,7 @@ pub const TypeChecker = struct {
 
         if (clone.body != NodeIdx.none) {
             try self.checkStmt(clone.body);
+            self.checkMoves(clone.params, clone.body);
         }
 
         // The next instance starts from a clean slate.
@@ -8047,4 +8066,166 @@ test "typecheck: a pointer rebuilt from an integer stays raw outside unsafe" {
     );
     defer deinitCheck(&res);
     try std.testing.expect(hasMessage(&res.diagnostics, "dereferencing a computed pointer requires an 'unsafe' block"));
+}
+
+test "typecheck: use after move reports the use and original move locations" {
+    var res = try runCheck(std.testing.allocator,
+        \\struct Box { value: i32 }
+        \\fn main() -> i32 {
+        \\    let source = Box{ .value = 42 }
+        \\    let destination = move source
+        \\    return source.value
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(hasMessage(&res.diagnostics, "use of moved value 'source'"));
+    try std.testing.expect(hasMessage(&res.diagnostics, "'source' was moved here"));
+
+    var found_use = false;
+    var found_move_note = false;
+    for (res.diagnostics.items.items) |item| {
+        if (item.severity == .@"error" and std.mem.indexOf(u8, item.message, "use of moved value 'source'") != null) {
+            found_use = true;
+            try std.testing.expectEqual(@as(u32, 5), item.location.?.line);
+        }
+        if (item.severity == .note and std.mem.indexOf(u8, item.message, "'source' was moved here") != null) {
+            found_move_note = true;
+            try std.testing.expectEqual(@as(u32, 4), item.location.?.line);
+        }
+    }
+    try std.testing.expect(found_use);
+    try std.testing.expect(found_move_note);
+}
+
+test "typecheck: moving copy types and shared references leaves them usable" {
+    var res = try runCheck(std.testing.allocator,
+        \\fn main() -> i32 {
+        \\    let number = 40
+        \\    let shared = &number
+        \\    let shared_copy = move shared
+        \\    let number_copy = move number
+        \\    return shared.* + shared_copy.* + number + number_copy - 160
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(!res.diagnostics.hasErrors());
+}
+
+test "typecheck: exclusive references move and reject their old binding" {
+    var legal = try runCheck(std.testing.allocator,
+        \\fn main() -> i32 {
+        \\    mut number = 0
+        \\    let original = &mut number
+        \\    let transferred = move original
+        \\    transferred.* = 42
+        \\    return transferred.*
+        \\}
+    );
+    defer deinitCheck(&legal);
+    try std.testing.expect(!legal.diagnostics.hasErrors());
+
+    var invalid = try runCheck(std.testing.allocator,
+        \\fn main() -> i32 {
+        \\    mut number = 0
+        \\    let original = &mut number
+        \\    let transferred = move original
+        \\    original.* = 42
+        \\    return transferred.*
+        \\}
+    );
+    defer deinitCheck(&invalid);
+    try std.testing.expect(hasMessage(&invalid.diagnostics, "use of moved value 'original'"));
+}
+
+test "typecheck: struct fields move out and back without moving siblings" {
+    var res = try runCheck(std.testing.allocator,
+        \\struct Inner { value: i32 }
+        \\struct Outer { inner: Inner, other: i32 }
+        \\fn main() -> i32 {
+        \\    let outer = Outer{ .inner = Inner{ .value = 40 }, .other = 2 }
+        \\    let inner = move outer.inner
+        \\    let sibling = outer.other
+        \\    outer.inner = move inner
+        \\    return sibling + outer.inner.value - 42
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(!res.diagnostics.hasErrors());
+}
+
+test "typecheck: a partially moved aggregate cannot be used as a whole" {
+    var res = try runCheck(std.testing.allocator,
+        \\struct Inner { value: i32 }
+        \\struct Outer { inner: Inner, other: i32 }
+        \\fn take(value: Outer) -> i32 { return value.other }
+        \\fn main() -> i32 {
+        \\    let outer = Outer{ .inner = Inner{ .value = 40 }, .other = 2 }
+        \\    let inner = move outer.inner
+        \\    return take(outer) + inner.value
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(hasMessage(&res.diagnostics, "use of partially moved value 'outer'"));
+}
+
+test "typecheck: assigning a moved binding restores it" {
+    var res = try runCheck(std.testing.allocator,
+        \\struct Box { value: i32 }
+        \\fn main() -> i32 {
+        \\    mut source = Box{ .value = 1 }
+        \\    let destination = move source
+        \\    source = Box{ .value = destination.value + 41 }
+        \\    return source.value
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(!res.diagnostics.hasErrors());
+}
+
+test "typecheck: a conditional move is rejected on the joined path" {
+    var res = try runCheck(std.testing.allocator,
+        \\struct Box { value: i32 }
+        \\fn main(flag: bool) -> i32 {
+        \\    let source = Box{ .value = 42 }
+        \\    if flag {
+        \\        let destination = move source
+        \\    }
+        \\    return source.value
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(hasMessage(&res.diagnostics, "use of possibly moved value 'source'"));
+}
+
+test "typecheck: loop-carried moves are checked" {
+    var res = try runCheck(std.testing.allocator,
+        \\struct Box { value: i32 }
+        \\fn main() -> i32 {
+        \\    let source = Box{ .value = 42 }
+        \\    mut again = true
+        \\    while again {
+        \\        let destination = move source
+        \\        again = false
+        \\    }
+        \\    return source.value
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(hasMessage(&res.diagnostics, "possibly moved value 'source'"));
+}
+
+test "typecheck: generic instances enforce moves with concrete types" {
+    var res = try runCheck(std.testing.allocator,
+        \\struct Box { value: i32 }
+        \\fn bad[T](value: T) -> T {
+        \\    let moved = move value
+        \\    return value
+        \\}
+        \\fn main() -> i32 {
+        \\    let result = bad(Box{ .value = 42 })
+        \\    return result.value
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(hasMessage(&res.diagnostics, "use of moved value 'value'"));
 }

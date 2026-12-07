@@ -1,0 +1,24 @@
+struct Envelope {
+    value: i32,
+    reference: &mut i32,
+}
+
+fn main() -> i32 {
+    mut number = 0
+    let original = Envelope{ .value = 40, .reference = &mut number }
+    let envelope = move original
+
+    let reference = move envelope.reference
+    assert(envelope.value == 40)
+    reference.* = 41
+    envelope.reference = move reference
+    envelope.reference.* = 42
+    assert(number == 42)
+
+    let number_copy = move number
+    assert(number_copy + number == 84)
+    assert(envelope.value + number == 82)
+
+    print("moves ok")
+    return 0
+}

@@ -669,7 +669,21 @@ move <expr>     -- unary prefix
 ```
 
 Explicit move of a value into the target binding (linear/affine ownership):
-`let dst = move src`.
+`let dst = move src`. The result has the operand's type and lowering is identical to the
+operand itself.
+
+Moving a struct, enum, array, slice/String, fn value, or `&mut` reference makes the source
+local or parameter unavailable. Moving a struct field permits sibling-field access but not a
+read of the whole partially moved aggregate. A direct assignment restores the moved binding
+or field. Scalar values and shared `&` references retain copy behavior and remain usable.
+Use-after-move and conditionally moved reads are compile-time errors with a note at the
+original move (R64–R64d in `docs/semantics.md`).
+
+```
+let transferred = move original
+let field = move aggregate.field
+aggregate.field = move field
+```
 
 ### 4.17 Types
 

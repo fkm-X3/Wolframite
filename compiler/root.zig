@@ -10,6 +10,7 @@ pub const resolve = @import("semantic/resolve.zig");
 pub const module_graph = @import("semantic/module_graph.zig");
 pub const generics = @import("semantic/generics.zig");
 pub const definite_init = @import("semantic/definite_init.zig");
+pub const move_check = @import("semantic/move_check.zig");
 pub const typecheck = @import("semantic/typecheck.zig");
 pub const codegen = @import("codegen/lower.zig");
 pub const link_description = @import("link_description.zig");
@@ -30,6 +31,7 @@ test {
     _ = @import("semantic/module_graph.zig");
     _ = @import("semantic/generics.zig");
     _ = @import("semantic/definite_init.zig");
+    _ = @import("semantic/move_check.zig");
     _ = @import("semantic/typecheck.zig");
     _ = @import("codegen/lower.zig");
     _ = @import("link_description.zig");
