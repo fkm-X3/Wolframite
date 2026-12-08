@@ -1,25 +1,27 @@
-# Wolframite Runtime (`libs/std`)
+# Wolframite Runtime (`wfr_std`)
 
-The libc-free Wolframite runtime. This is what a compiled program links against:
-every entry point in `src/std.zig` is `export`ed with the platform's native C ABI,
-which is the shape the compiler's extern-call lowering expects. Prelude functions such
-as `print` lower to direct calls into this archive, and `ore` links it alongside the
-program's Tungsten-emitted relocatable object files.
+The libc-free Wolframite runtime, developed at
+[Iron-Based/wfr_std](https://github.com/Iron-Based/wfr_std) and consumed by the
+[Wolframite](https://github.com/fkm-X3/Wolframite) toolchain as a git submodule at
+`libs/std`. This is what a compiled program links against: every entry point in
+`src/std.zig` is `export`ed with the platform's native C ABI, which is the shape the
+compiler's extern-call lowering expects. Prelude functions such as `print` lower to
+direct calls into this archive, and `ore` links it alongside the program's
+Tungsten-emitted relocatable object files.
 
 There is no libc here. I/O and allocation go directly to the OS, while formatting and
-panic paths use fixed-size stack buffers. See `docs/runtime.md` at the repository root
-for the normative allocation, memory, I/O, and exit contract.
+panic paths use fixed-size stack buffers. See `docs/runtime.md` in the Wolframite
+repository for the normative allocation, memory, I/O, and exit contract.
 
 ## Building
 
-The root `build.zig` builds this as the static library `wfr_std` and installs it to
-`zig-out/lib` (`wfr_std.lib` on Windows, `libwfr_std.a` on ELF targets).
-`src/ore/link.zig` looks for that archive and passes it to Ferro.
+The Wolframite root `build.zig` builds this as the static library `wfr_std` and
+installs it to `zig-out/lib` (`wfr_std.lib` on Windows, `libwfr_std.a` on ELF
+targets). `src/ore/link.zig` looks for that archive and passes it to Ferro.
 
 The library also builds standalone:
 
 ```bash
-cd libs/std
 zig build          # wfr_std.lib
 zig build test     # runtime tests
 ```
@@ -100,8 +102,8 @@ unsupported and fail at comptime.
 
 ## Tests
 
-`zig build test-std` from the repository root, or `zig build test` in this directory,
-runs tests covering the String ABI, allocation/free, nested region reset and accounting,
+`zig build test-std` from the Wolframite repository root, or `zig build test` in this
+repository, runs tests covering the String ABI, allocation/free, nested region reset and accounting,
 memory operations, integer/hex/float formatting, short-write and error paths on rejected
 handles, and the platform handle layer.
 Cross-target archive builds compile the other platform's OS paths.

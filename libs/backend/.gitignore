@@ -6,3 +6,5 @@ zig-out/
 # Ignore stuff tungsten generated
 *.asm
 *.obj
+*.ir
+*.exe
