@@ -1,0 +1,6 @@
+[submodule "libs/backend"]
+	path = libs/backend
+	url = https://github.com/Iron-Based/Tungsten.git
+[submodule "libs/std"]
+	path = libs/std
+	url = https://github.com/Iron-Based/wfr_std.git
