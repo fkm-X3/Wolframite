@@ -1,6 +1,6 @@
 # Wolframite
 
-[![CI](https://github.com/fkm-X3/Wolframite/actions/workflows/ci.yml/badge.svg)](https://github.com/fkm-X3/Wolframite/actions/workflows/ci.yml)
+[![CI](https://github.com/Iron-Based/Wolframite/actions/workflows/ci.yml/badge.svg)](https://github.com/Iron-Based/Wolframite/actions/workflows/ci.yml)
 
 Wolframite is a **functional-imperative** systems language built around pure-data `struct`s, free functions, `enum` sum types with `match`, and first-class closures or function values that monomorphize into stack-allocated capture records or direct calls. Rather than centering on classes, `impl` blocks, or `self`, it pairs functional composition and expression-driven control flow with explicit imperative state and low-level layout control.
 

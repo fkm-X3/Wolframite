@@ -11,7 +11,7 @@ if [ "$ARCH" != "x86_64" ] && [ "$ARCH" != "amd64" ]; then
     exit 1
 fi
 
-URL="https://github.com/fkm-X3/Wolframite/releases/download/dev/ore-linux-x86_64.tar.gz"
+URL="https://github.com/Iron-Based/Wolframite/releases/download/dev/ore-linux-x86_64.tar.gz"
 
 # Determine default install target directory (toolchain convention: ~/.local/share for user, /usr/local for root)
 if [ -z "${INSTALL_DIR:-}" ]; then

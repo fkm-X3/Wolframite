@@ -13,7 +13,7 @@ if (!(Test-Path -Path $installDir)) {
     New-Item -ItemType Directory -Path $installDir -Force | Out-Null
 }
 
-$url = "https://github.com/fkm-X3/Wolframite/releases/download/dev/ore-windows-x86_64.zip"
+$url = "https://github.com/Iron-Based/Wolframite/releases/download/dev/ore-windows-x86_64.zip"
 $tempZip = Join-Path $env:TEMP "ore-windows-x86_64.zip"
 
 Write-Host "Downloading latest dev build archive of Wolframite..." -ForegroundColor Cyan
