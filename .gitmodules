@@ -4,3 +4,6 @@
 [submodule "libs/std"]
 	path = libs/std
 	url = https://github.com/Iron-Based/wfr_std.git
+[submodule "spec"]
+	path = spec
+	url = https://github.com/Iron-Based/Wolframite-spec.git
