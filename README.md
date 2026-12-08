@@ -32,6 +32,12 @@ Check versions/0.1.0.md
 
 Requires Zig **0.17.1** to compiling from source. Building, running, and testing don't need it.
 
+The Tungsten backend (`libs/backend`) and the wfr_std runtime (`libs/std`) are git
+submodules of [Iron-Based/Tungsten](https://github.com/Iron-Based/Tungsten) and
+[Iron-Based/wfr_std](https://github.com/Iron-Based/wfr_std). Clone with
+`git clone --recursive`, or initialize them after a plain clone with
+`git submodule update --init`.
+
 ```sh
 zig build                    # build everything into zig-out/ (default step)
 zig build run                # build and run the app
