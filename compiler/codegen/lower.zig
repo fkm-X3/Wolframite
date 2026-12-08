@@ -2977,12 +2977,60 @@ pub const Lowerer = struct {
         const fv_ty = try self.fnValueTypeForDecl(sym.decl_node);
         const fn_addr = try self.ctx.buildFuncAddr(self.i64_ty, fidx);
         const null_env = try self.ctx.buildIntConst(self.i64_ty, 0);
+        if (self.checker.isRegionEscapingFnValue(node_idx)) return self.buildOuterFnValue(fv_ty, fn_addr, null_env);
         return self.ctx.buildFnValue(fv_ty, fn_addr, null_env);
+    }
+
+    /// Allocate in the region enclosing every region active at this literal
+    /// site. If the caller has an active region, the allocation belongs to that
+    /// caller-owned arena; otherwise it uses the ordinary non-region allocator.
+    fn buildOuterAllocation(self: *Lowerer, ty: api.TypeIdx, size: u64) !api.Value {
+        const size_value = try self.ctx.buildIntConst(self.u64_ty, @intCast(size));
+        const levels = try self.ctx.buildIntConst(self.u64_ty, @intCast(self.active_regions.items.len));
+        return self.ctx.buildExternCall("wfr_std_region_alloc_outer", ty, &.{ size_value, levels });
+    }
+
+    fn buildOuterEnvRecord(self: *Lowerer, fields: []const api.EnvField, captures: NodeList) !api.Value {
+        if (fields.len == 0) return .none;
+        std.debug.assert(fields.len == captures.indices.len);
+
+        var size: u64 = 0;
+        for (captures.indices) |decl_idx| size += self.envFieldSize(try self.captureType(decl_idx));
+        const env = try self.buildOuterAllocation(self.ptr_ty, size);
+
+        var offset: u64 = 0;
+        for (fields, captures.indices) |field, decl_idx| {
+            const cap_ty = try self.captureType(decl_idx);
+            const slot = if (offset == 0)
+                env
+            else
+                try self.ctx.buildPtrAdd(self.ptr_ty, env, try self.ctx.buildIntConst(self.i64_ty, @intCast(offset)));
+            if (self.type_pool.get(cap_ty) == .function) {
+                const word0 = try self.ctx.buildLoad(self.i64_ty, field.value);
+                _ = try self.ctx.buildStore(self.i64_ty, slot, word0);
+                const src1 = try self.ctx.buildPtrAdd(self.ptr_ty, field.value, try self.ctx.buildIntConst(self.i64_ty, 8));
+                const word1 = try self.ctx.buildLoad(self.i64_ty, src1);
+                const dst1 = try self.ctx.buildPtrAdd(self.ptr_ty, env, try self.ctx.buildIntConst(self.i64_ty, @intCast(offset + 8)));
+                _ = try self.ctx.buildStore(self.i64_ty, dst1, word1);
+            } else {
+                _ = try self.ctx.buildStore(field.type_idx, slot, field.value);
+            }
+            offset += self.envFieldSize(cap_ty);
+        }
+        return env;
+    }
+
+    fn buildOuterFnValue(self: *Lowerer, fv_ty: api.TypeIdx, fn_addr: api.Value, env_ptr: api.Value) !api.Value {
+        const record = try self.buildOuterAllocation(fv_ty, api.fn_value_size);
+        _ = try self.ctx.buildStore(self.i64_ty, record, fn_addr);
+        const env_slot = try self.ctx.buildPtrAdd(self.ptr_ty, record, try self.ctx.buildIntConst(self.i64_ty, 8));
+        _ = try self.ctx.buildStore(self.i64_ty, env_slot, env_ptr);
+        return record;
     }
 
     /// Lower a closure literal: lift its body into a module-level IR function
     /// with the uniform env-first ABI (visible params at slots 1..n, env at
-    /// slot 0), copy the captured set by value into a stack env record at the
+    /// slot 0), copy the captured set by value into an env record at the
     /// literal's site, and pair the lifted callee's address with the record
     /// (docs/semantics.md §5.2, §6.2). An empty capture set produces no record
     /// and pairs with a null env (R8b).
@@ -3015,10 +3063,15 @@ pub const Lowerer = struct {
                 .value = try self.captureValue(decl_idx),
             });
         }
-        const env = try self.ctx.buildEnvRecord(fields.items);
+        const escaping = self.checker.isRegionEscapingFnValue(node_idx);
+        const env = if (escaping)
+            try self.buildOuterEnvRecord(fields.items, cl.env)
+        else
+            try self.ctx.buildEnvRecord(fields.items);
         const env_ptr = if (env == .none) try self.ctx.buildIntConst(self.i64_ty, 0) else env;
 
         const fn_addr = try self.ctx.buildFuncAddr(self.i64_ty, fidx);
+        if (escaping) return self.buildOuterFnValue(fv_ty, fn_addr, env_ptr);
         return self.ctx.buildFnValue(fv_ty, fn_addr, env_ptr);
     }
 
@@ -6236,6 +6289,73 @@ test "lower: loop exit resets only regions it unwinds" {
     try std.testing.expect(inner_new < inner_reset);
     try std.testing.expect(inner_reset < outer_reset);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "extern_call wfr_std_region_reset("));
+}
+
+test "lower: escaping closure records allocate outside the region before its reset" {
+    var res = try checkLower(std.testing.allocator,
+        \\fn make_adder(base: i32) -> fn(i32) -> i32 {
+        \\    region work {
+        \\        let captured = base
+        \\        return |x| x + captured
+        \\    }
+        \\    return |x| x
+        \\}
+        \\fn main() -> i32 {
+        \\    region caller {
+        \\        let add = make_adder(40)
+        \\        assert(add(2) == 42)
+        \\    }
+        \\    return 0
+        \\}
+    );
+    defer res.deinit();
+
+    var buf: [24576]u8 = undefined;
+    const text = res.text(&buf);
+    const region_new = std.mem.indexOf(u8, text, "extern_call wfr_std_region_new()").?;
+    const env_alloc = std.mem.indexOfPos(u8, text, region_new, "extern_call wfr_std_region_alloc_outer(").?;
+    const record_alloc = std.mem.indexOfPos(u8, text, env_alloc + 1, "extern_call wfr_std_region_alloc_outer(").?;
+    const reset = std.mem.indexOfPos(u8, text, record_alloc, "extern_call wfr_std_region_reset(").?;
+    try std.testing.expect(region_new < env_alloc);
+    try std.testing.expect(env_alloc < record_alloc);
+    try std.testing.expect(record_alloc < reset);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "extern_call wfr_std_region_alloc_outer("));
+}
+
+test "lower: propagation runs defers then resets nested regions innermost first" {
+    var res = try checkLower(std.testing.allocator,
+        \\enum Result[T, E] {
+        \\    Ok(T),
+        \\    Err(E),
+        \\}
+        \\fn fail() -> Result[i32, i32] { return Err(9) }
+        \\fn propagate() -> Result[i32, i32] {
+        \\    region outer {
+        \\        region inner {
+        \\            defer assert(true)
+        \\            let value = fail()?
+        \\            return Ok(value)
+        \\        }
+        \\    }
+        \\    return Ok(0)
+        \\}
+        \\fn main() -> i32 { return 0 }
+    );
+    defer res.deinit();
+
+    var buf: [32768]u8 = undefined;
+    const text = res.text(&buf);
+    const outer_new = std.mem.indexOf(u8, text, "extern_call wfr_std_region_new()").?;
+    const inner_new = std.mem.indexOfPos(u8, text, outer_new + 1, "extern_call wfr_std_region_new()").?;
+    const deferred = std.mem.indexOfPos(u8, text, inner_new, "extern_call wfr_std_assert(").?;
+    const inner_reset = std.mem.indexOfPos(u8, text, deferred, "extern_call wfr_std_region_reset(").?;
+    const outer_reset = std.mem.indexOfPos(u8, text, inner_reset + 1, "extern_call wfr_std_region_reset(").?;
+    const returned = std.mem.indexOfPos(u8, text, outer_reset, "ret ").?;
+    try std.testing.expect(outer_new < inner_new);
+    try std.testing.expect(inner_new < deferred);
+    try std.testing.expect(deferred < inner_reset);
+    try std.testing.expect(inner_reset < outer_reset);
+    try std.testing.expect(outer_reset < returned);
 }
 
 test "lower: custom region allocator annotations are rejected" {

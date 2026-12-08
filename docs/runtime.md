@@ -44,7 +44,8 @@ extern fn wfr_std_free(address: usize)
 - Windows uses `GetProcessHeap` + `HeapAlloc`; Linux uses a private anonymous `mmap` with
   a two-word mapping header. Neither path calls libc.
 - `wfr_std_free(0)` does nothing. Every other non-region argument must be the unchanged
-  result of a successful `wfr_std_alloc`, and each allocation may be freed at most once.
+  result of a successful `wfr_std_alloc` or non-region outer-region allocation, and each
+  allocation may be freed at most once.
   Windows uses `HeapFree`; Linux recovers the mapping length and calls `munmap`.
 - Allocation contents remain valid until `free`, their owning region's reset, or process
   exit. Passing any other address, using storage after its release, and double-freeing
@@ -66,6 +67,7 @@ deliberate low-level review surface.
 ```wfr
 extern fn wfr_std_region_new() -> usize
 extern fn wfr_std_region_reset(region: usize)
+extern fn wfr_std_region_alloc_outer(size: usize, levels: usize) -> usize
 extern fn wfr_std_allocation_count() -> usize
 ```
 
@@ -81,12 +83,20 @@ extern fn wfr_std_allocation_count() -> usize
   The handle must name the innermost active region; any other handle terminates with a
   runtime panic rather than corrupting the arena stack. Region storage must not be used
   after reset.
+- `wfr_std_region_alloc_outer` skips `levels` innermost arenas and allocates in the nearest
+  enclosing arena instead. If no arena remains, it uses the ordinary non-region OS allocator.
+  Its alignment, zero-size, failure, accounting, and `free` behavior match `wfr_std_alloc`.
+  The compiler uses it to construct escaping closure env/fn-value records directly in storage
+  that outlives every region active at the literal site. Skipping more levels than are active
+  terminates through the runtime panic path because it indicates invalid compiler cleanup
+  bookkeeping. An outer allocation owned by an enclosing arena is still released only by that
+  arena's reset; an individual `free` while it is region-owned is a no-op.
 - `wfr_std_allocation_count` returns the number of live, nonzero allocations returned by
-  `wfr_std_alloc`. Region handles and chunk metadata are excluded. Each region allocation
-  increments the count, an ordinary `free` decrements it, and resetting a region subtracts
-  exactly that region's outstanding allocations. Thus the count after a balanced region is
-  the same as immediately before its creation, apart from independent allocations made by
-  the program.
+  `wfr_std_alloc` and `wfr_std_region_alloc_outer`. Region handles and chunk metadata are
+  excluded. Each region allocation increments the count, an ordinary `free` decrements it,
+  and resetting a region subtracts exactly that region's outstanding allocations. Thus the
+  count after a balanced region is the same as immediately before its creation, apart from
+  independent allocations and allocations explicitly placed in an enclosing lifetime.
 - The compiler emits the create/reset calls for `region` blocks. These low-level hooks and
   the counter may also be declared explicitly for diagnostics and conformance tests; none
   is added to the safe prelude.

@@ -1095,10 +1095,10 @@ runtime-only fn writing `x` + newline to stdout:
   them. A non-import declaration that collides with an import binding is likewise an error.
 - **R63 (region-scoped arenas).** `region name { body }` is a void expression. Lowering calls
   `wfr_std_region_new` before `body` and associates the resulting opaque handle with the
-  source scope. Every nonzero runtime allocation during the body's dynamic extent uses the
-  innermost active arena, including allocations made by callees and runtime helpers. This
-  covers string concatenation, `itoa`/`utoa`, closure environment records, fn-value records,
-  and explicit `wfr_std_alloc` calls; the backend's `malloc` opcode reaches the same runtime
+  source scope. Except for R65b's explicit outer placement, every nonzero runtime allocation
+  during the body's dynamic extent uses the innermost active arena, including allocations made
+  by callees and runtime helpers. This covers string concatenation, `itoa`/`utoa`, closure
+  environment records, fn-value records, and explicit `wfr_std_alloc` calls; the backend's `malloc` opcode reaches the same runtime
   allocator. Arena allocations are at least 16-byte aligned and are released together rather
   than individually. The region name is not a value binding. The optional custom allocator
   annotation is reserved and rejected; only the default runtime arena is currently valid.
@@ -1109,19 +1109,21 @@ runtime-only fn writing `x` + newline to stdout:
   A function return, error propagation, `break`, or `continue` resets every region it unwinds,
   innermost first, after the corresponding defers. Copying a large return value into its
   caller-owned return slot completes before arena reset. Region-owned storage is invalid
-  after reset; `wfr_std_free` on an allocation owned by an active region is a no-op.
+  after reset; `wfr_std_free` on an allocation owned by an active region is a no-op. R65
+  defines when a value may cross that cleanup boundary.
 - **R63b (region allocation accounting).** `wfr_std_allocation_count() -> usize` reports live
-  nonzero results of `wfr_std_alloc`, excluding region handles and arena chunk metadata. A
-  region allocation increments the count and its region's outstanding-allocation total;
-  reset subtracts exactly that total and releases all its chunks. Consequently, with no
+  nonzero results of `wfr_std_alloc` and `wfr_std_region_alloc_outer`, excluding region handles
+  and arena chunk metadata. A region allocation increments the count and its region's
+  outstanding-allocation total; reset subtracts exactly that total and releases all its chunks. Consequently, with no
   independent concurrent allocation, the count immediately after a region equals the count
   immediately before it. Zero-sized and failed allocations do not change the count.
-- **R63c (region runtime boundary).** `wfr_std_region_new`, `wfr_std_region_reset`, and
-  `wfr_std_allocation_count` use the native C ABI and are resolved from the `wfr_std` archive
-  like R59's core symbols. Region creation failure and an invalid reset are fatal runtime
-  errors because neither source-level regions nor arena reset has a fallible result. The
-  hooks are not prelude functions; explicit extern declarations are a low-level diagnostics
-  and conformance surface.
+- **R63c (region runtime boundary).** `wfr_std_region_new`, `wfr_std_region_reset`,
+  `wfr_std_region_alloc_outer`, and `wfr_std_allocation_count` use the native C ABI and are
+  resolved from the `wfr_std` archive like R59's core symbols. Region creation failure, an
+  invalid reset, and an invalid outer-allocation level are fatal runtime errors because
+  neither source-level regions nor arena reset has a fallible result. The hooks are not
+  prelude functions; explicit extern declarations are a low-level diagnostics and
+  conformance surface.
 - **R64 (explicit moves).** `move operand` has exactly the operand's type and runtime value.
   When the operand denotes a local or parameter place of affine type, that place becomes
   unavailable after the move. Moving an rvalue is legal and has no source place to invalidate.
@@ -1155,6 +1157,41 @@ runtime-only fn writing `x` + newline to stdout:
   or ABI argument. Existing destination copies and aggregate calling conventions remain in
   force, so identical programs with and without a semantically redundant explicit move emit
   identical IR.
+- **R65 (region-storage origins).** A value produced by string concatenation, a runtime
+  allocation, or closure/fn-record construction while a region is active carries that
+  region's lexical storage origin. Aggregate fields, array elements, slices, bindings,
+  branch results, and closure capture sets propagate the origin using R44's conservative
+  deepest-origin rule. A call made in a region conservatively gives an aggregate or fn result
+  a region origin unless an argument already supplies a deeper known origin, because the
+  callee participates in the caller's dynamic allocation scope. Plain reference returns may
+  instead remain caller-owned. Enum variant construction adds no allocation origin of its
+  own, but propagates every payload origin.
+- **R65a (region cleanup interaction matrix).** On ordinary region exit, deferred expressions
+  run last-in-first-out while all region values remain valid, then the arena resets. On a
+  return, all unwound defers run before any region reset, and every caller-owned result copy
+  required by R55 completes before arena reset. The error branch of `?` follows the same
+  defer-then-reset order. `break` and `continue` reset only the regions they unwind. Nested
+  regions always reset innermost first, restoring the parent allocation scope between resets. An
+  outer-region value is valid in an inner region; an inner-region value cannot be used after
+  the inner reset.
+- **R65b (escaping closure records).** Returning a closure literal or fn reference from inside
+  a region, or assigning one into a longer-lived local/aggregate, selects outer placement for
+  every literal that can produce the value, including through local bindings and value-
+  producing branches. At the literal site, captured values are copied directly into storage
+  outside every currently active region rather than copying a dangling record during cleanup.
+  The runtime allocates this storage in the nearest enclosing region after skipping those
+  active levels, which may be a caller-owned arena, or in non-region storage when no such
+  arena exists. Assignment to a global or unknown-lifetime pointee remains an error. Every
+  capture must independently be safe for that destination: a captured local address, region-
+  owned String/slice/aggregate, or non-escaping region closure rejects the escape. Ordinary
+  non-escaping closures retain R63's active-region allocation behavior.
+- **R65c (region escape diagnostics).** A region-derived value is rejected when returned,
+  assigned into shallower storage, or carried in an error payload through `?`, unless R65b
+  explicitly gives a closure/fn record outer placement. Assignment into a global or unknown-
+  lifetime pointee is always rejected. A region-derived success payload remains tracked after
+  `?` and is checked at its eventual escape. These are R44 storage-escape checks, not borrow-
+  checker extensions; `unsafe` does not disable them. Diagnostics name the region whose
+  storage could be invalidated.
 
 ## 11. Conformance checklist
 
@@ -1200,14 +1237,14 @@ Each `docs/syntax.md` surface construct and its binding rule:
 | aggregate argument register classes and caller-owned large copies | R56–R56c |
 | aggregate return ABI and caller-owned results | R55–R55b |
 | enum sum types | R2 |
-| region / implicit memory model | M1–M6, R10, R12, R63–R63c |
+| region / implicit memory model, cleanup, and region-escape checks | M1–M6, R10, R12, R63–R63c, R65–R65c |
 | explicit moves, copy types, field transfers, and use-after-move checks | R64–R64d |
 | no `impl`/`interface`/`Self`/vtable | R6, R17, R18, R38 |
 
 A semantic pass or lowering change is complete when:
 1. every rule in the sections that layer owns is implemented and mirrored by a test
-   (compiler tests for R4–R29, R40–R53, and R64–R64d; backend tests for R3/R16/R42/R58b; lowerer tests for R13–R18,
-   R28, R31, R40–R58); and
+   (compiler tests for R4–R29, R40–R53, and R64–R65c; backend tests for R3/R16/R42/R58b; lowerer tests for R13–R18,
+   R28, R31, R40–R58, and R65a–R65c); and
 2. `examples/closures.wfr`, `composition.wfr`, `result_errors.wfr`, `pipeline.wfr`,
    and the generic examples all type-check and lower to IR with **zero**
    vtable/`fn_array`/hidden-`this` artifacts.

@@ -65,10 +65,17 @@ const ComptimeBinding = struct {
     ty: TypeIdx,
 };
 
-/// Local storage whose address is carried by a reference or an aggregate.
-/// `depth` is the lexical block depth of that storage, not of the use site.
+/// Local or region storage whose address is carried by a reference or an
+/// aggregate. `depth` is the lexical block depth of that storage, not of the
+/// use site. Region origins use the region expression as their storage node.
 const BorrowOrigin = struct {
     storage: NodeIdx,
+    depth: u32,
+    kind: enum { local, region } = .local,
+};
+
+const RegionScope = struct {
+    node: NodeIdx,
     depth: u32,
 };
 
@@ -183,6 +190,10 @@ pub const SharedState = struct {
     instance_by_callee: std.AutoHashMapUnmanaged(NodeIdx, *GenericInstance) = .empty,
     comptime_values: std.AutoHashMapUnmanaged(NodeIdx, ComptimeBinding) = .empty,
     comptime_branches: std.AutoHashMapUnmanaged(NodeIdx, bool) = .empty,
+    /// Closure/fn-reference literals whose records must be allocated outside
+    /// every region they escape. Shared so generic and foreign checkers publish
+    /// the placement decision to the lowerer.
+    region_escaping_fn_values: std.AutoHashMapUnmanaged(NodeIdx, void) = .empty,
 
     pub fn init(allocator: Allocator) SharedState {
         return .{ .allocator = allocator };
@@ -202,6 +213,7 @@ pub const SharedState = struct {
         self.instance_by_callee.deinit(self.allocator);
         self.comptime_values.deinit(self.allocator);
         self.comptime_branches.deinit(self.allocator);
+        self.region_escaping_fn_values.deinit(self.allocator);
         var info_it = self.generic_info.iterator();
         while (info_it.next()) |entry| {
             const info = entry.value_ptr.*;
@@ -267,6 +279,9 @@ pub const TypeChecker = struct {
     binding_origins: std.AutoHashMapUnmanaged(NodeIdx, BorrowOrigin) = .empty,
     /// Origins computed while an expression's lexical scope was still active.
     expression_origins: std.AutoHashMapUnmanaged(NodeIdx, BorrowOrigin) = .empty,
+    /// Lexically enclosing regions, innermost last. A closure body starts with
+    /// an empty stack because its dynamic allocation scope is its call site.
+    active_regions: std.ArrayListUnmanaged(RegionScope) = .empty,
     /// Local bindings whose values are derived from pointer arithmetic. Entries
     /// are flow-insensitive so reassignment cannot launder a computed pointer.
     computed_pointer_bindings: std.AutoHashMapUnmanaged(NodeIdx, void) = .empty,
@@ -496,6 +511,7 @@ pub const TypeChecker = struct {
         self.storage_depths.deinit(self.allocator);
         self.binding_origins.deinit(self.allocator);
         self.expression_origins.deinit(self.allocator);
+        self.active_regions.deinit(self.allocator);
         self.computed_pointer_bindings.deinit(self.allocator);
         self.active_borrows.deinit(self.allocator);
         self.borrow_conflicts.deinit(self.allocator);
@@ -572,6 +588,10 @@ pub const TypeChecker = struct {
     }
     pub fn nodeType(self: *const TypeChecker, node: NodeIdx) TypeIdx {
         return self.getNodeType(node);
+    }
+
+    pub fn isRegionEscapingFnValue(self: *const TypeChecker, node: NodeIdx) bool {
+        return self.state.region_escaping_fn_values.contains(node);
     }
 
     /// The type of a `void`-returning expression, for callers that need to
@@ -2543,6 +2563,11 @@ pub const TypeChecker = struct {
                     _ = self.inferExprType(alloc_ty);
                     self.errorAt(expr_idx, "custom region allocators are not supported; omit the allocator annotation", .{});
                 }
+                self.active_regions.append(self.allocator, .{
+                    .node = expr_idx,
+                    .depth = self.scopes.depth(self.scopes.currentScope()) + 1,
+                }) catch @panic("OOM");
+                defer self.active_regions.items.len -= 1;
                 tryStd(self.checkStmt(r.body));
                 return self.void_ty;
             },
@@ -3250,6 +3275,82 @@ pub const TypeChecker = struct {
         return .{ .storage = storage, .depth = depth };
     }
 
+    fn currentRegionOrigin(self: *TypeChecker) ?BorrowOrigin {
+        if (self.active_regions.items.len == 0) return null;
+        const region = self.active_regions.items[self.active_regions.items.len - 1];
+        return .{ .storage = region.node, .depth = region.depth, .kind = .region };
+    }
+
+    fn deepestOrigin(a: ?BorrowOrigin, b: ?BorrowOrigin) ?BorrowOrigin {
+        const left = a orelse return b;
+        const right = b orelse return a;
+        return if (right.depth > left.depth) right else left;
+    }
+
+    fn regionName(self: *const TypeChecker, origin: BorrowOrigin) []const u8 {
+        return self.nameSlice(self.arena.get(origin.storage).region_expr.name);
+    }
+
+    /// Mark every closure/fn-reference literal that can produce this escaping
+    /// fn value. Their captures are copied directly into storage outside all
+    /// regions active at the literal site. A captured local address or other
+    /// region-owned value still makes the escape invalid.
+    fn markRegionEscapingFnValue(self: *TypeChecker, expr_idx: NodeIdx) bool {
+        const sem = self.type_pool.get(self.getNodeType(expr_idx));
+        if (sem != .function and sem != .applied_fn) return false;
+
+        const node = self.arena.get(expr_idx);
+        switch (node.*) {
+            .closure => |cl| {
+                for (cl.env.indices) |capture| {
+                    const origin = self.binding_origins.get(capture) orelse continue;
+                    if (origin.kind == .local) return false;
+                    const capture_node = self.arena.get(capture);
+                    if (capture_node.* != .let_stmt) return false;
+                    const init_expr = capture_node.let_stmt.init_expr orelse return false;
+                    if (!self.markRegionEscapingFnValue(init_expr)) return false;
+                }
+                self.state.region_escaping_fn_values.put(self.allocator, expr_idx, {}) catch @panic("OOM");
+                return true;
+            },
+            .fn_ref => {
+                self.state.region_escaping_fn_values.put(self.allocator, expr_idx, {}) catch @panic("OOM");
+                return true;
+            },
+            .identifier => |id| {
+                const sym = self.scopes.lookup(self.nameSlice(id), self.scopes.currentScope()) orelse return false;
+                if (sym.kind != .local) return false;
+                const decl = self.arena.get(sym.decl_node);
+                if (decl.* != .let_stmt) return false;
+                const init_expr = decl.let_stmt.init_expr orelse return false;
+                return self.markRegionEscapingFnValue(init_expr);
+            },
+            .paren_expr, .move_expr => |inner| return self.markRegionEscapingFnValue(inner),
+            .if_expr => |i| {
+                const then_ok = self.markRegionEscapingFnValue(i.then_body);
+                const else_ok = if (i.else_body) |else_body|
+                    self.markRegionEscapingFnValue(else_body)
+                else
+                    false;
+                return then_ok and else_ok;
+            },
+            .match_expr => |m| {
+                var all_ok = true;
+                for (m.arms.indices) |arm_idx| {
+                    if (!self.markRegionEscapingFnValue(self.arena.get(arm_idx).match_arm.body)) all_ok = false;
+                }
+                return all_ok;
+            },
+            .block => |b| {
+                if (b.stmts.indices.len == 0) return false;
+                const last = self.arena.get(b.stmts.indices[b.stmts.indices.len - 1]);
+                if (last.* != .expr_stmt) return false;
+                return self.markRegionEscapingFnValue(last.expr_stmt.expr);
+            },
+            else => return false,
+        }
+    }
+
     fn rememberBindingOrigin(self: *TypeChecker, binding: NodeIdx, origin: BorrowOrigin) void {
         if (self.binding_origins.getPtr(binding)) |current| {
             if (origin.depth > current.depth) current.* = origin;
@@ -3327,23 +3428,63 @@ pub const TypeChecker = struct {
 
     fn checkEscapeReturn(self: *TypeChecker, value: NodeIdx) void {
         const origin = self.localOrigin(value) orelse return;
+        if (origin.kind == .region) {
+            // A closure with only lifetime-safe captures can be constructed in
+            // storage outside every active region. All other region-derived
+            // values would dangle as soon as the return path resets the arena.
+            if (self.markRegionEscapingFnValue(value)) return;
+            self.errorAt(value, "value referencing region '{s}' cannot outlive the region through return", .{
+                self.regionName(origin),
+            });
+            return;
+        }
         self.errorAt(value, "reference to local '{s}' escapes its block through return", .{
             self.storageName(origin.storage),
         });
     }
 
+    fn checkEscapePropagation(self: *TypeChecker, site: NodeIdx, operand: NodeIdx, error_payload_ty: TypeIdx) void {
+        if (!self.typeCanCarryReference(error_payload_ty)) return;
+        const origin = self.localOrigin(operand) orelse return;
+        if (origin.kind == .region) {
+            self.errorAt(site, "value referencing region '{s}' cannot outlive the region through error propagation", .{
+                self.regionName(origin),
+            });
+        } else {
+            self.errorAt(site, "reference to local '{s}' escapes its block through error propagation", .{
+                self.storageName(origin.storage),
+            });
+        }
+    }
+
     fn checkEscapeAssignment(self: *TypeChecker, target: NodeIdx, value: NodeIdx) void {
         const origin = self.localOrigin(value) orelse return;
         const destination = self.addressOrigin(target) orelse {
-            self.errorAt(value, "reference to local '{s}' escapes its block through assignment to longer-lived storage", .{
-                self.storageName(origin.storage),
-            });
+            if (origin.kind == .region) {
+                self.errorAt(value, "value referencing region '{s}' escapes its region through assignment to longer-lived storage", .{
+                    self.regionName(origin),
+                });
+            } else {
+                self.errorAt(value, "reference to local '{s}' escapes its block through assignment to longer-lived storage", .{
+                    self.storageName(origin.storage),
+                });
+            }
             return;
         };
         if (origin.depth > destination.depth) {
-            self.errorAt(value, "reference to local '{s}' escapes its block through assignment to longer-lived storage", .{
-                self.storageName(origin.storage),
-            });
+            if (origin.kind == .region) {
+                // A lifetime-safe closure can instead construct both of its
+                // records outside every active region. The destination then
+                // carries no region origin of its own.
+                if (self.markRegionEscapingFnValue(value)) return;
+                self.errorAt(value, "value referencing region '{s}' escapes its region through assignment to longer-lived storage", .{
+                    self.regionName(origin),
+                });
+            } else {
+                self.errorAt(value, "reference to local '{s}' escapes its block through assignment to longer-lived storage", .{
+                    self.storageName(origin.storage),
+                });
+            }
             return;
         }
         self.rememberBindingOrigin(destination.storage, origin);
@@ -3418,41 +3559,77 @@ pub const TypeChecker = struct {
                 break :blk self.binding_origins.get(base.storage);
             },
             .paren_expr, .move_expr, .comptime_expr, .try_propagate, .unsafe_block => |inner| self.localOrigin(inner),
-            .binary_op => |b| self.localOrigin(b.right) orelse self.localOrigin(b.left),
-            .call => |c| blk: {
-                for (c.args.indices) |arg| {
-                    if (self.localOrigin(arg)) |origin| break :blk origin;
+            .binary_op => |b| blk: {
+                // Concatenation allocates a fresh descriptor and byte range in
+                // the currently active arena, even when both inputs are static.
+                if (b.op == .add and self.isStringType(self.getNodeType(expr_idx))) {
+                    break :blk self.currentRegionOrigin();
                 }
+                break :blk deepestOrigin(self.localOrigin(b.right), self.localOrigin(b.left));
+            },
+            .call => |c| blk: {
+                var argument_origin: ?BorrowOrigin = null;
+                for (c.args.indices) |arg| {
+                    argument_origin = deepestOrigin(argument_origin, self.localOrigin(arg));
+                }
+                // Variant construction itself uses ordinary value storage. Any
+                // region origin in a payload was already propagated above.
+                const callee = self.arena.get(c.func);
+                if (callee.* == .identifier and
+                    ast.findEnumVariant(self.arena, self.source, self.module_node, self.nameSlice(callee.identifier)) != null)
+                {
+                    break :blk argument_origin;
+                }
+                // A plain reference result may simply be caller-owned storage.
+                // Aggregate/fn results are conservative: any callee can allocate
+                // into its caller's dynamically active region.
+                if (self.type_pool.get(self.getNodeType(expr_idx)) == .pointer) break :blk argument_origin;
+                break :blk deepestOrigin(argument_origin, self.currentRegionOrigin());
+            },
+            .cast_expr => |c| blk: {
+                if (self.localOrigin(c.operand)) |origin| break :blk origin;
+                const kind = self.castKind(self.getNodeType(c.operand), self.getNodeType(expr_idx));
+                if (kind == .int_to_ptr) break :blk self.currentRegionOrigin();
                 break :blk null;
             },
+            .fn_ref => self.currentRegionOrigin(),
             .struct_init => |si| blk: {
+                var field_origin: ?BorrowOrigin = null;
                 for (si.fields.indices) |field_idx| {
                     const value = self.arena.get(field_idx).struct_init_field.value;
-                    if (self.localOrigin(value)) |origin| break :blk origin;
+                    field_origin = deepestOrigin(field_origin, self.localOrigin(value));
                 }
-                break :blk null;
+                break :blk field_origin;
             },
             .array_literal => |elements| blk: {
+                var element_origin: ?BorrowOrigin = null;
                 for (elements.indices) |element| {
-                    if (self.localOrigin(element)) |origin| break :blk origin;
+                    element_origin = deepestOrigin(element_origin, self.localOrigin(element));
                 }
-                break :blk null;
+                break :blk element_origin;
             },
-            .if_expr => |i| self.localOrigin(i.then_body) orelse
-                (if (i.else_body) |else_body| self.localOrigin(else_body) else null),
+            .if_expr => |i| deepestOrigin(
+                self.localOrigin(i.then_body),
+                if (i.else_body) |else_body| self.localOrigin(else_body) else null,
+            ),
             .match_expr => |m| blk: {
+                var arm_origin: ?BorrowOrigin = null;
                 for (m.arms.indices) |arm_idx| {
                     const body = self.arena.get(arm_idx).match_arm.body;
-                    if (self.localOrigin(body)) |origin| break :blk origin;
+                    arm_origin = deepestOrigin(arm_origin, self.localOrigin(body));
                 }
-                break :blk null;
+                break :blk arm_origin;
             },
-            .pipeline => |p| self.localOrigin(p.rhs) orelse self.localOrigin(p.lhs),
+            .pipeline => |p| deepestOrigin(self.localOrigin(p.rhs), self.localOrigin(p.lhs)),
             .closure => |cl| blk: {
+                var capture_origin: ?BorrowOrigin = null;
                 for (cl.env.indices) |capture| {
-                    if (self.binding_origins.get(capture)) |origin| break :blk origin;
+                    capture_origin = deepestOrigin(capture_origin, self.binding_origins.get(capture));
                 }
-                break :blk null;
+                // Both the fn-value record and a nonempty env record allocate
+                // in the active region unless this literal is later proven to
+                // need the escaping placement.
+                break :blk deepestOrigin(capture_origin, self.currentRegionOrigin());
             },
             .block => |b| blk: {
                 if (b.stmts.indices.len == 0) break :blk null;
@@ -3755,9 +3932,11 @@ pub const TypeChecker = struct {
         const prev_ret = self.fn_ret_type;
         const prev_in_fn = self.in_function;
         const prev_loop_label_base = self.loop_label_base;
+        const enclosing_region_count = self.active_regions.items.len;
         self.fn_ret_type = ret_ty;
         self.in_function = true;
         self.loop_label_base = self.loop_labels.items.len;
+        self.active_regions.items.len = 0;
 
         _ = self.pushBorrowScope(self.scopes.currentScope()) catch @panic("OOM");
         for (cl.params.indices, 0..) |param_idx, i| {
@@ -3776,6 +3955,7 @@ pub const TypeChecker = struct {
         if (!body_is_block) self.checkEscapeReturn(cl.body);
 
         self.popBorrowScope();
+        self.active_regions.items.len = enclosing_region_count;
         self.fn_ret_type = prev_ret;
         self.in_function = prev_in_fn;
         self.loop_labels.items.len = self.loop_label_base;
@@ -4745,6 +4925,7 @@ pub const TypeChecker = struct {
             self.errorAt(expr_idx, "'?' needs a one-payload success variant and an error variant", .{});
             return self.void_ty;
         };
+        self.checkEscapePropagation(expr_idx, operand, shape.error_payload_ty);
 
         // R27a: the enclosing fn/closure must return an instance of the same
         // enum declaration so its error branch can `return` that enum. R29a: in
@@ -6837,6 +7018,129 @@ test "typecheck: closure environments do not extend local address lifetimes" {
     defer deinitCheck(&invalid);
     try std.testing.expect(invalid.diagnostics.hasErrors());
     try std.testing.expect(hasMessage(&invalid.diagnostics, "reference to local 'x' escapes its block through return"));
+}
+
+test "typecheck: escaping closure records use outer storage when captures are lifetime-safe" {
+    var res = try runCheck(std.testing.allocator,
+        \\fn make_adder(base: i32) -> fn(i32) -> i32 {
+        \\    region work {
+        \\        let captured = base
+        \\        let add = |x| x + captured
+        \\        return add
+        \\    }
+        \\    return |x| x
+        \\}
+        \\fn make_assigned(base: i32) -> fn(i32) -> i32 {
+        \\    mut add: fn(i32) -> i32 = |x| x
+        \\    region work {
+        \\        let captured = base
+        \\        add = |x| x + captured
+        \\    }
+        \\    return add
+        \\}
+        \\fn main() -> i32 {
+        \\    region caller {
+        \\        let add = make_adder(40)
+        \\        assert(add(2) == 42)
+        \\        let assigned = make_assigned(41)
+        \\        assert(assigned(1) == 42)
+        \\    }
+        \\    return 0
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(!res.diagnostics.hasErrors());
+}
+
+test "typecheck: region-owned values cannot escape through return or outer assignment" {
+    var res = try runCheck(std.testing.allocator,
+        \\fn direct() -> String {
+        \\    region direct_region {
+        \\        return "value=" + itoa(1)
+        \\    }
+        \\    return "fallback"
+        \\}
+        \\fn assignment() -> i32 {
+        \\    mut text = "outside"
+        \\    region assignment_region {
+        \\        text = "inside" + itoa(2)
+        \\    }
+        \\    return text.len as i32
+        \\}
+        \\fn capturing() -> fn() -> String {
+        \\    region closure_region {
+        \\        let text = "owned" + itoa(3)
+        \\        return || text
+        \\    }
+        \\    return || "fallback"
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(res.diagnostics.hasErrors());
+    try std.testing.expect(hasMessage(&res.diagnostics, "value referencing region 'direct_region' cannot outlive the region through return"));
+    try std.testing.expect(hasMessage(&res.diagnostics, "value referencing region 'assignment_region' escapes its region through assignment"));
+    try std.testing.expect(hasMessage(&res.diagnostics, "value referencing region 'closure_region' cannot outlive the region through return"));
+}
+
+test "typecheck: propagation cannot return a region-owned error payload" {
+    var res = try runCheck(std.testing.allocator,
+        \\enum Result[T, E] { Ok(T), Err(E) }
+        \\fn bad() -> Result[i32, String] {
+        \\    region errors {
+        \\        let failure: Result[i32, String] = Err("bad" + itoa(1))
+        \\        let value = failure?
+        \\        return Ok(value)
+        \\    }
+        \\    return Ok(0)
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(res.diagnostics.hasErrors());
+    try std.testing.expect(hasMessage(&res.diagnostics, "value referencing region 'errors' cannot outlive the region through error propagation"));
+}
+
+test "typecheck: nested region values remain valid only within their owning extent" {
+    var valid = try runCheck(std.testing.allocator,
+        \\fn main() -> i32 {
+        \\    region outer {
+        \\        let text = "outer" + itoa(1)
+        \\        region inner {
+        \\            assert(text.len == 6)
+        \\            let inner_text = "inner" + itoa(2)
+        \\            assert(inner_text.len == 6)
+        \\        }
+        \\        assert(text.len == 6)
+        \\    }
+        \\    return 0
+        \\}
+    );
+    defer deinitCheck(&valid);
+    try std.testing.expect(!valid.diagnostics.hasErrors());
+
+    var invalid = try runCheck(std.testing.allocator,
+        \\fn bad() -> String {
+        \\    region outer {
+        \\        region inner {
+        \\            return "inner" + itoa(2)
+        \\        }
+        \\    }
+        \\    return "fallback"
+        \\}
+        \\fn branch_assignment(cond: bool) -> i32 {
+        \\    mut text = "outside"
+        \\    region outer {
+        \\        let outer_text = "outer" + itoa(1)
+        \\        region inner {
+        \\            text = if cond { outer_text } else { "inner" + itoa(2) }
+        \\        }
+        \\    }
+        \\    return text.len as i32
+        \\}
+    );
+    defer deinitCheck(&invalid);
+    try std.testing.expect(invalid.diagnostics.hasErrors());
+    try std.testing.expect(hasMessage(&invalid.diagnostics, "value referencing region 'inner' cannot outlive the region through return"));
+    try std.testing.expect(hasMessage(&invalid.diagnostics, "value referencing region 'inner' escapes its region through assignment"));
 }
 
 test "typecheck: branch-local address origins survive scope pop" {

@@ -1,5 +1,10 @@
 extern fn wfr_std_allocation_count() -> usize
 
+enum RegionResult[T, E] {
+    Ok(T),
+    Err(E),
+}
+
 fn make_text(value: i64) -> String {
     return "value=" + itoa(value)
 }
@@ -10,6 +15,41 @@ fn early_return() -> i32 {
         return text.len as i32
     }
     return 0
+}
+
+fn maybe_value(fail: bool) -> RegionResult[i32, i32] {
+    if fail {
+        return Err(9)
+    }
+    return Ok(7)
+}
+
+fn propagate_in_region(fail: bool) -> RegionResult[i32, i32] {
+    region work {
+        let text = "propagate" + itoa(1)
+        defer assert(text.len == 10)
+        let value = maybe_value(fail)?
+        return Ok(value)
+    }
+    return Ok(0)
+}
+
+fn make_adder(base: i32) -> fn(i32) -> i32 {
+    region work {
+        let captured = base
+        let add = |x| x + captured
+        return add
+    }
+    return |x| x
+}
+
+fn make_assigned_adder(base: i32) -> fn(i32) -> i32 {
+    mut add: fn(i32) -> i32 = |x| x
+    region work {
+        let captured = base
+        add = |x| x + captured
+    }
+    return add
 }
 
 fn main() -> i32 {
@@ -39,6 +79,27 @@ fn main() -> i32 {
     }
 
     assert(wfr_std_allocation_count() == baseline)
+
+    let propagated = propagate_in_region(false)
+    assert(match propagated {
+        Ok(value) => value == 7,
+        Err(_) => false,
+    })
+    let failed = propagate_in_region(true)
+    assert(match failed {
+        Ok(_) => false,
+        Err(code) => code == 9,
+    })
+    assert(wfr_std_allocation_count() == baseline)
+
+    region caller {
+        let add = make_adder(40)
+        assert(add(2) == 42)
+        let assigned = make_assigned_adder(41)
+        assert(assigned(1) == 42)
+    }
+    assert(wfr_std_allocation_count() == baseline)
+
     print("regions ok")
     return 0
 }

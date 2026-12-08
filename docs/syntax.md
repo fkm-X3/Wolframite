@@ -653,10 +653,11 @@ expressed through this roster (computed on substituted types, `docs/semantics.md
 
 Arena scope: `region r { ... }` activates a runtime arena for the dynamic extent of the
 body. Runtime allocations in the body and its callees — including string operations,
-integer-to-string conversion, and closure records — allocate from the innermost active
-arena. Pending defers run before the arena is reset at block exit; nested arenas reset in
-last-in-first-out order. Memory safety and ownership follow implicit region / value
-semantics (R63–R63c in `docs/semantics.md`).
+integer-to-string conversion, and non-escaping closure records — allocate from the innermost
+active arena. Pending defers run before the arena is reset at block exit; nested arenas reset
+in last-in-first-out order. Region-derived values cannot escape their arena; a lifetime-safe
+escaping closure instead copies its captures into outer storage. Memory safety and ownership
+follow implicit region / value semantics (R63–R63c and R65–R65c in `docs/semantics.md`).
 
 The optional `: allocator_type` grammar is reserved for a future allocator interface and is
 currently rejected with a diagnostic. Omit it to select the default runtime arena. The
