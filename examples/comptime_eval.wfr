@@ -1,0 +1,58 @@
+struct Pair {
+    first: i32,
+    second: i32,
+}
+
+let count = comptime {
+    let base = 2
+    let extra = if base == 2 { 2 } else { 0 }
+    base + extra
+}
+
+let lookup = comptime {
+    mut values: [count]i32 = [0, 0, 0, 0]
+    mut i: i32 = 0
+    while i < count {
+        values[i] = i * i
+        i += 1
+    }
+    values
+}
+
+let pair = comptime {
+    mut value = Pair{ .first = 5, .second = 0 }
+    value.second = value.first + lookup[2]
+    value
+}
+
+comptime {
+    @assert(count == 4, "comptime count evaluation failed")
+    @assert(lookup[3] == 9, "comptime lookup evaluation failed")
+}
+
+fn classify(value: i32) -> i32 {
+    return match value {
+        count => 40,
+        comptime { 1 + 2 } => 30,
+        _ => 0,
+    }
+}
+
+fn main() -> i32 {
+    if lookup[0] != 0 { return 1 }
+    if lookup[1] != 1 { return 2 }
+    if lookup[2] != 4 { return 3 }
+    if lookup[3] != 9 { return 4 }
+    if pair.first != 5 || pair.second != 9 { return 5 }
+    if classify(4) != 40 || classify(3) != 30 { return 6 }
+
+    let sized: [count]i32 = lookup
+    if sized[3] != 9 { return 7 }
+
+    let local_squares = comptime { lookup }
+    let local_pair = comptime { pair }
+    if local_squares[2] != 4 || local_pair.second != 9 { return 8 }
+
+    print("comptime ok")
+    return 0
+}

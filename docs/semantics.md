@@ -543,6 +543,24 @@ A generic param is constrained **by the comptime code that mentions it**.
   `comptime @hasField(T, ...)` tests or by calling free `speak(...)` whose resolution is
   attempted after substitution. Because overloading is absent (R6a), per-`T`
   dispatch is written as comptime branching, not as multiple `speak` definitions.
+- **R66 (comptime constant evaluation).** A `comptime` block is interpreted over the AST
+  in fresh lexical value scopes. Its value is its trailing expression, or unit when no
+  such expression exists. The evaluator supports boolean, integer, float, character, and
+  string literals; unary and binary arithmetic, bitwise operations, and comparisons;
+  short-circuit logic and numeric casts; `let`/`mut`, assignment and compound assignment;
+  `if` and `while` (including unlabeled `break`/`continue`); array and struct construction;
+  and field and checked index access. Arrays and structs are values: binding or reading one
+  does not alias the binding's storage. Omitted struct fields use the same zero-value
+  initialization as runtime struct literals when that value is representable at comptime.
+- **R66a (evaluation boundary and uses).** A comptime block reads only its own bindings and
+  comptime globals, never runtime locals. Ordinary function calls, address-of, and other
+  runtime-only operations have no comptime value. Scalar and aggregate results may initialize
+  module globals and may be materialized as local constants; integer results may be array
+  lengths and integer match-arm values. A comptime-only statement emits no runtime code.
+  Non-constant results, invalid conditions, out-of-bounds accesses, division by zero, global
+  dependency cycles, and evaluation beyond 100,000 interpreter steps are compile errors with
+  source locations. `@assert` uses the same evaluator, so a false condition rejects the
+  compilation and its optional message is preserved.
 
 ### 7.6 Type-argument inference — R24
 
@@ -898,12 +916,13 @@ runtime-only fn writing `x` + newline to stdout:
   mutable module global. Globals share the module declaration namespace with functions and
   types, are visible to every function in the module regardless of declaration order, and
   may be shadowed by a local binding.
-- **R51a.** A module global requires an initializer. Before the full comptime evaluator
-  exists, that initializer must be comptime-foldable: integer, float, character, boolean,
-  and string literals; scalar unary and binary operations over constants; `comptime`
-  expressions and the six comptime builtins; fixed-length array literals; and struct
-  literals with constant fields. Runtime calls, local binding reads, address-of, and
-  control-flow blocks are not valid initializer syntax yet.
+- **R51a.** A module global requires an initializer that evaluates to a comptime value
+  under R66. This includes literals and scalar operations, value-producing `comptime`
+  expressions and blocks, the six comptime builtins, fixed-length arrays, structs with
+  constant or omitted fields, and reads of other comptime globals. Runtime calls,
+  runtime-local reads, address-of, and values that remain unknown after evaluation are
+  rejected. Forward global references are evaluated on demand; dependency cycles are
+  compile-time errors.
 - **R51b.** Assignment, compound assignment, indexing/field assignment, and `&mut` are
   rejected for an immutable global. A mutable global obeys the ordinary R43 mutability and
   R44/R45 rules for its projections and references.
@@ -1232,6 +1251,7 @@ Each `docs/syntax.md` surface construct and its binding rule:
 | `match` exhaustiveness with `?` | R28b |
 | comptime generics `first[T]` | R19–R25 |
 | `@hasField`/`@sizeOf`/`@field`/`@typeOf`/`@alignOf`/`@assert` constraints | R23 |
+| comptime blocks, aggregate values, static initializers, array lengths, and match values | R66–R66a |
 | structs as pure data, aggregates | R1, R17, R18, R54–R56c |
 | aggregate bulk copies and zero initialization | R54–R54c |
 | aggregate argument register classes and caller-owned large copies | R56–R56c |

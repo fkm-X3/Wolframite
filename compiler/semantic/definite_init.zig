@@ -182,6 +182,7 @@ const Analyzer = struct {
             switch (decl.*) {
                 .fn_decl => |f| self.checkBoundary(f.params, f.body),
                 .test_decl => |t| self.checkBoundary(.{ .indices = &.{} }, t.body),
+                .comptime_block, .comptime_expr, .comptime_call => self.checkExpr(decl_idx),
                 else => {},
             }
         }

@@ -296,6 +296,8 @@ pub const Resolver = struct {
                 if (l.ty) |ty| try self.resolveTypeRef(ty);
                 if (l.init_expr) |value| try self.resolveValue(value);
             },
+            .comptime_block => |inner| try self.resolveStmt(inner),
+            .comptime_expr, .comptime_call => try self.resolveValue(decl_idx),
             else => {},
         }
     }

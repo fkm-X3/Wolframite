@@ -65,6 +65,25 @@ const ComptimeBinding = struct {
     ty: TypeIdx,
 };
 
+const comptime_step_limit: u32 = 100_000;
+
+/// A lexical environment used only while interpreting a comptime block.
+/// Values are owned by the shared comptime arena, so a block's result remains
+/// valid after this stack-allocated scope has been restored.
+const ComptimeEnv = struct {
+    parent: ?*ComptimeEnv,
+    bindings: std.StringHashMapUnmanaged(ComptimeValue) = .empty,
+
+    fn lookupPtr(self: *ComptimeEnv, name: []const u8) ?*ComptimeValue {
+        if (self.bindings.getPtr(name)) |value| return value;
+        const parent = self.parent orelse return null;
+        return parent.lookupPtr(name);
+    }
+};
+
+const ComptimeControl = enum { normal, break_loop, continue_loop };
+const GlobalCheckState = enum { checking, checked };
+
 /// Local or region storage whose address is carried by a reference or an
 /// aggregate. `depth` is the lexical block depth of that storage, not of the
 /// use site. Region origins use the region expression as their storage node.
@@ -180,6 +199,8 @@ const BuiltinTypes = struct {
 /// applications, and generic instances can all use the same caches.
 pub const SharedState = struct {
     allocator: Allocator,
+    /// Owns aggregate comptime results and their lexical binding storage.
+    comptime_arena: std.heap.ArenaAllocator,
     builtins: ?BuiltinTypes = null,
     modules: std.AutoHashMapUnmanaged(ast.SourceId, ModuleContext) = .empty,
     node_types: std.ArrayListUnmanaged(TypeIdx) = .empty,
@@ -196,10 +217,14 @@ pub const SharedState = struct {
     region_escaping_fn_values: std.AutoHashMapUnmanaged(NodeIdx, void) = .empty,
 
     pub fn init(allocator: Allocator) SharedState {
-        return .{ .allocator = allocator };
+        return .{
+            .allocator = allocator,
+            .comptime_arena = std.heap.ArenaAllocator.init(allocator),
+        };
     }
 
     pub fn deinit(self: *SharedState) void {
+        self.comptime_arena.deinit();
         self.modules.deinit(self.allocator);
         self.node_types.deinit(self.allocator);
         self.instantiations.deinit(self.allocator);
@@ -265,6 +290,15 @@ pub const TypeChecker = struct {
     /// Whether the expression being typed sits inside a `comptime` context,
     /// where `?` has no success/error split to branch on (R29c).
     in_comptime: bool,
+    /// Type checking and execution are separate: builtin calls in a block are
+    /// typed first, then evaluated with this environment after local types are
+    /// known. Runtime locals deliberately never enter this environment.
+    comptime_block_depth: u32 = 0,
+    comptime_env: ?*ComptimeEnv = null,
+    comptime_eval_depth: u32 = 0,
+    comptime_steps: u32 = 0,
+    comptime_limit_reported: bool = false,
+    global_check_states: std.AutoHashMapUnmanaged(NodeIdx, GlobalCheckState) = .empty,
     /// Distinguishes `&T` in type position from address-of in value position.
     in_type_ref: bool = false,
     /// Number of `unsafe` blocks enclosing the expression being typed (R50).
@@ -515,6 +549,7 @@ pub const TypeChecker = struct {
         self.computed_pointer_bindings.deinit(self.allocator);
         self.active_borrows.deinit(self.allocator);
         self.borrow_conflicts.deinit(self.allocator);
+        self.global_check_states.deinit(self.allocator);
         self.scopes.deinit();
         if (self.owns_state) {
             self.state.deinit();
@@ -618,15 +653,20 @@ pub const TypeChecker = struct {
             },
             .enum_decl => try self.checkEnumDecl(decl_idx),
             .test_decl => try self.checkTestDecl(decl_idx),
+            .comptime_block, .comptime_expr, .comptime_call => _ = self.inferExprType(decl_idx),
             else => {},
         }
     }
 
     fn checkGlobalDecl(self: *TypeChecker, decl_idx: NodeIdx) anyerror!void {
+        if (self.global_check_states.contains(decl_idx)) return;
+        self.global_check_states.put(self.allocator, decl_idx, .checking) catch @panic("OOM");
+
         const l = self.arena.get(decl_idx).let_stmt;
         const init_idx = l.init_expr orelse {
             self.errorAt(decl_idx, "module-level binding '{s}' requires an initializer", .{self.nameSlice(l.name)});
             self.setNodeType(decl_idx, self.void_ty);
+            self.global_check_states.put(self.allocator, decl_idx, .checked) catch @panic("OOM");
             return;
         };
 
@@ -640,51 +680,15 @@ pub const TypeChecker = struct {
         if (has_concrete_annotation and !self.typesEqual(declared_ty, init_ty)) {
             self.reportTypeMismatch(decl_idx, declared_ty, init_ty, "type mismatch: expected '{s}' but got '{s}'");
         }
-        if (!self.isGlobalInitializer(init_idx)) {
-            self.errorAt(init_idx, "module-level initializer must be a comptime-foldable expression", .{});
-        }
 
         self.setNodeType(decl_idx, init_ty);
         if (self.scopes.scopes.items[0].symbols.getPtr(self.nameSlice(l.name))) |symbol| {
             symbol.type_idx = init_ty;
         }
-    }
-
-    /// The deliberately small constant language available before the full
-    /// comptime evaluator: literals, scalar operators, arrays, structs, and
-    /// the existing comptime builtins. Runtime calls, loads through names,
-    /// address-of, and control-flow blocks are not static initializers yet.
-    fn isGlobalInitializer(self: *TypeChecker, expr_idx: NodeIdx) bool {
-        const node = self.arena.get(expr_idx);
-        return switch (node.*) {
-            .int_literal, .float_literal, .string_literal, .char_literal, .bool_literal => true,
-            .paren_expr, .comptime_expr => |inner| self.isGlobalInitializer(inner),
-            .unary_op => |u| switch (u.op) {
-                .neg, .not, .bit_not => self.isGlobalInitializer(u.operand),
-                .ref, .mut_ref => false,
-            },
-            .binary_op => |b| switch (b.op) {
-                .assign, .add_assign, .sub_assign, .mul_assign, .div_assign, .range => false,
-                else => self.isGlobalInitializer(b.left) and self.isGlobalInitializer(b.right),
-            },
-            .array_literal => |elements| blk: {
-                for (elements.indices) |element| {
-                    if (!self.isGlobalInitializer(element)) break :blk false;
-                }
-                break :blk true;
-            },
-            .struct_init => |si| blk: {
-                for (si.fields.indices) |field_idx| {
-                    if (!self.isGlobalInitializer(self.arena.get(field_idx).struct_init_field.value)) break :blk false;
-                }
-                break :blk true;
-            },
-            // A numeric cast folds at compile time (R52), so a cast over a
-            // static initializer is itself a static initializer.
-            .cast_expr => |c| self.isGlobalInitializer(c.operand),
-            .comptime_call => true,
-            else => false,
-        };
+        if (self.constantValue(init_idx) == .none) {
+            self.errorAt(init_idx, "module-level initializer must be a comptime-foldable expression", .{});
+        }
+        self.global_check_states.put(self.allocator, decl_idx, .checked) catch @panic("OOM");
     }
 
     fn checkTestDecl(self: *TypeChecker, test_idx: NodeIdx) anyerror!void {
@@ -1283,7 +1287,13 @@ pub const TypeChecker = struct {
     /// Unlike `comptimeValue`, this also accepts ordinary literal/operator
     /// nodes that were not wrapped in an explicit `comptime` expression.
     pub fn constantValue(self: *TypeChecker, node_idx: NodeIdx) ComptimeValue {
-        return self.evalComptime(node_idx);
+        if (self.state.comptime_values.get(node_idx)) |binding| return binding.value;
+        const value = self.evalComptime(node_idx);
+        self.state.comptime_values.put(self.allocator, node_idx, .{
+            .value = value,
+            .ty = self.getNodeType(node_idx),
+        }) catch @panic("OOM");
+        return value;
     }
 
     /// The branch a `comptime if` takes: true when the then-branch is taken.
@@ -1308,7 +1318,12 @@ pub const TypeChecker = struct {
         } else if (std.mem.eql(u8, name, "field")) {
             ty = self.comptimeFieldType(node_idx, cc);
         }
-        const value = self.evalComptimeCall(node_idx, cc);
+        const value = if (self.comptime_block_depth > 0) blk: {
+            // Local values are not available until the block is interpreted.
+            // Still type every argument now, while its lexical scope is active.
+            for (cc.args.indices) |arg| _ = self.inferExprType(arg);
+            break :blk ComptimeValue{ .none = {} };
+        } else self.evalComptimeCall(node_idx, cc);
         self.state.comptime_values.put(self.allocator, node_idx, .{ .value = value, .ty = ty }) catch @panic("OOM");
         return ty;
     }
@@ -1369,14 +1384,9 @@ pub const TypeChecker = struct {
                 self.errorAt(node_idx, "@field expects a string field name", .{});
                 return .{ .none = {} };
             };
-            // A struct literal is a comptime value, so its field is one too;
-            // any other value is read at runtime.
-            const obj = self.arena.get(cc.args.indices[0]);
-            if (obj.* == .struct_init) {
-                const value_node = self.structInitFieldValue(obj.struct_init, field) orelse return .{ .none = {} };
-                return self.evalComptime(value_node);
-            }
-            return .{ .none = {} };
+            const object = self.evalComptime(cc.args.indices[0]);
+            if (object != .struct_value) return .{ .none = {} };
+            return self.comptimeStructField(object.struct_value, field) orelse .{ .none = {} };
         }
 
         if (std.mem.eql(u8, name, "assert")) {
@@ -1403,11 +1413,29 @@ pub const TypeChecker = struct {
         return .{ .none = {} };
     }
 
-    /// Evaluate an expression to a comptime value (R23a).
-    ///
-    /// Only the expressions whose value is known at compile time evaluate: the
-    /// literals, the comptime builtins, and the operators over them.
+    /// Evaluate an expression to a comptime value. Explicit comptime blocks
+    /// have lexical value environments; runtime locals are never captured.
     fn evalComptime(self: *TypeChecker, node_idx: NodeIdx) ComptimeValue {
+        const top_level = self.comptime_eval_depth == 0;
+        if (top_level) {
+            self.comptime_steps = 0;
+            self.comptime_limit_reported = false;
+        }
+        self.comptime_eval_depth += 1;
+        defer self.comptime_eval_depth -= 1;
+
+        if (self.comptime_env == null) {
+            if (self.state.comptime_values.get(node_idx)) |binding| return binding.value;
+        }
+        if (self.comptime_steps >= comptime_step_limit) {
+            if (!self.comptime_limit_reported) {
+                self.errorAt(node_idx, "comptime evaluation exceeded the {d}-step limit", .{comptime_step_limit});
+                self.comptime_limit_reported = true;
+            }
+            return .{ .none = {} };
+        }
+        self.comptime_steps += 1;
+
         const node = self.arena.get(node_idx);
         switch (node.*) {
             .int_literal => |v| return .{ .int = v },
@@ -1415,24 +1443,341 @@ pub const TypeChecker = struct {
             .string_literal => |ref| return .{ .string = self.stringContent(ref) },
             .char_literal => |ref| return .{ .int = self.charCode(ref) },
             .bool_literal => |v| return .{ .bool = v },
-            .paren_expr => |p| return self.evalComptime(p),
+            .identifier => |id| return self.evalComptimeIdentifier(node_idx, id),
+            .paren_expr, .comptime_expr, .move_expr => |inner| return self.evalComptime(inner),
             .unary_op => |u| return self.evalComptimeUnary(u),
             .binary_op => |b| return self.evalComptimeBinary(b),
             .cast_expr => |c| return self.evalComptimeCast(node_idx, c),
-            .comptime_expr => |inner| return self.evalComptime(inner),
-            .comptime_call => {
-                // An evaluated builtin keeps its value, so it is never
-                // evaluated (and never diagnosed) twice.
-                if (self.state.comptime_values.get(node_idx)) |b| return b.value;
-                return self.evalComptimeCall(node_idx, node.comptime_call);
+            .comptime_call => return self.evalComptimeCall(node_idx, node.comptime_call),
+            .array_literal => |elements| {
+                const values = self.state.comptime_arena.allocator().alloc(ComptimeValue, elements.indices.len) catch @panic("OOM");
+                for (elements.indices, 0..) |element, i| values[i] = self.evalComptime(element);
+                return .{ .array = values };
             },
-            .if_expr => |i| {
-                const taken = self.state.comptime_branches.get(node_idx) orelse return .{ .none = {} };
-                const branch = if (taken) i.then_body else (i.else_body orelse return .{ .none = {} });
-                return self.evalComptime(branch);
+            .struct_init => |si| return self.evalComptimeStruct(node_idx, si),
+            .field_access => |fa| {
+                const object = self.evalComptime(fa.object);
+                const field = self.nameSlice(fa.field);
+                if (std.mem.eql(u8, field, "len")) {
+                    switch (object) {
+                        .array => |values| return .{ .int = @intCast(values.len) },
+                        .string => |bytes| return .{ .int = @intCast(bytes.len) },
+                        else => {},
+                    }
+                }
+                if (object != .struct_value) return .{ .none = {} };
+                return self.comptimeStructField(object.struct_value, field) orelse .{ .none = {} };
+            },
+            .index_access => |ia| {
+                const object = self.evalComptime(ia.object);
+                const index_value = self.evalComptime(ia.index);
+                if (index_value != .int) return .{ .none = {} };
+                const index = index_value.int;
+                switch (object) {
+                    .array => |values| {
+                        if (index < 0 or index >= values.len) {
+                            self.errorAt(node_idx, "comptime array index {d} is out of bounds for length {d}", .{ index, values.len });
+                            return .{ .none = {} };
+                        }
+                        return values[@intCast(index)];
+                    },
+                    .string => |bytes| {
+                        if (index < 0 or index >= bytes.len) {
+                            self.errorAt(node_idx, "comptime string index {d} is out of bounds for length {d}", .{ index, bytes.len });
+                            return .{ .none = {} };
+                        }
+                        return .{ .int = bytes[@intCast(index)] };
+                    },
+                    else => return .{ .none = {} },
+                }
+            },
+            .comptime_block => |inner| {
+                var value: ComptimeValue = .{ .none = {} };
+                _ = self.evalComptimeBlock(inner, &value);
+                return value;
+            },
+            .block => {
+                var value: ComptimeValue = .{ .none = {} };
+                _ = self.evalComptimeBlock(node_idx, &value);
+                return value;
+            },
+            .if_expr, .while_expr, .let_stmt, .expr_stmt, .break_stmt, .continue_stmt => {
+                var value: ComptimeValue = .{ .none = {} };
+                _ = self.evalComptimeStmt(node_idx, &value);
+                return value;
             },
             else => return .{ .none = {} },
         }
+    }
+
+    fn evalComptimeIdentifier(self: *TypeChecker, node_idx: NodeIdx, id: StringRef) ComptimeValue {
+        const name = self.nameSlice(id);
+        if (self.comptime_env) |env| {
+            if (env.lookupPtr(name)) |value| return self.cloneComptimeValue(value.*);
+        }
+        const sym = self.scopes.lookup(name, self.scopes.currentScope()) orelse return .{ .none = {} };
+        if (sym.kind != .global) return .{ .none = {} };
+
+        if (self.global_check_states.get(sym.decl_node) == .checking) {
+            self.errorAt(node_idx, "cyclic comptime evaluation of global '{s}'", .{name});
+            return .{ .none = {} };
+        }
+        if (!self.global_check_states.contains(sym.decl_node)) {
+            self.checkGlobalDecl(sym.decl_node) catch {};
+        }
+        const global = self.arena.get(sym.decl_node).let_stmt;
+        const init_idx = global.init_expr orelse return .{ .none = {} };
+        const binding = self.state.comptime_values.get(init_idx) orelse return .{ .none = {} };
+        return self.cloneComptimeValue(binding.value);
+    }
+
+    fn cloneComptimeValue(self: *TypeChecker, value: ComptimeValue) ComptimeValue {
+        const allocator = self.state.comptime_arena.allocator();
+        return switch (value) {
+            .array => |elements| blk: {
+                const copy = allocator.alloc(ComptimeValue, elements.len) catch @panic("OOM");
+                for (elements, 0..) |element, i| copy[i] = self.cloneComptimeValue(element);
+                break :blk .{ .array = copy };
+            },
+            .struct_value => |value_struct| blk: {
+                const copy = allocator.alloc(ComptimeValue, value_struct.values.len) catch @panic("OOM");
+                for (value_struct.values, 0..) |field, i| copy[i] = self.cloneComptimeValue(field);
+                break :blk .{ .struct_value = .{ .decl = value_struct.decl, .values = copy } };
+            },
+            else => value,
+        };
+    }
+
+    fn evalComptimeStruct(self: *TypeChecker, node_idx: NodeIdx, si: anytype) ComptimeValue {
+        const sem = self.type_pool.get(self.getNodeType(node_idx));
+        const decl_idx: NodeIdx = switch (sem) {
+            .struct_type => |decl| decl,
+            .applied_struct => |applied| applied.decl,
+            else => return .{ .none = {} },
+        };
+        const fields = self.arena.get(decl_idx).struct_decl.fields.indices;
+        const values = self.state.comptime_arena.allocator().alloc(ComptimeValue, fields.len) catch @panic("OOM");
+        for (fields, 0..) |field_idx, i| {
+            const field = self.arena.get(field_idx).field;
+            if (self.structInitFieldValue(si, self.nameSlice(field.name))) |init_expr| {
+                values[i] = self.evalComptime(init_expr);
+            } else {
+                const field_ty = self.fieldTypeOf(self.getNodeType(node_idx), self.nameSlice(field.name)) orelse return .{ .none = {} };
+                values[i] = self.zeroComptimeValue(field_ty);
+            }
+        }
+        return .{ .struct_value = .{ .decl = decl_idx, .values = values } };
+    }
+
+    fn zeroComptimeValue(self: *TypeChecker, ty: TypeIdx) ComptimeValue {
+        const allocator = self.state.comptime_arena.allocator();
+        return switch (self.type_pool.get(ty)) {
+            .int => .{ .int = 0 },
+            .float => .{ .float = 0 },
+            .bool_type => .{ .bool = false },
+            .slice => .{ .string = "" },
+            .array => |array| blk: {
+                const values = allocator.alloc(ComptimeValue, array.size orelse 0) catch @panic("OOM");
+                for (values) |*value| value.* = self.zeroComptimeValue(array.elem);
+                break :blk .{ .array = values };
+            },
+            .struct_type, .applied_struct => blk: {
+                const decl_idx = if (self.type_pool.get(ty) == .struct_type)
+                    self.type_pool.get(ty).struct_type
+                else
+                    self.type_pool.get(ty).applied_struct.decl;
+                const fields = self.arena.get(decl_idx).struct_decl.fields.indices;
+                const values = allocator.alloc(ComptimeValue, fields.len) catch @panic("OOM");
+                for (fields, 0..) |field_idx, i| {
+                    const field_name = self.nameSlice(self.arena.get(field_idx).field.name);
+                    const field_ty = self.fieldTypeOf(ty, field_name) orelse return .{ .none = {} };
+                    values[i] = self.zeroComptimeValue(field_ty);
+                }
+                break :blk .{ .struct_value = .{ .decl = decl_idx, .values = values } };
+            },
+            else => .{ .none = {} },
+        };
+    }
+
+    fn comptimeStructFieldIndex(self: *TypeChecker, value: generics_mod.ComptimeStructValue, field_name: []const u8) ?usize {
+        const fields = self.arena.get(value.decl).struct_decl.fields.indices;
+        for (fields, 0..) |field_idx, i| {
+            const field = self.arena.get(field_idx).field;
+            if (std.mem.eql(u8, self.nameSlice(field.name), field_name)) return i;
+        }
+        return null;
+    }
+
+    fn comptimeStructField(self: *TypeChecker, value: generics_mod.ComptimeStructValue, field_name: []const u8) ?ComptimeValue {
+        const index = self.comptimeStructFieldIndex(value, field_name) orelse return null;
+        if (index >= value.values.len) return null;
+        return value.values[index];
+    }
+
+    /// Execute one block in a fresh lexical environment. `value` receives the
+    /// final expression's value; loop control propagates to the enclosing loop.
+    fn evalComptimeBlock(self: *TypeChecker, block_idx: NodeIdx, value: *ComptimeValue) ComptimeControl {
+        const top_level = self.comptime_eval_depth == 0;
+        if (top_level) {
+            self.comptime_steps = 0;
+            self.comptime_limit_reported = false;
+        }
+        self.comptime_eval_depth += 1;
+        defer self.comptime_eval_depth -= 1;
+
+        const node = self.arena.get(block_idx);
+        if (node.* != .block) return self.evalComptimeStmt(block_idx, value);
+
+        var env = ComptimeEnv{ .parent = self.comptime_env };
+        const previous = self.comptime_env;
+        self.comptime_env = &env;
+        defer self.comptime_env = previous;
+
+        value.* = .{ .none = {} };
+        const statements = node.block.stmts.indices;
+        for (statements, 0..) |stmt_idx, i| {
+            const control = self.evalComptimeStmt(stmt_idx, value);
+            if (control != .normal) return control;
+            if (i + 1 == statements.len and self.arena.get(stmt_idx).* != .expr_stmt) {
+                value.* = .{ .none = {} };
+            }
+        }
+        return .normal;
+    }
+
+    fn evalComptimeStmt(self: *TypeChecker, stmt_idx: NodeIdx, value: *ComptimeValue) ComptimeControl {
+        if (self.constraint_failed) return .normal;
+        const node = self.arena.get(stmt_idx);
+        switch (node.*) {
+            .block => return self.evalComptimeBlock(stmt_idx, value),
+            .comptime_block => |inner| return self.evalComptimeBlock(inner, value),
+            .let_stmt => |l| {
+                const env = self.comptime_env orelse {
+                    value.* = .{ .none = {} };
+                    return .normal;
+                };
+                const initial = if (l.init_expr) |init_expr| self.evalComptime(init_expr) else ComptimeValue{ .none = {} };
+                env.bindings.put(self.state.comptime_arena.allocator(), self.nameSlice(l.name), initial) catch @panic("OOM");
+                value.* = .{ .none = {} };
+                return .normal;
+            },
+            .expr_stmt => |expr| {
+                value.* = self.evalComptime(expr.expr);
+                return .normal;
+            },
+            .if_expr => |i| {
+                const condition = self.evalComptime(i.cond);
+                if (condition != .bool) {
+                    self.errorAt(i.cond, "comptime if condition must be a known bool", .{});
+                    value.* = .{ .none = {} };
+                    return .normal;
+                }
+                const branch = if (condition.bool) i.then_body else (i.else_body orelse {
+                    value.* = .{ .none = {} };
+                    return .normal;
+                });
+                return self.evalComptimeStmt(branch, value);
+            },
+            .while_expr => |w| {
+                value.* = .{ .none = {} };
+                while (!self.constraint_failed) {
+                    const condition = self.evalComptime(w.cond);
+                    if (condition != .bool) {
+                        self.errorAt(w.cond, "comptime while condition must be a known bool", .{});
+                        return .normal;
+                    }
+                    if (!condition.bool) break;
+                    var discarded: ComptimeValue = .{ .none = {} };
+                    const control = self.evalComptimeStmt(w.body, &discarded);
+                    if (control == .break_loop) break;
+                    if (self.comptime_limit_reported) break;
+                }
+                return .normal;
+            },
+            .break_stmt => {
+                if (node.break_stmt.label != null) {
+                    self.errorAt(stmt_idx, "labeled break is not supported during comptime evaluation", .{});
+                    return .normal;
+                }
+                return .break_loop;
+            },
+            .continue_stmt => {
+                if (node.continue_stmt.label != null) {
+                    self.errorAt(stmt_idx, "labeled continue is not supported during comptime evaluation", .{});
+                    return .normal;
+                }
+                return .continue_loop;
+            },
+            else => {
+                value.* = self.evalComptime(stmt_idx);
+                return .normal;
+            },
+        }
+    }
+
+    fn comptimeLValue(self: *TypeChecker, node_idx: NodeIdx) ?*ComptimeValue {
+        const node = self.arena.get(node_idx);
+        switch (node.*) {
+            .identifier => |id| {
+                const env = self.comptime_env orelse return null;
+                return env.lookupPtr(self.nameSlice(id));
+            },
+            .paren_expr => |inner| return self.comptimeLValue(inner),
+            .index_access => |ia| {
+                const parent = self.comptimeLValue(ia.object) orelse return null;
+                if (parent.* != .array) return null;
+                const index_value = self.evalComptime(ia.index);
+                if (index_value != .int or index_value.int < 0 or index_value.int >= parent.array.len) return null;
+                return &parent.array[@intCast(index_value.int)];
+            },
+            .field_access => |fa| {
+                const parent = self.comptimeLValue(fa.object) orelse return null;
+                if (parent.* != .struct_value) return null;
+                const index = self.comptimeStructFieldIndex(parent.struct_value, self.nameSlice(fa.field)) orelse return null;
+                return &parent.struct_value.values[index];
+            },
+            else => return null,
+        }
+    }
+
+    fn evalComptimeAssignment(self: *TypeChecker, b: anytype) ComptimeValue {
+        const target = self.comptimeLValue(b.left) orelse {
+            self.errorAt(b.left, "assignment target is not a mutable comptime value", .{});
+            return .{ .none = {} };
+        };
+        const right = self.evalComptime(b.right);
+        if (right == .none) return .{ .none = {} };
+        if (b.op == .assign) {
+            target.* = right;
+            return right;
+        }
+        const op: BinaryOp = switch (b.op) {
+            .add_assign => .add,
+            .sub_assign => .sub,
+            .mul_assign => .mul,
+            .div_assign => .div,
+            else => return .{ .none = {} },
+        };
+        switch (target.*) {
+            .int => |left| {
+                if (right != .int) return .{ .none = {} };
+                if ((op == .div) and right.int == 0) {
+                    self.errorAt(b.right, "division by zero during comptime evaluation", .{});
+                    return .{ .none = {} };
+                }
+                target.* = comptimeIntOp(op, left, right.int);
+            },
+            .float => |left| {
+                const right_float: f64 = switch (right) {
+                    .int => |v| @floatFromInt(v),
+                    .float => |v| v,
+                    else => return .{ .none = {} },
+                };
+                target.* = comptimeFloatOp(op, left, right_float);
+            },
+            else => return .{ .none = {} },
+        }
+        return target.*;
     }
 
     /// The comptime value of a unary operation over a comptime operand.
@@ -1458,8 +1803,18 @@ pub const TypeChecker = struct {
 
     /// The comptime value of a binary operation over comptime operands.
     fn evalComptimeBinary(self: *TypeChecker, b: anytype) ComptimeValue {
+        switch (b.op) {
+            .assign, .add_assign, .sub_assign, .mul_assign, .div_assign => return self.evalComptimeAssignment(b),
+            else => {},
+        }
         const left = self.evalComptime(b.left);
+        if (b.op == .and_op and left == .bool and !left.bool) return .{ .bool = false };
+        if (b.op == .or_op and left == .bool and left.bool) return .{ .bool = true };
         const right = self.evalComptime(b.right);
+        if ((b.op == .div or b.op == .mod) and left == .int and right == .int and right.int == 0) {
+            self.errorAt(b.right, "division by zero during comptime evaluation", .{});
+            return .{ .none = {} };
+        }
 
         // Type values compare by identity (def-eq).
         if (left == .type_value or right == .type_value) {
@@ -1597,6 +1952,53 @@ pub const TypeChecker = struct {
         return ty;
     }
 
+    /// Type and interpret a value-producing comptime block. The final
+    /// expression receives the surrounding expected type, just like an array
+    /// or numeric literal outside a block.
+    fn inferComptimeBlock(self: *TypeChecker, expr_idx: NodeIdx, block_idx: NodeIdx, expected: ?TypeIdx) TypeIdx {
+        const previous = self.in_comptime;
+        self.in_comptime = true;
+        self.comptime_block_depth += 1;
+        defer {
+            self.comptime_block_depth -= 1;
+            self.in_comptime = previous;
+        }
+
+        var result_ty = self.void_ty;
+        const block = self.arena.get(block_idx);
+        if (block.* == .block) {
+            _ = self.pushBorrowScope(self.scopes.currentScope()) catch @panic("OOM");
+            const statements = block.block.stmts.indices;
+            for (statements, 0..) |stmt_idx, i| {
+                if (i + 1 == statements.len and self.arena.get(stmt_idx).* == .expr_stmt) {
+                    const value_idx = self.arena.get(stmt_idx).expr_stmt.expr;
+                    result_ty = if (expected) |expected_ty|
+                        self.inferExprTypeExpected(value_idx, expected_ty)
+                    else
+                        self.inferExprType(value_idx);
+                    self.setNodeType(stmt_idx, self.void_ty);
+                } else {
+                    tryStd(self.checkStmt(stmt_idx));
+                }
+            }
+            self.popBorrowScope();
+        } else {
+            tryStd(self.checkStmt(block_idx));
+            result_ty = self.getNodeType(block_idx);
+        }
+
+        var value: ComptimeValue = .{ .none = {} };
+        _ = self.evalComptimeBlock(block_idx, &value);
+        if (value == .none and result_ty != self.void_ty) {
+            self.errorAt(expr_idx, "comptime block result must be known at compile time", .{});
+        }
+        self.state.comptime_values.put(self.allocator, expr_idx, .{
+            .value = value,
+            .ty = result_ty,
+        }) catch @panic("OOM");
+        return result_ty;
+    }
+
     /// The type a node denotes in type position: a generic parameter, a
     /// builtin type name, a struct or enum declaration, or an application of
     /// one. Null when the node does not denote a type.
@@ -1685,7 +2087,7 @@ pub const TypeChecker = struct {
     }
 
     /// The type of a named field of a struct type.
-    fn fieldTypeOf(self: *TypeChecker, ty: TypeIdx, field_name: []const u8) ?TypeIdx {
+    pub fn fieldTypeOf(self: *TypeChecker, ty: TypeIdx, field_name: []const u8) ?TypeIdx {
         return switch (self.type_pool.get(ty)) {
             .struct_type => |decl| self.structFieldType(decl, field_name),
             .applied_struct => |a| self.appliedFieldType(a.decl, a.args, field_name),
@@ -2355,6 +2757,18 @@ pub const TypeChecker = struct {
                     return self.resolveDeclType(vi.enum_decl);
                 }
                 if (self.scopes.lookup(name, self.scopes.currentScope())) |sym| {
+                    // Forward global references are checked on demand. An
+                    // active check marks a cycle; returning its provisional
+                    // type here lets the evaluator report that cycle instead
+                    // of recursively inferring the same initializer forever.
+                    if (sym.kind == .global and sym.type_idx == TypeIdx.none) {
+                        if (self.global_check_states.get(sym.decl_node) == .checking) {
+                            return self.getNodeType(sym.decl_node);
+                        }
+                        self.checkGlobalDecl(sym.decl_node) catch {};
+                        const checked = self.scopes.lookup(name, self.scopes.currentScope()) orelse return self.void_ty;
+                        if (checked.type_idx != TypeIdx.none) return checked.type_idx;
+                    }
                     // A read of a closure parameter whose type is still being
                     // inferred joins that parameter's unification set (R11b).
                     if (sym.kind == .param) {
@@ -2516,11 +2930,7 @@ pub const TypeChecker = struct {
                 return self.inferClosureType(expr_idx, cl, null);
             },
             .comptime_block => |inner| {
-                const prev_comptime = self.in_comptime;
-                self.in_comptime = true;
-                tryStd(self.checkStmt(inner));
-                self.in_comptime = prev_comptime;
-                return self.void_ty;
+                return self.inferComptimeBlock(expr_idx, inner, null);
             },
             .comptime_expr => |inner| {
                 const prev_comptime = self.in_comptime;
@@ -2538,6 +2948,8 @@ pub const TypeChecker = struct {
                 const value = self.evalComptime(inner);
                 if (value != .none) {
                     self.state.comptime_values.put(self.allocator, expr_idx, .{ .value = value, .ty = ty }) catch @panic("OOM");
+                } else if (self.comptime_block_depth == 0) {
+                    self.errorAt(expr_idx, "comptime expression must be known at compile time", .{});
                 }
                 return ty;
             },
@@ -2815,6 +3227,7 @@ pub const TypeChecker = struct {
             return self.type_pool.add(.{ .slice = elem }) catch @panic("OOM");
         }
         var size: u64 = 0;
+        _ = self.inferExprType(size_node);
         switch (self.evalComptime(size_node)) {
             .int => |value| {
                 if (value < 0) {
@@ -3737,6 +4150,11 @@ pub const TypeChecker = struct {
         if (expr.* == .float_literal and expected_sem == .float) {
             self.setNodeType(expr_idx, expected);
             return expected;
+        }
+        if (expr.* == .comptime_block) {
+            const ty = self.inferComptimeBlock(expr_idx, expr.comptime_block, expected);
+            self.setNodeType(expr_idx, ty);
+            return ty;
         }
         if (expr.* == .closure) {
             const ty = self.inferClosureType(expr_idx, expr.closure, expected);
@@ -5821,6 +6239,100 @@ test "typecheck: module initializers must be comptime foldable" {
         res.diagnostics.deinit();
     }
     try std.testing.expect(hasMessage(&res.diagnostics, "comptime-foldable expression"));
+}
+
+test "typecheck: comptime blocks compute globals array sizes and match patterns" {
+    var res = try runCheck(std.testing.allocator,
+        \\let sized: [count]i32 = lookup
+        \\let count = comptime {
+        \\    let base = 2
+        \\    base + 2
+        \\}
+        \\let lookup = comptime {
+        \\    mut values: [count]i32 = [0, 0, 0, 0]
+        \\    mut i: i32 = 0
+        \\    while i < count {
+        \\        values[i] = i * i
+        \\        i += 1
+        \\    }
+        \\    values
+        \\}
+        \\comptime {
+        \\    @assert(lookup[3] == 9, "computed table mismatch")
+        \\}
+        \\fn main() -> i32 {
+        \\    let value = match 4 {
+        \\        count => 40,
+        \\        comptime { 1 + 2 } => 30,
+        \\        _ => 0,
+        \\    }
+        \\    return value + sized[3]
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(!res.diagnostics.hasErrors());
+}
+
+test "typecheck: comptime assert failure is a source diagnostic" {
+    var res = try runCheck(std.testing.allocator,
+        \\comptime {
+        \\    let answer = 42
+        \\    @assert(answer == 0, "answer must be zero")
+        \\}
+        \\fn main() -> i32 { return 0 }
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(hasMessage(&res.diagnostics, "answer must be zero"));
+}
+
+test "typecheck: comptime expressions reject runtime values" {
+    var expression = try runCheck(std.testing.allocator,
+        \\fn main() -> i32 {
+        \\    let runtime = 42
+        \\    return comptime runtime
+        \\}
+    );
+    defer deinitCheck(&expression);
+    try std.testing.expect(hasMessage(&expression.diagnostics, "comptime expression must be known at compile time"));
+
+    var block = try runCheck(std.testing.allocator,
+        \\fn main() -> i32 {
+        \\    let runtime = 42
+        \\    return comptime { runtime }
+        \\}
+    );
+    defer deinitCheck(&block);
+    try std.testing.expect(hasMessage(&block.diagnostics, "comptime block result must be known at compile time"));
+}
+
+test "typecheck: cyclic comptime globals are diagnosed" {
+    var res = try runCheck(std.testing.allocator,
+        \\let first = second
+        \\let second = first
+        \\fn main() -> i32 { return 0 }
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(hasMessage(&res.diagnostics, "cyclic comptime evaluation"));
+}
+
+test "typecheck: comptime evaluation reports arithmetic and execution failures" {
+    var division = try runCheck(std.testing.allocator,
+        \\let invalid = comptime { 1 / 0 }
+        \\fn main() -> i32 { return 0 }
+    );
+    defer deinitCheck(&division);
+    try std.testing.expect(hasMessage(&division.diagnostics, "division by zero during comptime evaluation"));
+
+    var endless = try runCheck(std.testing.allocator,
+        \\let invalid = comptime {
+        \\    mut i: i32 = 0
+        \\    while true { i += 1 }
+        \\    i
+        \\}
+        \\fn main() -> i32 { return 0 }
+    );
+    defer deinitCheck(&endless);
+    try std.testing.expect(hasMessage(&endless.diagnostics, "comptime evaluation exceeded the 100000-step limit"));
 }
 
 test "typecheck: module globals require an initializer" {

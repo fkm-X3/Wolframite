@@ -81,6 +81,12 @@ pub const GenericInstance = struct {
 /// The six comptime builtins evaluate to one of these: `@hasField` to a
 /// `bool`, `@sizeOf`/`@alignOf` to an `int`, `@typeOf` to a `type_value`, and
 /// `@field` to the value of the named field.
+pub const ComptimeStructValue = struct {
+    /// The struct declaration whose field order defines `values`.
+    decl: NodeIdx,
+    values: []ComptimeValue,
+};
+
 pub const ComptimeValue = union(enum) {
     /// The expression has no comptime value: it is a runtime value.
     none,
@@ -88,6 +94,8 @@ pub const ComptimeValue = union(enum) {
     int: i64,
     float: f64,
     string: []const u8,
+    array: []ComptimeValue,
+    struct_value: ComptimeStructValue,
     /// A type value: the semantic type it denotes.
     type_value: TypeIdx,
 };

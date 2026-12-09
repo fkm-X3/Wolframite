@@ -50,6 +50,7 @@ const TypePool = types_mod.TypePool;
 const TypeIdx = types_mod.TypeIdx;
 const SemType = types_mod.SemType;
 const GenericInstance = generics_mod.GenericInstance;
+const ComptimeValue = generics_mod.ComptimeValue;
 
 /// A name binding inside a function body.
 /// `value` is the SSA value (parameters) or slot pointer (locals);
@@ -549,28 +550,34 @@ pub const Lowerer = struct {
         bytes: *std.ArrayList(u8),
         relocations: *std.ArrayList(api.GlobalDataRelocation),
     ) !bool {
+        return self.appendGlobalConstant(self.checker.constantValue(node_idx), ty, bytes, relocations);
+    }
+
+    fn appendGlobalConstant(
+        self: *Lowerer,
+        value: ComptimeValue,
+        ty: TypeIdx,
+        bytes: *std.ArrayList(u8),
+        relocations: *std.ArrayList(api.GlobalDataRelocation),
+    ) !bool {
         const sem = self.type_pool.get(ty);
         switch (sem) {
             .int => {
-                const value = self.checker.constantValue(node_idx);
                 if (value != .int) return false;
                 try self.appendGlobalWord(bytes, @bitCast(value.int));
                 return true;
             },
             .bool_type => {
-                const value = self.checker.constantValue(node_idx);
                 if (value != .bool) return false;
                 try self.appendGlobalWord(bytes, if (value.bool) 1 else 0);
                 return true;
             },
             .float => {
-                const value = self.checker.constantValue(node_idx);
                 if (value != .float) return false;
                 try self.appendGlobalWord(bytes, @bitCast(value.float));
                 return true;
             },
             .slice => {
-                const value = self.checker.constantValue(node_idx);
                 if (value != .string) return false;
                 const data_global = try self.strings.globalFor(value.string);
                 try relocations.append(self.gpa, .{
@@ -582,39 +589,30 @@ pub const Lowerer = struct {
                 return true;
             },
             .array => |array| {
-                const node = self.constantSyntaxNode(node_idx);
-                if (node.* != .array_literal) return false;
+                if (value != .array) return false;
                 const expected_len = array.size orelse return false;
-                if (node.array_literal.indices.len != expected_len) return false;
-                for (node.array_literal.indices) |element| {
+                if (value.array.len != expected_len) return false;
+                for (value.array) |element| {
                     const elem_sem = self.type_pool.get(array.elem);
                     if (elem_sem == .int and elem_sem.int.bits == 8) {
-                        const value = self.checker.constantValue(element);
-                        if (value != .int) return false;
-                        try bytes.append(self.gpa, @truncate(@as(u64, @bitCast(value.int))));
-                    } else if (!try self.appendGlobalValue(element, array.elem, bytes, relocations)) {
+                        if (element != .int) return false;
+                        try bytes.append(self.gpa, @truncate(@as(u64, @bitCast(element.int))));
+                    } else if (!try self.appendGlobalConstant(element, array.elem, bytes, relocations)) {
                         return false;
                     }
                 }
                 return true;
             },
             .struct_type, .applied_struct => {
+                if (value != .struct_value) return false;
                 const decl_idx = if (sem == .struct_type) sem.struct_type else sem.applied_struct.decl;
-                const node = self.constantSyntaxNode(node_idx);
-                if (node.* != .struct_init) return false;
+                if (value.struct_value.decl != decl_idx) return false;
                 const fields = self.arena.get(decl_idx).struct_decl.fields.indices;
-                for (fields) |field_idx| {
+                if (value.struct_value.values.len != fields.len) return false;
+                for (fields, 0..) |field_idx, i| {
                     const field_name = self.nameSlice(self.arena.get(field_idx).field.name);
-                    var value_idx: ?NodeIdx = null;
-                    for (node.struct_init.fields.indices) |init_field_idx| {
-                        const init_field = self.arena.get(init_field_idx).struct_init_field;
-                        if (std.mem.eql(u8, field_name, self.nameSlice(init_field.name))) {
-                            value_idx = init_field.value;
-                            break;
-                        }
-                    }
-                    const value = value_idx orelse return false;
-                    if (!try self.appendGlobalValue(value, self.checker.nodeType(value), bytes, relocations)) return false;
+                    const field_ty = self.checker.fieldTypeOf(ty, field_name) orelse return false;
+                    if (!try self.appendGlobalConstant(value.struct_value.values[i], field_ty, bytes, relocations)) return false;
                 }
                 return true;
             },
@@ -1040,17 +1038,9 @@ pub const Lowerer = struct {
             .for_each => |fe| try self.lowerForEach(node_idx, fe),
             .match_expr => try self.lowerMatch(node_idx),
             .fn_decl => {},
-            .comptime_block => {
-                const block = node.comptime_block;
-                const bnode = self.arena.get(block);
-                if (bnode.* == .block) {
-                    for (bnode.block.stmts.indices) |stmt| {
-                        _ = try self.lowerStmt(stmt);
-                    }
-                } else {
-                    _ = try self.lowerStmt(block);
-                }
-            },
+            // Comptime blocks execute in the semantic pass and emit no runtime
+            // statements of their own.
+            .comptime_block => {},
             .comptime_expr => |inner| {
                 const inner_node = self.arena.get(inner);
                 if (inner_node.* == .if_expr) {
@@ -1839,17 +1829,9 @@ pub const Lowerer = struct {
         };
     }
 
-    fn matchIntValue(self: *Lowerer, pattern: *const Node) ?i64 {
-        return switch (pattern.*) {
-            .int_literal => |value| value,
-            .unary_op => |unary| blk: {
-                if (unary.op != .neg) break :blk null;
-                const operand = self.arena.get(unary.operand);
-                if (operand.* != .int_literal) break :blk null;
-                break :blk -%operand.int_literal;
-            },
-            else => null,
-        };
+    fn matchIntValue(self: *Lowerer, pattern_idx: NodeIdx) ?i64 {
+        const value = self.checker.constantValue(pattern_idx);
+        return if (value == .int) value.int else null;
     }
 
     /// Return source arms sorted into contiguous value order when a table is
@@ -1866,8 +1848,7 @@ pub const Lowerer = struct {
                 dense.deinit(self.gpa);
                 return null;
             }
-            const pattern = self.arena.get(arm.match_arm.pattern);
-            const value = self.matchIntValue(pattern) orelse {
+            const value = self.matchIntValue(arm.match_arm.pattern) orelse {
                 dense.deinit(self.gpa);
                 return null;
             };
@@ -1946,7 +1927,7 @@ pub const Lowerer = struct {
         for (m.arms.indices) |arm_idx| {
             const arm = self.arena.get(arm_idx);
             const pattern = self.arena.get(arm.match_arm.pattern);
-            if (self.matchIntValue(pattern)) |value| {
+            if (self.matchIntValue(arm.match_arm.pattern)) |value| {
                 try arm_consts.append(self.gpa, try self.ctx.buildIntConst(self.i64_ty, value));
                 try wildcards.append(self.gpa, false);
                 continue;
@@ -2226,16 +2207,7 @@ pub const Lowerer = struct {
             // copy/ABI behavior are identical to lowering the operand directly.
             .move_expr => |inner| return self.lowerExpr(inner),
             .comptime_block => {
-                const block = node.comptime_block;
-                const bnode = self.arena.get(block);
-                if (bnode.* == .block) {
-                    for (bnode.block.stmts.indices) |stmt| {
-                        _ = try self.lowerStmt(stmt);
-                    }
-                } else {
-                    _ = try self.lowerStmt(block);
-                }
-                return self.ctx.buildIntConst(self.i64_ty, 0);
+                return self.lowerComptimeValue(node_idx, self.checker.comptimeValue(node_idx));
             },
             .comptime_expr => |inner| {
                 const inner_node = self.arena.get(inner);
@@ -2246,7 +2218,7 @@ pub const Lowerer = struct {
                     }
                 }
                 const cv = self.checker.comptimeValue(node_idx);
-                if (cv != .none) return try self.lowerComptimeValue(cv);
+                if (cv != .none) return try self.lowerComptimeValue(node_idx, cv);
                 return self.lowerExpr(inner);
             },
             .comptime_call => |cc| return self.lowerComptimeCall(node_idx, cc),
@@ -4327,7 +4299,7 @@ pub const Lowerer = struct {
     fn lowerComptimeCall(self: *Lowerer, node_idx: NodeIdx, cc: anytype) !api.Value {
         const name = self.nameSlice(cc.name);
         const cv = self.checker.comptimeValue(node_idx);
-        if (cv != .none) return try self.lowerComptimeValue(cv);
+        if (cv != .none) return try self.lowerComptimeValue(node_idx, cv);
         if (std.mem.eql(u8, name, "assert")) return self.ctx.buildIntConst(self.i64_ty, 0);
         if (std.mem.eql(u8, name, "field")) {
             if (cc.args.indices.len == 2) {
@@ -4362,16 +4334,68 @@ pub const Lowerer = struct {
         return self.ctx.buildIntConst(self.i64_ty, 0);
     }
 
-    /// Turn a comptime value into a runtime constant (R23a).
-    fn lowerComptimeValue(self: *Lowerer, cv: anytype) !api.Value {
-        return switch (cv) {
-            .none => self.ctx.buildIntConst(self.i64_ty, 0),
-            .bool => |v| self.ctx.buildIntConst(self.bool_ty, if (v) 1 else 0),
-            .int => |v| self.ctx.buildIntConst(self.i64_ty, v),
-            .float => |v| self.ctx.buildFloatConst(self.f64_ty, v),
-            .string => |s| self.buildStringLiteral(s),
-            .type_value => self.ctx.buildIntConst(self.i64_ty, 0),
-        };
+    /// Materialize an evaluated value with its semantic result type. Aggregate
+    /// constants use the same address-shaped representation as literals.
+    fn lowerComptimeValue(self: *Lowerer, node_idx: NodeIdx, cv: ComptimeValue) !api.Value {
+        return self.lowerComptimeValueAs(node_idx, cv, self.exprType(node_idx));
+    }
+
+    fn lowerComptimeValueAs(self: *Lowerer, node_idx: NodeIdx, cv: ComptimeValue, ty: TypeIdx) !api.Value {
+        switch (cv) {
+            .none => return self.ctx.buildIntConst(self.i64_ty, 0),
+            .bool => |v| return self.ctx.buildIntConst(self.bool_ty, if (v) 1 else 0),
+            .int => |v| return self.ctx.buildIntConst(self.irTypeFor(ty), v),
+            .float => |v| return self.ctx.buildFloatConst(self.irTypeFor(ty), v),
+            .string => |s| return self.buildStringLiteral(s),
+            .type_value => return self.ctx.buildIntConst(self.i64_ty, 0),
+            .array => |elements| {
+                const sem = self.type_pool.get(ty);
+                if (sem != .array or elements.len != sem.array.size.?) {
+                    self.codegenError(node_idx, "comptime array result does not match its type", .{});
+                    return self.ctx.buildIntConst(self.i64_ty, 0);
+                }
+                const base = try self.allocVarSlot(ty);
+                const elem_ty = sem.array.elem;
+                const elem_size = self.aggregateByteSize(elem_ty);
+                for (elements, 0..) |element, i| {
+                    const value = try self.lowerComptimeValueAs(node_idx, element, elem_ty);
+                    const offset = try self.ctx.buildIntConst(self.i64_ty, @intCast(elem_size * @as(u64, @intCast(i))));
+                    const addr = try self.ctx.buildPtrAdd(self.ptr_ty, base, offset);
+                    if (self.isAggregateValue(elem_ty)) {
+                        try self.copyAggregate(addr, value, elem_ty);
+                    } else {
+                        _ = try self.ctx.buildStore(if (elem_size < 8) self.irTypeFor(elem_ty) else self.i64_ty, addr, value);
+                    }
+                }
+                return base;
+            },
+            .struct_value => |value_struct| {
+                const sem = self.type_pool.get(ty);
+                const decl_idx: NodeIdx = switch (sem) {
+                    .struct_type => |decl| decl,
+                    .applied_struct => |applied| applied.decl,
+                    else => {
+                        self.codegenError(node_idx, "comptime struct result does not match its type", .{});
+                        return self.ctx.buildIntConst(self.i64_ty, 0);
+                    },
+                };
+                if (decl_idx != value_struct.decl) {
+                    self.codegenError(node_idx, "comptime struct result does not match its declaration", .{});
+                    return self.ctx.buildIntConst(self.i64_ty, 0);
+                }
+                const base = try self.allocVarSlot(ty);
+                const fields = self.arena.get(decl_idx).struct_decl.fields.indices;
+                for (fields, 0..) |field_idx, i| {
+                    const field_name = self.nameSlice(self.arena.get(field_idx).field.name);
+                    const field_ty = self.checker.fieldTypeOf(ty, field_name) orelse continue;
+                    const value = try self.lowerComptimeValueAs(node_idx, value_struct.values[i], field_ty);
+                    const offset = try self.ctx.buildIntConst(self.i64_ty, @intCast(i * 8));
+                    const addr = try self.ctx.buildPtrAdd(self.ptr_ty, base, offset);
+                    _ = try self.ctx.buildStore(self.i64_ty, addr, value);
+                }
+                return base;
+            },
+        }
     }
 
     fn bindingType(self: *Lowerer, name: []const u8) ?TypeIdx {
@@ -5780,6 +5804,44 @@ test "lower: module constants and mutable globals use static data" {
     try std.testing.expect(std.mem.indexOf(u8, text, "global_addr @table") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "global_addr @counter") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "store") != null);
+}
+
+test "lower: comptime evaluator emits computed aggregate static data" {
+    var res = try checkLower(std.testing.allocator,
+        \\struct Pair { first: i32, second: i32 }
+        \\let count = comptime { 2 + 2 }
+        \\let lookup = comptime {
+        \\    mut values: [count]i32 = [0, 0, 0, 0]
+        \\    mut i: i32 = 0
+        \\    while i < count {
+        \\        values[i] = i * i
+        \\        i += 1
+        \\    }
+        \\    values
+        \\}
+        \\let pair = comptime {
+        \\    mut value = Pair{ .first = 5, .second = 0 }
+        \\    value.second = value.first + lookup[2]
+        \\    value
+        \\}
+        \\fn main() -> i32 {
+        \\    let local = comptime { lookup }
+        \\    let selected = match 4 {
+        \\        count => 40,
+        \\        comptime { 1 + 2 } => 30,
+        \\        _ => 0,
+        \\    }
+        \\    return local[3] + pair.second + selected
+        \\}
+    );
+    defer res.deinit();
+
+    var buf: [32768]u8 = undefined;
+    const text = res.text(&buf);
+    try std.testing.expect(std.mem.indexOf(u8, text, "global @count = const data [4, 0, 0, 0, 0, 0, 0, 0]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "global @lookup = const data [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "global @pair = const data [5, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "global_addr @pair") != null);
 }
 
 test "lower: as casts pick the conversion opcode per width and signedness" {

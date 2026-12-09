@@ -89,9 +89,9 @@ Terminals are the tokens of §2. Non-terminals in `<...>`.
 A top-level `let name = value` declares a module-level constant and a top-level
 `mut name: T = value` declares a module-level mutable global. Both use the same
 binding syntax and namespace as local bindings. A module-level binding requires
-an initializer, and that initializer must be a comptime-foldable expression
-(literals, scalar operators, arrays, structs, and the comptime builtins; see
-R51). A local binding shadows a global of the same name.
+an initializer, and that initializer must evaluate to a comptime value under
+R66 (including value-producing `comptime` blocks; see R51). A local binding
+shadows a global of the same name.
 
 One file = one module; module name is derived from its path (§ `imports.wfr`).
 
@@ -629,7 +629,27 @@ fn main() -> Result[i32, String] {
 <comptime_stmt> ::= <comptime_expr>                                -- statement position
 ```
 
-Comptime executes code during compilation (compile-time metaprogramming).
+Comptime executes code during compilation (compile-time metaprogramming). A
+block's trailing expression is its value. Its interpreter supports literals,
+arithmetic and comparisons, lexical `let`/`mut` bindings, assignment, `if`,
+`while`, array and struct construction, and field/index access. Bindings and
+other globals that already have comptime values may be read; runtime locals and
+runtime calls cannot. Array and struct results can initialize globals, integer
+results can determine array lengths and match-arm values, and a block used only
+for its side effects (such as `@assert`) emits no runtime statements.
+
+```
+let squares = comptime {
+    mut values: [4]i32 = [0, 0, 0, 0]
+    mut i: i32 = 0
+    while i < 4 {
+        values[i] = i * i
+        i += 1
+    }
+    values
+}
+```
+
 Comptime builtins are prefixed with `@` and are usable in comptime contexts.
 The roster is **final** (locked in ADR-0001):
 
