@@ -66,6 +66,7 @@ const ComptimeBinding = struct {
 };
 
 const comptime_step_limit: u32 = 100_000;
+const comptime_fn_depth_limit: u32 = 256;
 
 /// A lexical environment used only while interpreting a comptime block.
 /// Values are owned by the shared comptime arena, so a block's result remains
@@ -81,8 +82,8 @@ const ComptimeEnv = struct {
     }
 };
 
-const ComptimeControl = enum { normal, break_loop, continue_loop };
-const GlobalCheckState = enum { checking, checked };
+const ComptimeControl = enum { normal, break_loop, continue_loop, return_function };
+const DeclCheckState = enum { checking, checked };
 
 /// Local or region storage whose address is carried by a reference or an
 /// aggregate. `depth` is the lexical block depth of that storage, not of the
@@ -211,6 +212,8 @@ pub const SharedState = struct {
     instance_by_callee: std.AutoHashMapUnmanaged(NodeIdx, *GenericInstance) = .empty,
     comptime_values: std.AutoHashMapUnmanaged(NodeIdx, ComptimeBinding) = .empty,
     comptime_branches: std.AutoHashMapUnmanaged(NodeIdx, bool) = .empty,
+    global_check_states: std.AutoHashMapUnmanaged(NodeIdx, DeclCheckState) = .empty,
+    fn_check_states: std.AutoHashMapUnmanaged(NodeIdx, DeclCheckState) = .empty,
     /// Closure/fn-reference literals whose records must be allocated outside
     /// every region they escape. Shared so generic and foreign checkers publish
     /// the placement decision to the lowerer.
@@ -238,6 +241,8 @@ pub const SharedState = struct {
         self.instance_by_callee.deinit(self.allocator);
         self.comptime_values.deinit(self.allocator);
         self.comptime_branches.deinit(self.allocator);
+        self.global_check_states.deinit(self.allocator);
+        self.fn_check_states.deinit(self.allocator);
         self.region_escaping_fn_values.deinit(self.allocator);
         var info_it = self.generic_info.iterator();
         while (info_it.next()) |entry| {
@@ -296,9 +301,9 @@ pub const TypeChecker = struct {
     comptime_block_depth: u32 = 0,
     comptime_env: ?*ComptimeEnv = null,
     comptime_eval_depth: u32 = 0,
+    comptime_fn_depth: u32 = 0,
     comptime_steps: u32 = 0,
     comptime_limit_reported: bool = false,
-    global_check_states: std.AutoHashMapUnmanaged(NodeIdx, GlobalCheckState) = .empty,
     /// Distinguishes `&T` in type position from address-of in value position.
     in_type_ref: bool = false,
     /// Number of `unsafe` blocks enclosing the expression being typed (R50).
@@ -368,7 +373,7 @@ pub const TypeChecker = struct {
         resolver_scopes: *const scope_mod.ScopeStack,
         module_node: NodeIdx,
     ) TypeChecker {
-        return initInternal(allocator, arena, source, type_pool, diagnostics, resolver_scopes, 0, module_node, null, null);
+        return initInternal(allocator, arena, source, type_pool, diagnostics, resolver_scopes, 0, module_node, resolver_scopes, null);
     }
 
     pub fn initInGraph(
@@ -549,7 +554,6 @@ pub const TypeChecker = struct {
         self.computed_pointer_bindings.deinit(self.allocator);
         self.active_borrows.deinit(self.allocator);
         self.borrow_conflicts.deinit(self.allocator);
-        self.global_check_states.deinit(self.allocator);
         self.scopes.deinit();
         if (self.owns_state) {
             self.state.deinit();
@@ -559,14 +563,16 @@ pub const TypeChecker = struct {
 
     pub fn check(self: *TypeChecker) !void {
         definite_init.check(self.allocator, self.arena, self.source, self.diagnostics, self.module_node);
-        const mod = self.arena.get(self.module_node);
+        // Evaluating a global can instantiate a generic and grow the AST arena,
+        // so keep the declaration list by value rather than a module pointer.
+        const decls = self.arena.get(self.module_node).module.decls;
         // Publish every global's type before checking any function. Functions
         // may refer to globals declared later in the module, just as they may
         // call later functions.
-        for (mod.module.decls.indices) |decl_idx| {
+        for (decls.indices) |decl_idx| {
             if (self.arena.get(decl_idx).* == .let_stmt) try self.checkGlobalDecl(decl_idx);
         }
-        for (mod.module.decls.indices) |decl_idx| {
+        for (decls.indices) |decl_idx| {
             try self.checkDecl(decl_idx);
         }
     }
@@ -649,7 +655,7 @@ pub const TypeChecker = struct {
                     _ = self.genericInfoFor(decl_idx);
                     return;
                 }
-                try self.checkFnDecl(decl_idx);
+                try self.ensureFnDeclChecked(decl_idx);
             },
             .enum_decl => try self.checkEnumDecl(decl_idx),
             .test_decl => try self.checkTestDecl(decl_idx),
@@ -659,14 +665,14 @@ pub const TypeChecker = struct {
     }
 
     fn checkGlobalDecl(self: *TypeChecker, decl_idx: NodeIdx) anyerror!void {
-        if (self.global_check_states.contains(decl_idx)) return;
-        self.global_check_states.put(self.allocator, decl_idx, .checking) catch @panic("OOM");
+        if (self.state.global_check_states.contains(decl_idx)) return;
+        self.state.global_check_states.put(self.allocator, decl_idx, .checking) catch @panic("OOM");
 
         const l = self.arena.get(decl_idx).let_stmt;
         const init_idx = l.init_expr orelse {
             self.errorAt(decl_idx, "module-level binding '{s}' requires an initializer", .{self.nameSlice(l.name)});
             self.setNodeType(decl_idx, self.void_ty);
-            self.global_check_states.put(self.allocator, decl_idx, .checked) catch @panic("OOM");
+            self.state.global_check_states.put(self.allocator, decl_idx, .checked) catch @panic("OOM");
             return;
         };
 
@@ -688,7 +694,7 @@ pub const TypeChecker = struct {
         if (self.constantValue(init_idx) == .none) {
             self.errorAt(init_idx, "module-level initializer must be a comptime-foldable expression", .{});
         }
-        self.global_check_states.put(self.allocator, decl_idx, .checked) catch @panic("OOM");
+        self.state.global_check_states.put(self.allocator, decl_idx, .checked) catch @panic("OOM");
     }
 
     fn checkTestDecl(self: *TypeChecker, test_idx: NodeIdx) anyerror!void {
@@ -790,13 +796,27 @@ pub const TypeChecker = struct {
         self.loop_label_base = prev_loop_label_base;
     }
 
+    /// Type a function once, in its defining module. Global initializers can
+    /// evaluate a function before the ordinary declaration pass reaches it.
+    fn ensureFnDeclChecked(self: *TypeChecker, fn_idx: NodeIdx) anyerror!void {
+        if (self.state.fn_check_states.contains(fn_idx)) return;
+        self.state.fn_check_states.put(self.allocator, fn_idx, .checking) catch @panic("OOM");
+        if (self.definitionChecker(fn_idx)) |checker_value| {
+            var checker = checker_value;
+            defer checker.deinit();
+            try checker.checkFnDecl(fn_idx);
+        } else {
+            try self.checkFnDecl(fn_idx);
+        }
+        self.state.fn_check_states.put(self.allocator, fn_idx, .checked) catch @panic("OOM");
+    }
+
     // ========================================================================
     // Comptime generics and monomorphization (R19-R25)
     // ========================================================================
 
-    fn foreignChecker(self: *TypeChecker, decl_idx: NodeIdx) ?TypeChecker {
+    fn definitionChecker(self: *TypeChecker, decl_idx: NodeIdx) ?TypeChecker {
         const context = self.state.contextForDecl(decl_idx, self.arena) orelse return null;
-        if (context.node == self.module_node) return null;
         const shared_scopes = self.module_scopes orelse return null;
         return initInternal(
             self.allocator,
@@ -810,6 +830,12 @@ pub const TypeChecker = struct {
             shared_scopes,
             self.state,
         );
+    }
+
+    fn foreignChecker(self: *TypeChecker, decl_idx: NodeIdx) ?TypeChecker {
+        const context = self.state.contextForDecl(decl_idx, self.arena) orelse return null;
+        if (context.node == self.module_node) return null;
+        return self.definitionChecker(decl_idx);
     }
 
     /// The declared name of a declaration, for diagnostics and mangling.
@@ -1448,6 +1474,7 @@ pub const TypeChecker = struct {
             .unary_op => |u| return self.evalComptimeUnary(u),
             .binary_op => |b| return self.evalComptimeBinary(b),
             .cast_expr => |c| return self.evalComptimeCast(node_idx, c),
+            .call => |c| return self.evalComptimeFunctionCall(node_idx, c),
             .comptime_call => return self.evalComptimeCall(node_idx, node.comptime_call),
             .array_literal => |elements| {
                 const values = self.state.comptime_arena.allocator().alloc(ComptimeValue, elements.indices.len) catch @panic("OOM");
@@ -1501,13 +1528,91 @@ pub const TypeChecker = struct {
                 _ = self.evalComptimeBlock(node_idx, &value);
                 return value;
             },
-            .if_expr, .while_expr, .let_stmt, .expr_stmt, .break_stmt, .continue_stmt => {
+            .if_expr, .while_expr, .let_stmt, .return_stmt, .expr_stmt, .break_stmt, .continue_stmt => {
                 var value: ComptimeValue = .{ .none = {} };
                 _ = self.evalComptimeStmt(node_idx, &value);
                 return value;
             },
             else => return .{ .none = {} },
         }
+    }
+
+    /// Interpret a direct call to an ordinary function or a monomorphized
+    /// generic instance. Arguments are evaluated in the caller, while the body
+    /// runs in a fresh frame rooted in the function's defining module.
+    fn evalComptimeFunctionCall(self: *TypeChecker, node_idx: NodeIdx, c: anytype) ComptimeValue {
+        const inst = self.state.instance_by_callee.get(c.func);
+        var fn_idx: NodeIdx = .none;
+        if (inst) |generic| {
+            fn_idx = generic.clone;
+        } else {
+            const callee = self.arena.get(c.func);
+            const sym: ?scope_mod.Symbol = switch (callee.*) {
+                .identifier => |id| self.scopes.lookup(self.nameSlice(id), self.scopes.currentScope()),
+                .field_access => self.moduleFieldSymbol(c.func),
+                else => null,
+            };
+            const function = sym orelse return .{ .none = {} };
+            if (function.kind == .prelude_fn) {
+                self.errorAt(node_idx, "cannot call a runtime prelude function at comptime", .{});
+                return .{ .none = {} };
+            }
+            if (function.kind != .function) return .{ .none = {} };
+            fn_idx = function.decl_node;
+        }
+
+        const f = self.arena.get(fn_idx).fn_decl;
+        if (f.is_extern or f.body == .none) {
+            self.errorAt(node_idx, "extern function '{s}' cannot be called at comptime", .{self.nameSlice(f.name)});
+            return .{ .none = {} };
+        }
+        if (self.comptime_fn_depth >= comptime_fn_depth_limit) {
+            self.errorAt(node_idx, "comptime function evaluation exceeded the {d}-call depth limit", .{comptime_fn_depth_limit});
+            return .{ .none = {} };
+        }
+        if (inst == null) self.ensureFnDeclChecked(fn_idx) catch {};
+
+        if (c.args.indices.len != f.params.indices.len) return .{ .none = {} };
+        const arg_values = self.allocator.alloc(ComptimeValue, c.args.indices.len) catch @panic("OOM");
+        defer self.allocator.free(arg_values);
+        for (c.args.indices, 0..) |arg, i| {
+            arg_values[i] = self.evalComptime(arg);
+            if (arg_values[i] == .none) return .{ .none = {} };
+        }
+
+        var checker = self.definitionChecker(fn_idx) orelse return .{ .none = {} };
+        defer checker.deinit();
+        var env = ComptimeEnv{ .parent = null };
+        for (f.params.indices, 0..) |param_idx, i| {
+            const param = self.arena.get(param_idx).param;
+            env.bindings.put(
+                self.state.comptime_arena.allocator(),
+                checker.nameSlice(param.name),
+                arg_values[i],
+            ) catch @panic("OOM");
+        }
+
+        checker.comptime_env = &env;
+        checker.comptime_eval_depth = self.comptime_eval_depth;
+        checker.comptime_fn_depth = self.comptime_fn_depth + 1;
+        checker.comptime_steps = self.comptime_steps;
+        checker.comptime_limit_reported = self.comptime_limit_reported;
+        checker.constraint_failed = self.constraint_failed;
+        checker.in_comptime = true;
+
+        var result: ComptimeValue = .{ .none = {} };
+        const control = checker.evalComptimeStmt(f.body, &result);
+        self.comptime_steps = checker.comptime_steps;
+        self.comptime_limit_reported = checker.comptime_limit_reported;
+        self.constraint_failed = checker.constraint_failed;
+
+        if (control == .return_function) return result;
+        if (checker.getNodeType(fn_idx) != checker.void_ty and
+            !checker.comptime_limit_reported and !checker.constraint_failed)
+        {
+            self.errorAt(node_idx, "comptime function '{s}' completed without returning a value", .{self.nameSlice(f.name)});
+        }
+        return .{ .none = {} };
     }
 
     fn evalComptimeIdentifier(self: *TypeChecker, node_idx: NodeIdx, id: StringRef) ComptimeValue {
@@ -1518,11 +1623,11 @@ pub const TypeChecker = struct {
         const sym = self.scopes.lookup(name, self.scopes.currentScope()) orelse return .{ .none = {} };
         if (sym.kind != .global) return .{ .none = {} };
 
-        if (self.global_check_states.get(sym.decl_node) == .checking) {
+        if (self.state.global_check_states.get(sym.decl_node) == .checking) {
             self.errorAt(node_idx, "cyclic comptime evaluation of global '{s}'", .{name});
             return .{ .none = {} };
         }
-        if (!self.global_check_states.contains(sym.decl_node)) {
+        if (!self.state.global_check_states.contains(sym.decl_node)) {
             self.checkGlobalDecl(sym.decl_node) catch {};
         }
         const global = self.arena.get(sym.decl_node).let_stmt;
@@ -1661,6 +1766,10 @@ pub const TypeChecker = struct {
                 value.* = .{ .none = {} };
                 return .normal;
             },
+            .return_stmt => |r| {
+                value.* = if (r.value) |returned| self.evalComptime(returned) else .{ .none = {} };
+                return .return_function;
+            },
             .expr_stmt => |expr| {
                 value.* = self.evalComptime(expr.expr);
                 return .normal;
@@ -1689,6 +1798,7 @@ pub const TypeChecker = struct {
                     if (!condition.bool) break;
                     var discarded: ComptimeValue = .{ .none = {} };
                     const control = self.evalComptimeStmt(w.body, &discarded);
+                    if (control == .return_function) return control;
                     if (control == .break_loop) break;
                     if (self.comptime_limit_reported) break;
                 }
@@ -2608,7 +2718,7 @@ pub const TypeChecker = struct {
                 try self.checkMatchStmt(stmt_idx, m);
             },
             .fn_decl => {
-                try self.checkFnDecl(stmt_idx);
+                try self.ensureFnDeclChecked(stmt_idx);
             },
             else => {
                 _ = self.inferExprType(stmt_idx);
@@ -2762,7 +2872,7 @@ pub const TypeChecker = struct {
                     // type here lets the evaluator report that cycle instead
                     // of recursively inferring the same initializer forever.
                     if (sym.kind == .global and sym.type_idx == TypeIdx.none) {
-                        if (self.global_check_states.get(sym.decl_node) == .checking) {
+                        if (self.state.global_check_states.get(sym.decl_node) == .checking) {
                             return self.getNodeType(sym.decl_node);
                         }
                         self.checkGlobalDecl(sym.decl_node) catch {};
@@ -6227,18 +6337,71 @@ test "typecheck: immutable globals reject direct and exclusive-address writes" {
     try std.testing.expect(hasMessage(&through_reference.diagnostics, "exclusive reference to immutable global 'locked'"));
 }
 
-test "typecheck: module initializers must be comptime foldable" {
+test "typecheck: module initializers evaluate ordinary function calls" {
     var res = try runCheck(std.testing.allocator,
-        \\fn value() -> i32 { return 1 }
+        \\fn value() -> i32 { return 42 }
+        \\let answer = value()
+        \\fn main() -> i32 { return answer }
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(!res.diagnostics.hasErrors());
+}
+
+test "typecheck: module initializers reject extern calls" {
+    var res = try runCheck(std.testing.allocator,
+        \\extern fn value() -> i32
         \\let runtime = value()
         \\fn main() -> i32 { return runtime }
     );
-    defer {
-        res.arena.deinit();
-        res.type_pool.deinit();
-        res.diagnostics.deinit();
-    }
-    try std.testing.expect(hasMessage(&res.diagnostics, "comptime-foldable expression"));
+    defer deinitCheck(&res);
+    try std.testing.expect(hasMessage(&res.diagnostics, "extern function 'value' cannot be called at comptime"));
+}
+
+test "typecheck: comptime recursive functions compute array sizes and match patterns" {
+    var res = try runCheck(std.testing.allocator,
+        \\fn factorial(n: i32) -> i32 {
+        \\    if n <= 1 { return 1 }
+        \\    return n * factorial(n - 1)
+        \\}
+        \\let count = comptime factorial(4)
+        \\let values: [comptime factorial(3)]i32 = [1, 2, 3, 4, 5, 6]
+        \\fn main() -> i32 {
+        \\    let selected = match 24 {
+        \\        comptime factorial(4) => values[5],
+        \\        _ => 0,
+        \\    }
+        \\    return selected + count
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(!res.diagnostics.hasErrors());
+}
+
+test "typecheck: comptime evaluates monomorphized recursive generic calls" {
+    var res = try runCheck(std.testing.allocator,
+        \\fn sum_to[T](n: T) -> T {
+        \\    if n == 0 { return 0 }
+        \\    return n + sum_to(n - 1)
+        \\}
+        \\let count = comptime sum_to(4)
+        \\let values: [count]i32 = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        \\comptime {
+        \\    @assert(sum_to(4) == 10, "generic recursion failed")
+        \\}
+        \\fn main() -> i32 { return values[9] }
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(!res.diagnostics.hasErrors());
+}
+
+test "typecheck: comptime function recursion has a depth diagnostic" {
+    var res = try runCheck(std.testing.allocator,
+        \\fn recurse(n: i32) -> i32 { return recurse(n + 1) }
+        \\let invalid = comptime recurse(0)
+        \\fn main() -> i32 { return 0 }
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(hasMessage(&res.diagnostics, "comptime function evaluation exceeded the 256-call depth limit"));
 }
 
 test "typecheck: comptime blocks compute globals array sizes and match patterns" {

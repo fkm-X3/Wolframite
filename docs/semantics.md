@@ -553,14 +553,26 @@ A generic param is constrained **by the comptime code that mentions it**.
   does not alias the binding's storage. Omitted struct fields use the same zero-value
   initialization as runtime struct literals when that value is representable at comptime.
 - **R66a (evaluation boundary and uses).** A comptime block reads only its own bindings and
-  comptime globals, never runtime locals. Ordinary function calls, address-of, and other
-  runtime-only operations have no comptime value. Scalar and aggregate results may initialize
-  module globals and may be materialized as local constants; integer results may be array
-  lengths and integer match-arm values. A comptime-only statement emits no runtime code.
-  Non-constant results, invalid conditions, out-of-bounds accesses, division by zero, global
-  dependency cycles, and evaluation beyond 100,000 interpreter steps are compile errors with
-  source locations. `@assert` uses the same evaluator, so a false condition rejects the
-  compilation and its optional message is preserved.
+  comptime globals, never runtime locals. Address-of and other runtime-only operations have no
+  comptime value. Direct calls to ordinary functions follow R66b; extern functions, runtime
+  prelude functions, and indirect fn-value calls are not comptime-evaluable. Scalar and
+  aggregate results may initialize module globals and may be materialized as local constants;
+  integer results may be array lengths and integer match-arm values. A comptime-only statement
+  emits no runtime code. Non-constant results, invalid conditions, out-of-bounds accesses,
+  division by zero, global dependency cycles, and evaluation beyond 100,000 interpreter steps
+  are compile errors with source locations. `@assert` uses the same evaluator, so a false
+  condition rejects the compilation and its optional message is preserved.
+- **R66b (comptime function evaluation).** A direct call to an ordinary, non-extern function is
+  interpreted by the same evaluator. Arguments evaluate once, left to right, in the caller. The
+  callee then executes in a fresh lexical frame containing only its parameters, local bindings,
+  and visible comptime globals; caller locals are never captured. `return` exits that frame and
+  propagates through nested blocks, branches, and loops. A non-void comptime call whose body
+  completes without returning is a compile error. Generic calls execute the cached,
+  monomorphized clone after type-argument substitution and constraint checking, so recursive
+  instances and results used by enclosing generic computations follow R19–R25. Function
+  recursion is limited to 256 nested calls in addition to the shared 100,000-step budget;
+  exceeding either limit is a source diagnostic. Cross-module calls execute with the callee's
+  defining module scope and source locations.
 
 ### 7.6 Type-argument inference — R24
 
@@ -1251,7 +1263,7 @@ Each `docs/syntax.md` surface construct and its binding rule:
 | `match` exhaustiveness with `?` | R28b |
 | comptime generics `first[T]` | R19–R25 |
 | `@hasField`/`@sizeOf`/`@field`/`@typeOf`/`@alignOf`/`@assert` constraints | R23 |
-| comptime blocks, aggregate values, static initializers, array lengths, and match values | R66–R66a |
+| comptime blocks, function evaluation, aggregate values, static initializers, array lengths, and match values | R66–R66b |
 | structs as pure data, aggregates | R1, R17, R18, R54–R56c |
 | aggregate bulk copies and zero initialization | R54–R54c |
 | aggregate argument register classes and caller-owned large copies | R56–R56c |

@@ -632,9 +632,13 @@ fn main() -> Result[i32, String] {
 Comptime executes code during compilation (compile-time metaprogramming). A
 block's trailing expression is its value. Its interpreter supports literals,
 arithmetic and comparisons, lexical `let`/`mut` bindings, assignment, `if`,
-`while`, array and struct construction, and field/index access. Bindings and
-other globals that already have comptime values may be read; runtime locals and
-runtime calls cannot. Array and struct results can initialize globals, integer
+`while`, array and struct construction, and field/index access. Direct calls to
+ordinary functions are interpreted in fresh parameter/local frames, including
+recursive and monomorphized generic calls; `return` exits the current comptime
+function. Recursion is limited to 256 nested calls, with a shared 100,000-step
+evaluation budget. Bindings and other globals that already have comptime values
+may be read; runtime locals, extern or runtime-prelude calls, and indirect
+fn-value calls cannot. Array and struct results can initialize globals, integer
 results can determine array lengths and match-arm values, and a block used only
 for its side effects (such as `@assert`) emits no runtime statements.
 

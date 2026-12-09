@@ -296,6 +296,53 @@ test "module graph: recursive imports share one arena and bind aliases" {
     try std.testing.expectEqual(import_decl, alias.decl_node);
 }
 
+test "module graph: comptime calls evaluate in the defining module" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestFile(tmp.dir, "main.wfr",
+        \\import math as m
+        \\let count = comptime m.triangular(3)
+        \\let values: [count]i32 = [1, 2, 3, 4, 5, 6]
+        \\fn main() -> i32 {
+        \\    return match 6 {
+        \\        comptime m.triangular(3) => values[5],
+        \\        _ => 0,
+        \\    }
+        \\}
+    );
+    try writeTestFile(tmp.dir, "math.wfr",
+        \\fn triangular(n: i32) -> i32 {
+        \\    if n <= 0 { return 0 }
+        \\    return n + triangular(n - 1)
+        \\}
+    );
+
+    var diagnostics = diag.Diagnostics.init(std.testing.allocator);
+    diagnostics.owns_messages = true;
+    defer diagnostics.deinit();
+    var graph = ModuleGraph.init(std.testing.allocator, &diagnostics);
+    defer graph.deinit();
+    try graph.load(std.testing.io, tmp.dir, "main.wfr");
+
+    for (graph.modules.items) |module| {
+        var checker = typecheck_mod.TypeChecker.initInGraphShared(
+            std.testing.allocator,
+            &graph.arena,
+            module.source,
+            &graph.type_pool,
+            &diagnostics,
+            &graph.scopes,
+            module.scope,
+            module.node,
+            module.source_id,
+            &graph.semantic_state,
+        );
+        defer checker.deinit();
+        try checker.check();
+    }
+    try std.testing.expect(!diagnostics.hasErrors());
+}
+
 test "module graph: nested imports bind final components and aliases" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

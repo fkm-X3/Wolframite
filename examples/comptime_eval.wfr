@@ -3,6 +3,20 @@ struct Pair {
     second: i32,
 }
 
+fn factorial(n: i32) -> i32 {
+    if n <= 1 { return 1 }
+    return n * factorial(n - 1)
+}
+
+fn sum_to[T](n: T) -> T {
+    if n == 0 { return 0 }
+    return n + sum_to(n - 1)
+}
+
+let factorial_four = comptime factorial(4)
+let generic_sum = comptime sum_to(4)
+let computed: [comptime factorial(3)]i32 = [1, 2, 3, 4, 5, 6]
+
 let count = comptime {
     let base = 2
     let extra = if base == 2 { 2 } else { 0 }
@@ -28,6 +42,8 @@ let pair = comptime {
 comptime {
     @assert(count == 4, "comptime count evaluation failed")
     @assert(lookup[3] == 9, "comptime lookup evaluation failed")
+    @assert(factorial_four == 24, "recursive comptime function failed")
+    @assert(generic_sum == 10, "generic comptime function failed")
 }
 
 fn classify(value: i32) -> i32 {
@@ -52,6 +68,12 @@ fn main() -> i32 {
     let local_squares = comptime { lookup }
     let local_pair = comptime { pair }
     if local_squares[2] != 4 || local_pair.second != 9 { return 8 }
+
+    let selected = match 24 {
+        comptime factorial(4) => computed[5],
+        _ => 0,
+    }
+    if selected != 6 || factorial_four != 24 || generic_sum != 10 { return 9 }
 
     print("comptime ok")
     return 0
