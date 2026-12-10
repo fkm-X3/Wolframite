@@ -1229,6 +1229,15 @@ pub const Parser = struct {
                 // nests as `(a |> f) |> g`, so `prec + 1` keeps the next `|>`
                 // out of this right-hand side.
                 const right = self.parseExpr(prec + 1) orelse return left;
+                // Propagation applies after the pipeline has been desugared:
+                // `x |> f()?` is `(x |> f())?`, not `x |> (f()?)`. Keeping
+                // that normalization in the AST lets typing and lowering use
+                // their ordinary pipeline and propagation paths.
+                if (self.arena.get(right).* == .try_propagate) {
+                    const operand = self.arena.get(right).try_propagate;
+                    const piped = self.appendNode(.{ .pipeline = .{ .lhs = left, .rhs = operand } });
+                    return self.appendNode(.{ .try_propagate = piped });
+                }
                 return self.appendNode(.{ .pipeline = .{ .lhs = left, .rhs = right } });
             },
             .as_kw => {
@@ -2797,12 +2806,17 @@ test "parser: pipe with propagation and a following stage" {
     defer res.arena.deinit();
     const body = res.arena.get(declAt(&res, 0).fn_decl.body);
     const first = res.arena.get(res.arena.get(body.block.stmts.indices[0]).let_stmt.init_expr orelse return error.TestUnexpectedNull);
-    try std.testing.expectEqual(@as(std.meta.Tag(Node), .try_propagate), tagOf(res.arena.get(first.pipeline.rhs)));
+    try std.testing.expectEqual(@as(std.meta.Tag(Node), .try_propagate), tagOf(first));
+    const first_pipe = res.arena.get(first.try_propagate);
+    try std.testing.expectEqual(@as(std.meta.Tag(Node), .pipeline), tagOf(first_pipe));
+    try std.testing.expectEqual(@as(std.meta.Tag(Node), .call), tagOf(res.arena.get(first_pipe.pipeline.rhs)));
     const second = res.arena.get(res.arena.get(body.block.stmts.indices[1]).let_stmt.init_expr orelse return error.TestUnexpectedNull);
     try std.testing.expectEqual(@as(std.meta.Tag(Node), .pipeline), tagOf(second));
-    const inner = res.arena.get(second.pipeline.lhs);
+    const propagated = res.arena.get(second.pipeline.lhs);
+    try std.testing.expectEqual(@as(std.meta.Tag(Node), .try_propagate), tagOf(propagated));
+    const inner = res.arena.get(propagated.try_propagate);
     try std.testing.expectEqual(@as(std.meta.Tag(Node), .pipeline), tagOf(inner));
-    try std.testing.expectEqual(@as(std.meta.Tag(Node), .try_propagate), tagOf(res.arena.get(inner.pipeline.rhs)));
+    try std.testing.expectEqual(@as(std.meta.Tag(Node), .call), tagOf(res.arena.get(inner.pipeline.rhs)));
 }
 
 test "parser: pipe in a struct initializer field" {

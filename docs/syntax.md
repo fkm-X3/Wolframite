@@ -598,7 +598,9 @@ add(v1, v2)   ≡  v1 |> add(v2)        // no hole: piped value is argument 0
 
 With a single `_`-hole the piped value replaces the hole; without a hole it prepends as
 argument 0; against a bare fn name it is application. `|>` is the syntactic form of the
-prelude `pipe(x, f)` (R30f), which is the first-class form.
+prelude `pipe(x, f)` (R30f), which is the first-class form. A trailing `?` applies after
+the pipeline desugaring: `x |> f()?` means `(x |> f())?`, and each propagated stage in a
+chain feeds its success payload into the next stage.
 
 ### 4.13 Error propagation `?`
 
@@ -609,9 +611,10 @@ expr '?'    -- postfix, tightest binding (with calls/index/field)
 ```
 
 `x?` unwraps `Result[T, E]`/`Option[T]` in expression position: on `Err`/`None` it
-returns early from the enclosing fn (branch-to-return at codegen); on `Ok(v)`/`Some(v)`
-it evaluates to `v`. Guardrail: the enclosing fn return type must be a
-`Result`/`Option`.
+returns early from the enclosing fn or closure (branch-to-return at codegen); on
+`Ok(v)`/`Some(v)` it evaluates to `v`. The enclosing return type must be the same
+`Result`/`Option` enum or `void`. In a void function the error value is discarded and the
+error edge is an early unit return. Propagation outside a function or closure is illegal.
 
 ```wfr
 fn load_config() -> Result[Config, String] { ... }
@@ -1010,6 +1013,7 @@ The grammar above is the target for every rewritten example:
 | `closures.wfr` (new) | `\|x\| expr`, `\|x\|\{...\}`, captures, fn values, closure→`fn(T)->U` |
 | `composition.wfr` (new) | `compose`, `curry`, `id`, `pipe`, fn-type params |
 | `result_errors.wfr` (new) | `Result`, `match`, `?`, `Ok`/`Err` construction |
+| `error_propagation.wfr` | void early returns, `?` in match arms and closures, chained propagation, multi-stage pipelines |
 | `pipeline.wfr` (new) | `\|>`, chained pipelines, hole `_` |
 | `pointers.wfr` | references, dereference, address-of, pointer arithmetic and comparison |
 | `unsafe.wfr` (new) | `unsafe { ... }` blocks, computed-pointer dereference inside `unsafe`, checked indexing beside unsafe code |
@@ -1040,8 +1044,8 @@ The grammar above is the target for every rewritten example:
    (`io.print(x)`, `path.join("a","b")`) is module-qualified access — kept. `.` after a value
    is **field access only** (method-dispatch semantics are removed); `d.speak()` therefore
    stops meaning "call a method on `d`" and is parsed as field access `d.speak` followed by a
-   call, which the semantic passes reject — writers use free calls (`speak(d)`) or the
-   pipeline (`d |> speak`).
+   call. It is valid only when that field contains a fn value; other fields are not callable.
+   Ordinary operations use free calls (`speak(d)`) or the pipeline (`d |> speak`).
 8. **Precedence guarantees**: pipeline is loosest (below assignment); `range` binds looser
    than assignment so `for i in 0..n` parses as a range; fn-arrow params bind loosest on the
    right of `->` so `fn(A, B) -> C` never swallows commas.

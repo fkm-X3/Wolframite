@@ -4437,7 +4437,7 @@ pub const TypeChecker = struct {
             if (self.type_pool.get(e) == .function) {
                 const ef = self.type_pool.get(e).function;
                 expected_params = ef.param_types;
-                if (ef.return_type != self.void_ty) expected_ret = ef.return_type;
+                expected_ret = ef.return_type;
             }
         }
         if (expected_params.len != 0 and expected_params.len != cl.params.indices.len) {
@@ -5444,10 +5444,10 @@ pub const TypeChecker = struct {
     /// Type `x?` (R26-R29). The operand must be a two-variant enum with a
     /// single-payload success variant and a 0-or-1-field error variant; the
     /// expression has the success payload's type. The enclosing fn/closure must
-    /// return an instance of the same enum declaration (R27a) — that enum is the
-    /// branch-to-return target of R28. The instance's type arguments are
-    /// substituted into the payload (R27b), so `Result[i32, string]?` has the
-    /// type `i32`.
+    /// either return an instance of the same enum declaration or return void;
+    /// the latter discards the error and takes an early unit return (R27a/R27e).
+    /// The instance's type arguments are substituted into the payload (R27b),
+    /// so `Result[i32, string]?` has the type `i32`.
     fn inferPropagate(self: *TypeChecker, expr_idx: NodeIdx, operand: NodeIdx) TypeIdx {
         if (self.in_comptime) {
             self.errorAt(expr_idx, "'?' cannot propagate at comptime", .{});
@@ -5473,16 +5473,22 @@ pub const TypeChecker = struct {
         };
         self.checkEscapePropagation(expr_idx, operand, shape.error_payload_ty);
 
-        // R27a: the enclosing fn/closure must return an instance of the same
-        // enum declaration so its error branch can `return` that enum. R29a: in
-        // a closure whose return type is still being inferred, `?` fixes it to
-        // the operand's enum (first-wins, so an earlier `return` already
-        // settled it).
+        if (!self.in_function) {
+            self.errorAt(expr_idx, "'?' requires an enclosing function or closure", .{});
+            return shape.success_payload_ty;
+        }
+
+        // R27a: a non-void enclosing fn/closure must return an instance of the
+        // same enum declaration so its error branch can `return` that enum.
+        // R29a: in a closure whose return type is still being inferred, `?`
+        // fixes it to the operand's enum (first-wins, so an earlier `return`
+        // already settled it). A fixed void return instead propagates by
+        // leaving early without a value and discarding the error.
         const enclosing = self.pendingResolved(self.fn_ret_type);
         if (self.isInferred(enclosing)) {
             self.resolvePlaceholder(self.fn_ret_type, operand_ty);
-        } else if (!self.isEnumDecl(enclosing, enum_node)) {
-            self.errorAt(expr_idx, "'?' requires the enclosing function to return the same Result/Option type", .{});
+        } else if (enclosing != self.void_ty and !self.isEnumDecl(enclosing, enum_node)) {
+            self.errorAt(expr_idx, "'?' requires the enclosing function to return the same Result/Option type or void", .{});
         }
         return shape.success_payload_ty;
     }
@@ -8460,15 +8466,31 @@ test "typecheck: `?` requires the enclosing fn to return the same enum" {
     try std.testing.expect(hasMessage(&res.diagnostics, "'?' requires the enclosing function to return the same Result/Option type"));
 }
 
-test "typecheck: `?` in a void fn is rejected" {
+test "typecheck: `?` in void fns and closures uses an early unit return" {
     var res = try runCheck(std.testing.allocator,
-        \\fn f(r: Result[i32, String]) {
+        \\fn consume(r: Result[i32, String]) {
         \\    let x = r?
+        \\}
+        \\fn main() -> i32 {
+        \\    let f: fn(Result[i32, String]) -> void = |r| {
+        \\        let x = r?
+        \\    }
+        \\    consume(Ok(1))
+        \\    f(Err("stop"))
+        \\    return 0
         \\}
     );
     defer deinitCheck(&res);
+    try std.testing.expect(!res.diagnostics.hasErrors());
+}
+
+test "typecheck: `?` outside a function or closure is rejected" {
+    var res = try runCheck(std.testing.allocator,
+        \\let value = Ok(1)?
+    );
+    defer deinitCheck(&res);
     try std.testing.expect(res.diagnostics.hasErrors());
-    try std.testing.expect(hasMessage(&res.diagnostics, "enclosing function"));
+    try std.testing.expect(hasMessage(&res.diagnostics, "'?' requires an enclosing function or closure"));
 }
 
 test "typecheck: `?` on a non-enum value is rejected" {

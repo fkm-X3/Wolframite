@@ -21,6 +21,7 @@
 const std = @import("std");
 const api = @import("Tungsten").api;
 const ferro = @import("Tungsten").ferro;
+const verify_ir_mod = @import("Tungsten").verify_ir;
 const ast = @import("../parser/ast.zig");
 const diag = @import("../diagnostics.zig");
 const types_mod = @import("../semantic/types.zig");
@@ -332,6 +333,9 @@ pub const Lowerer = struct {
     sret_slot: ?api.Value = null,
     /// The return type of the current function when sret is active.
     sret_ty: ?TypeIdx = null,
+    /// Semantic return type of the function whose body is being lowered.
+    /// Propagation uses it to choose between an enum return and a unit return.
+    current_ret_ty: TypeIdx,
 
     pub fn init(
         gpa: Allocator,
@@ -396,6 +400,7 @@ pub const Lowerer = struct {
             .active_regions = .empty,
             .loop_targets = .empty,
             .test_mode = test_mode,
+            .current_ret_ty = checker.void_ty,
         };
         self.ptr_ty = try ctx.ptrType(self.i64_ty);
         self.strings = string_mod.LiteralPool.initModule(gpa, ctx, module_id);
@@ -721,6 +726,7 @@ pub const Lowerer = struct {
         self.block_terminated = false;
         self.sret_slot = null;
         self.sret_ty = null;
+        self.current_ret_ty = self.checker.void_ty;
 
         const entry = try self.ctx.appendBlock();
         self.setBlock(entry);
@@ -742,6 +748,7 @@ pub const Lowerer = struct {
             .decl => |decl_idx| {
                 const f = self.arena.get(decl_idx).fn_decl;
                 const ret_ty = self.checker.nodeType(decl_idx);
+                self.current_ret_ty = ret_ty;
                 const sret: bool = self.needsSret(ret_ty);
                 // Visible parameters follow the hidden env parameter (`main`
                 // is exempt). A large aggregate's hidden return slot comes
@@ -1441,6 +1448,7 @@ pub const Lowerer = struct {
     /// Set up the hidden return slot of a lifted function and return the first
     /// visible parameter index. Lifted functions always have env at slot zero.
     fn configureLiftedReturn(self: *Lowerer, ret_ty: TypeIdx) !u32 {
+        self.current_ret_ty = ret_ty;
         if (!self.needsSret(ret_ty)) return 1;
         self.sret_slot = self.ctx.getParam(1);
         self.sret_ty = ret_ty;
@@ -1880,6 +1888,8 @@ pub const Lowerer = struct {
     fn lowerDenseMatchInt(self: *Lowerer, node_idx: NodeIdx, scrutinee: api.Value, want_value: bool, dense: []const DenseIntArm) !api.Value {
         var bodies = std.ArrayList(api.BasicBlockIdx).empty;
         defer bodies.deinit(self.gpa);
+        var body_blocks = std.ArrayList(api.BasicBlockIdx).empty;
+        defer body_blocks.deinit(self.gpa);
         var body_vals = std.ArrayList(api.Value).empty;
         defer body_vals.deinit(self.gpa);
         var terminated_flags = std.ArrayList(bool).empty;
@@ -1887,6 +1897,7 @@ pub const Lowerer = struct {
 
         for (dense) |_| {
             try bodies.append(self.gpa, try self.ctx.appendBlock());
+            try body_blocks.append(self.gpa, undefined);
             try terminated_flags.append(self.gpa, false);
         }
         const merge = try self.ctx.appendBlock();
@@ -1901,6 +1912,7 @@ pub const Lowerer = struct {
                 try self.lowerStmt(arm.match_arm.body);
             }
             terminated_flags.items[i] = self.block_terminated;
+            body_blocks.items[i] = self.current_block;
             if (!self.block_terminated) _ = try self.ctx.buildBr(merge);
         }
 
@@ -1910,7 +1922,7 @@ pub const Lowerer = struct {
         defer incoming.deinit(self.gpa);
         for (dense, 0..) |_, i| {
             if (!terminated_flags.items[i]) {
-                try incoming.append(self.gpa, .{ .value = body_vals.items[i], .block = bodies.items[i] });
+                try incoming.append(self.gpa, .{ .value = body_vals.items[i], .block = body_blocks.items[i] });
             }
         }
         if (incoming.items.len == 0) return self.ctx.buildIntConst(self.i64_ty, 0);
@@ -2005,6 +2017,10 @@ pub const Lowerer = struct {
                 try self.lowerStmt(arm.match_arm.body);
             }
             terminated_flags.items[i] = self.block_terminated;
+            // The arm value may be produced after nested control flow (for
+            // example the success edge of `?`). Its phi predecessor is the
+            // block that actually branches to the merge, not the arm entry.
+            body_blocks.items[i] = self.current_block;
             if (!self.block_terminated) _ = try self.ctx.buildBr(merge);
         }
 
@@ -2108,6 +2124,10 @@ pub const Lowerer = struct {
                 try self.lowerStmt(arm.match_arm.body);
             }
             terminated_flags.items[i] = self.block_terminated;
+            // The arm value may be produced after nested control flow (for
+            // example the success edge of `?`). Its phi predecessor is the
+            // block that actually branches to the merge, not the arm entry.
+            body_blocks.items[i] = self.current_block;
             if (!self.block_terminated) _ = try self.ctx.buildBr(merge);
             try self.popLocalScope(local_marker);
         }
@@ -2182,7 +2202,12 @@ pub const Lowerer = struct {
             .call => |c| return self.lowerCall(node_idx, c),
             .field_access => |fa| {
                 if (try self.lowerFieldAddr(node_idx, fa)) |addr| {
-                    if (self.isAggregateValue(self.exprType(node_idx))) return addr;
+                    // Struct fields occupy one slot. Aggregates (including fn
+                    // values) are stored as pointers in that slot, so reading
+                    // the field loads the pointer rather than returning the
+                    // address of the slot itself. Lvalue and address-of paths
+                    // still use `addr` directly.
+                    if (self.isAggregateValue(self.exprType(node_idx))) return self.ctx.buildLoad(self.i64_ty, addr);
                     return self.ctx.buildLoad(self.irTypeFor(self.exprType(node_idx)), addr);
                 }
                 return self.ctx.buildIntConst(self.i64_ty, 0);
@@ -2267,6 +2292,10 @@ pub const Lowerer = struct {
         try self.popLocalScope(local_marker);
 
         if (has_value) return last_val;
+        // A statement-only block that returned has no value and must not grow
+        // a dummy instruction after its terminator. Callers observe
+        // `block_terminated` and do not consume this sentinel.
+        if (self.block_terminated) return .none;
         return self.ctx.buildIntConst(self.i64_ty, 0);
     }
 
@@ -2374,11 +2403,12 @@ pub const Lowerer = struct {
     }
 
     /// Lower `x?` (R28): load the operand's tag, branch to a propagate block on
-    /// the error variant and to an ok block otherwise. The propagate block
-    /// rebuilds the enclosing function's enum from the error payload (or the
-    /// bare error variant), runs the defers it unwinds, and returns it; the ok
-    /// block loads the success payload, which is the value of the expression.
-    /// The propagate path terminates, so no phi is needed.
+    /// the error variant and to an ok block otherwise. In an enum-returning
+    /// function the propagate block rebuilds and returns that enum; in a void
+    /// function it discards the error and returns unit. Both paths run the
+    /// cleanup they unwind. The ok block loads the success payload, which is
+    /// the value of the expression. The propagate path terminates, so no phi
+    /// is needed.
     fn lowerPropagate(self: *Lowerer, node_idx: NodeIdx, inner: NodeIdx) !api.Value {
         const operand = try self.lowerExpr(inner);
         const operand_ty = self.exprType(inner);
@@ -2411,21 +2441,28 @@ pub const Lowerer = struct {
         const ok_b = try self.ctx.appendBlock();
         _ = try self.ctx.buildCondBr(is_err, propagate_b, ok_b);
 
-        // Error path: construct the error variant of the enclosing return enum
-        // and return it. The operand and the enclosing function share the enum
-        // declaration (R27a), so the variant's index and payload layout match.
         self.setBlock(propagate_b);
-        const err_value = try self.ctx.buildAllocaBytes(self.ptr_ty, enumSizeFor(shape.error_field_count));
-        _ = try self.ctx.buildStore(self.i64_ty, err_value, try self.ctx.buildIntConst(self.i64_ty, @intCast(shape.error_index)));
-        if (shape.error_field_count == 1) {
-            const src_addr = try self.ctx.buildPtrAdd(self.ptr_ty, operand, try self.ctx.buildIntConst(self.i64_ty, @intCast(enumPayloadOffset(0))));
-            const payload = try self.ctx.buildLoad(self.i64_ty, src_addr);
-            const dst_addr = try self.ctx.buildPtrAdd(self.ptr_ty, err_value, try self.ctx.buildIntConst(self.i64_ty, @intCast(enumPayloadOffset(0))));
-            _ = try self.ctx.buildStore(self.i64_ty, dst_addr, payload);
+        if (self.type_pool.get(self.current_ret_ty) == .void) {
+            // A void function has no error value to return: propagation simply
+            // leaves early after unwinding everything the early exit crosses.
+            try self.emitDefersFrom(0);
+            try self.emitRegionResetsFrom(0);
+            _ = try self.ctx.buildRetVoid();
+        } else {
+            // The operand and the enclosing function share the enum declaration
+            // (R27a), so the variant's index and payload layout match.
+            const err_value = try self.ctx.buildAllocaBytes(self.ptr_ty, enumSizeFor(shape.error_field_count));
+            _ = try self.ctx.buildStore(self.i64_ty, err_value, try self.ctx.buildIntConst(self.i64_ty, @intCast(shape.error_index)));
+            if (shape.error_field_count == 1) {
+                const src_addr = try self.ctx.buildPtrAdd(self.ptr_ty, operand, try self.ctx.buildIntConst(self.i64_ty, @intCast(enumPayloadOffset(0))));
+                const payload = try self.ctx.buildLoad(self.i64_ty, src_addr);
+                const dst_addr = try self.ctx.buildPtrAdd(self.ptr_ty, err_value, try self.ctx.buildIntConst(self.i64_ty, @intCast(enumPayloadOffset(0))));
+                _ = try self.ctx.buildStore(self.i64_ty, dst_addr, payload);
+            }
+            try self.emitDefersFrom(0);
+            try self.emitRegionResetsFrom(0);
+            _ = try self.ctx.buildRet(err_value);
         }
-        try self.emitDefersFrom(0);
-        try self.emitRegionResetsFrom(0);
-        _ = try self.ctx.buildRet(err_value);
         self.terminated();
 
         // Success path: the payload is the value of `x?`.
@@ -6712,6 +6749,139 @@ test "lower: a tail `?` closure re-wraps the payload into the return enum" {
         idx = pos + 4;
     }
     try std.testing.expectEqual(@as(usize, 2), rets);
+}
+
+test "lower: void propagation returns unit after running defers" {
+    var res = try checkLower(std.testing.allocator,
+        \\fn consume(result: Result[i32, String]) {
+        \\    defer assert(true)
+        \\    let value = result?
+        \\}
+        \\fn main() -> i32 {
+        \\    consume(Ok(1))
+        \\    return 0
+        \\}
+    );
+    defer res.deinit();
+
+    var buf: [8192]u8 = undefined;
+    const text = res.text(&buf);
+    const start = std.mem.indexOf(u8, text, "fn @consume()").?;
+    const rest = text[start..];
+    const end = std.mem.indexOf(u8, rest, "\n}\n").?;
+    const body = rest[0..end];
+    const deferred = std.mem.indexOf(u8, body, "extern_call wfr_std_assert(").?;
+    const error_ret = std.mem.indexOfPos(u8, body, deferred, "ret_void").?;
+    const fallthrough_ret = std.mem.indexOfPos(u8, body, error_ret + 1, "ret_void").?;
+    try std.testing.expect(std.mem.indexOf(u8, body, "cond_br") != null);
+    try std.testing.expect(deferred < error_ret);
+    try std.testing.expect(error_ret < fallthrough_ret);
+    try std.testing.expect(std.mem.indexOf(u8, body, "ret %") == null);
+}
+
+test "lower: match arm propagation gives phi the actual success predecessor" {
+    var res = try checkLower(std.testing.allocator,
+        \\fn choose(first: Result[i32, String], second: Result[i32, String]) -> Result[i32, String] {
+        \\    return match first {
+        \\        Ok(value) => Ok(value + second?),
+        \\        Err(error) => Err(error),
+        \\    }
+        \\}
+        \\fn choose_int(value: i32, second: Result[i32, String]) -> Result[i32, String] {
+        \\    return match value {
+        \\        0 => Ok(0),
+        \\        _ => Ok(second?),
+        \\    }
+        \\}
+        \\fn choose_dense(value: i32, second: Result[i32, String]) -> Result[i32, String] {
+        \\    return match value {
+        \\        0 => Ok(0),
+        \\        1 => Ok(1),
+        \\        2 => Ok(2),
+        \\        3 => Ok(3),
+        \\        4 => Ok(4),
+        \\        5 => Ok(5),
+        \\        6 => Ok(6),
+        \\        7 => Ok(second?),
+        \\    }
+        \\}
+        \\fn main() -> i32 { return 0 }
+    );
+    defer res.deinit();
+
+    var verifier = verify_ir_mod.init(std.testing.allocator, &res.ctx.module);
+    defer verify_ir_mod.deinit(&verifier);
+    _ = try verify_ir_mod.verifyAll(&verifier);
+    for (verifier.reports.items) |report| {
+        try std.testing.expect(std.mem.indexOf(u8, report.message, "not a predecessor") == null);
+    }
+}
+
+test "lower: propagation wraps each completed pipeline stage" {
+    var res = try checkLower(std.testing.allocator,
+        \\fn read(value: i32) -> Result[i32, String] { return Ok(value) }
+        \\fn piped(value: i32) -> Result[i32, String] {
+        \\    let item = value |> read()? |> read?
+        \\    return Ok(item)
+        \\}
+        \\fn main() -> i32 { return 0 }
+    );
+    defer res.deinit();
+
+    var buf: [8192]u8 = undefined;
+    const text = res.text(&buf);
+    const start = std.mem.indexOf(u8, text, "fn @piped()").?;
+    const rest = text[start..];
+    const end = std.mem.indexOf(u8, rest, "\n}\n").?;
+    const body = rest[0..end];
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, body, "cond_br"));
+    try std.testing.expect(std.mem.indexOf(u8, body, "call @fn0(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "call_ptr") != null);
+
+    var verifier = verify_ir_mod.init(std.testing.allocator, &res.ctx.module);
+    defer verify_ir_mod.deinit(&verifier);
+    _ = try verify_ir_mod.verifyAll(&verifier);
+    for (verifier.reports.items) |report| {
+        try std.testing.expect(std.mem.indexOf(u8, report.message, "not a predecessor") == null);
+    }
+}
+
+test "lower: explicit-return closure leaves ret as the block terminator" {
+    var res = try checkLower(std.testing.allocator,
+        \\fn apply(result: Result[i32, String]) -> Result[i32, String] {
+        \\    let identity = |value: Result[i32, String]| { return value }
+        \\    return identity(result)
+        \\}
+        \\fn main() -> i32 { return 0 }
+    );
+    defer res.deinit();
+
+    const bytes = try res.ctx.emitObject();
+    defer res.ctx.gpa.free(bytes);
+}
+
+test "lower: a fn-valued struct field read loads its record pointer" {
+    var res = try checkLower(std.testing.allocator,
+        \\struct Reader { read: fn(i32) -> i32 }
+        \\fn read(value: i32) -> i32 { return value }
+        \\fn main() -> i32 {
+        \\    let reader = Reader{ .read = read }
+        \\    return reader.read(1)
+        \\}
+    );
+    defer res.deinit();
+
+    const function = res.ctx.getFunction(findTestFunction(&res, "main"));
+    var saw_indirect_call = false;
+    for (function.instructions.items) |inst| {
+        if (inst.opcode != .call_ptr) continue;
+        const ops = function.getOperands(inst.operands);
+        const callee_def: usize = @intCast(ops[0] - function.param_count);
+        try std.testing.expect(callee_def < function.instructions.items.len);
+        try std.testing.expectEqual(@as(api.Opcode, .load), function.instructions.items[callee_def].opcode);
+        saw_indirect_call = true;
+    }
+    try std.testing.expect(saw_indirect_call);
 }
 
 test "lower: prelude curry(add)(1)(2) expands to direct calls with no call_ptr" {

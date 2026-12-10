@@ -620,11 +620,12 @@ two-variant enum with payloads on both variants is rejected with
 `x?` in a function (or closure) body with enclosing return type `R`:
 
 - **R27a.** Let `D` be the enum declaration of `x`'s type, `T` its success payload, `E`
-  its error payload. The enclosing return type `R` must also be an instance of the **same
-  enum declaration `D`** (`R = D[...]`). `?` in a `void` or non-`D`-returning fn is an
-  error ("`?` requires the enclosing function to return the same Result/Option type").
-  There is **no cross-enum and no `From`-style coercion** in the base rule; mismatched
-  error payloads are user-checked at the point where the propagated value is used.
+  its error payload. The enclosing return type `R` must either be `void` or an instance of
+  the **same enum declaration `D`** (`R = D[...]`). A non-`D`, non-`void` return is an
+  error ("`?` requires the enclosing function to return the same Result/Option type or
+  void"). There is **no cross-enum and no `From`-style coercion** in the base rule;
+  mismatched error payloads are user-checked at the point where the propagated value is
+  used. Propagation outside a function or closure is an error.
 - **R27b.** When `R = D[T', E']`:
   - `x?` evaluates to the success payload of type `T`.
   - on the error variant it evaluates to `return` of `D[T', E']` constructed from the
@@ -635,6 +636,9 @@ two-variant enum with payloads on both variants is rejected with
   of `R`; no payload equality is required.
 - **R27d.** `?` has postfix / tightest binding (§4.8 of `docs/syntax.md`): `f()?.g()?`
   parses left-to-right; each `?` applies to its own primary.
+- **R27e.** When `R = void`, `x?` still evaluates to `T` on success. On the error variant
+  it discards the error value and performs an early `return` with no value. This is an
+  early unit return, not an implicit conversion of `Err`/`None` into a return value.
 
 ### 8.3 Lowering — R28
 
@@ -645,16 +649,19 @@ t = load tag of x
 cond_br t == err_tag, bb_propagate, bb_ok
 
 bb_propagate:                          // early return path
-    if error variant has payload: p = load error payload of x
-    e = construct R.err(p)             // enum constructor with R's substituted types
-    ret e                              // (or ret R.none for Option)
+    if R is void:
+        ret_void                        // discard the error value (R27e)
+    else:
+        if error variant has payload: p = load error payload of x
+        e = construct R.err(p)         // enum constructor with R's substituted types
+        ret e                          // (or ret R.none for Option)
 bb_ok:
     v = load success payload of x      // value of the `?` expression, joined by phi
 ```
 
 - **R28a.** The success value flows onward without a call; the propagate path is a
-  single conditional branch plus a `ret`. This is the "compiles to a branch-to-return"
-  requirement.
+  single conditional branch plus a `ret` (or `ret_void` under R27e). This is the
+  "compiles to a branch-to-return" requirement.
 - **R28b.** Match exhaustiveness is unchanged: `?` is desugared into the implicit
   two-arm match above, so it cannot make a `match` non-exhaustive and a direct
   `match x { Ok(v) => ..., Err(e) => return ... }` keeps its today's exhaustiveness
@@ -665,8 +672,11 @@ bb_ok:
 
 - **R29a.** `?` is legal in fn bodies and closure bodies. Inside a closure, the
   "enclosing function" of R27 is the closure itself and its *inferred* return type must
-  satisfy the rule (a closure whose body has `?` must return the two-variant enum).
-- **R29b.** `?` in a `void` closure/fn is rejected at type time.
+  satisfy the rule: a non-void closure returns the two-variant enum, while a contextually
+  void closure follows R27e.
+- **R29b.** `?` in a `void` closure/fn follows R27e: the error edge is an early unit
+  return. A contextually typed `void` closure keeps that `void` return type rather than
+  inferring the operand's enum type.
 - **R29c.** `?` in comptime context is rejected (there is no success/error at comptime;
   use `comptime` conditionals instead).
 
@@ -770,7 +780,10 @@ runtime-only fn writing `x` + newline to stdout:
   ordinary 16-byte values in envs; escaping follows R10 through the innermost enclosing
   region.
 - **R34 (`?` and pipes).** `f()?.g()?` and `v |> f?` are ordinary combinations of R30
-  and R26; pipelines desugar first, then `?` applies to the desugared primary.
+  and R26; pipelines desugar first, then `?` applies to the desugared primary. A trailing
+  `?` on a pipeline RHS is therefore normalized around the completed pipeline:
+  `x |> f()?` becomes `(x |> f())?`. In a multi-stage pipeline each stage's `?` unwraps
+  that stage before its success payload feeds the next stage.
 - **R35 (defer + envs).** Env drops are plain RAII locals (R12); defer ordering is
   unchanged (M2).
 - **R36 (comptime + generics).** Generic fn/struct instances are comptime products:
