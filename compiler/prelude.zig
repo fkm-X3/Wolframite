@@ -1,13 +1,11 @@
 //! The prelude roster: names that resolve without a declaration, and what
 //! they mean.
 //!
-//! There is no prelude source file that gets parsed. A prelude function is not
-//! a `fn` the program can introspect, shadow, or pass around — it is a row in
-//! this table, plus the three passes that read it: the resolver predeclares the
-//! name, the typechecker checks the call, and the lowerer emits it. Keeping it
-//! as data rather than synthetic AST is what makes the reservation airtight:
-//! there is no declaration a program can find and collide with, and no body to
-//! lower.
+//! A prelude function is not a `fn` the program can introspect, shadow, or pass
+//! around — it is a row in this table, plus the three passes that read it: the
+//! resolver predeclares the name, the typechecker checks the call, and the
+//! lowerer emits it. The generic enums instead use shared implicit AST
+//! declarations so ordinary construction, matching, and `?` lowering apply.
 //!
 //! Two kinds of entry live here. A runtime entry (`print` and the string
 //! helpers) names a symbol the lowerer calls directly. A **composition** entry
@@ -17,6 +15,14 @@
 //! the lowerer expands it into direct calls and stack env records.
 
 const std = @import("std");
+
+/// Compiler-provided generic enum declarations. The resolver parses this
+/// virtual source once per AST arena and shares the declarations across all
+/// modules; it is never a source module and emits no functions or globals.
+pub const generic_enum_source =
+    \\enum Option[T] { Some(T), None }
+    \\enum Result[T, E] { Ok(T), Err(E) }
+;
 
 /// What a prelude entry is.
 pub const Kind = enum {
@@ -200,11 +206,16 @@ pub fn lookup(name: []const u8) ?PreludeFn {
     return null;
 }
 
+/// Whether `name` is one of the compiler-provided generic enum types.
+pub fn isReservedType(name: []const u8) bool {
+    return std.mem.eql(u8, name, "Option") or std.mem.eql(u8, name, "Result");
+}
+
 /// Whether `name` is reserved by the prelude and therefore cannot be declared
-/// or bound by a program (ADR-0001 §4: shadowing a prelude name would silently
-/// disable the direct-call fast path).
+/// or bound by a program. Function names protect the direct-call fast path;
+/// generic enum names protect their single graph-wide nominal identity.
 pub fn isReserved(name: []const u8) bool {
-    return lookup(name) != null;
+    return lookup(name) != null or isReservedType(name);
 }
 
 /// The expansion shape of the composition entry named `name`, or null when the
@@ -292,6 +303,17 @@ test "an ordinary name is not in the roster" {
     try testing.expectEqual(@as(?PreludeFn, null), lookup("add"));
     try testing.expectEqual(@as(?PreludeFn, null), lookup(""));
     try testing.expect(!isReserved("println"));
+}
+
+test "Result and Option are reserved generic enum types" {
+    try testing.expect(isReservedType("Result"));
+    try testing.expect(isReservedType("Option"));
+    try testing.expect(isReserved("Result"));
+    try testing.expect(isReserved("Option"));
+    try testing.expect(!isReservedType("Choice"));
+    try testing.expect(!isReserved("Choice"));
+    try testing.expectEqual(@as(?PreludeFn, null), lookup("Result"));
+    try testing.expectEqual(@as(?PreludeFn, null), lookup("Option"));
 }
 
 test "manual allocation lifetime operations stay out of the prelude" {

@@ -2,6 +2,11 @@ const std = @import("std");
 
 pub const SourceId = u32;
 
+/// Virtual source identity for compiler-provided prelude declarations. Keeping
+/// this outside the sequential user-source numbering preserves module source
+/// ids when the prelude is installed.
+pub const prelude_source_id: SourceId = std.math.maxInt(SourceId);
+
 pub const SourceFile = struct {
     path: []const u8,
     text: []const u8,
@@ -206,6 +211,11 @@ pub const AstArena = struct {
     allocator: std.mem.Allocator,
     list_allocs: std.ArrayListUnmanaged([]NodeIdx),
     sources: std.ArrayListUnmanaged(SourceFile) = .empty,
+    prelude_source: ?SourceFile = null,
+    /// Compiler-provided generic enums shared by every module in this arena.
+    /// User declarations are searched first so their variant names keep their
+    /// ordinary meaning; these declarations are the fallback.
+    implicit_enum_decls: NodeList = .{ .indices = &.{} },
 
     pub fn init(allocator: std.mem.Allocator) AstArena {
         var arena = AstArena{
@@ -233,8 +243,13 @@ pub const AstArena = struct {
     }
 
     pub fn sourceFile(self: *const AstArena, id: SourceId) ?SourceFile {
+        if (id == prelude_source_id) return self.prelude_source;
         if (id >= self.sources.items.len) return null;
         return self.sources.items[id];
+    }
+
+    pub fn setPreludeSource(self: *AstArena, text: []const u8) void {
+        self.prelude_source = .{ .path = "<prelude>", .text = text };
     }
 
     pub fn sourceText(self: *const AstArena, ref: StringRef, fallback: []const u8) []const u8 {
@@ -610,16 +625,21 @@ pub const EnumVariantInfo = struct {
 };
 
 /// Scan the module's top-level declarations for the enum declaring a variant
-/// named `name`. O(module decls * variants) per lookup — fine for module
-/// scale; a registry can replace this when imports land.
+/// named `name`, then fall back to the compiler-provided enum declarations.
+/// O(module decls * variants) per lookup — fine for module scale.
 pub fn findEnumVariant(arena: *const AstArena, source: []const u8, module_node: NodeIdx, name: []const u8) ?EnumVariantInfo {
     const mod = arena.get(module_node);
-    for (mod.module.decls.indices) |decl_idx| {
+    if (findEnumVariantIn(arena, source, mod.module.decls.indices, name)) |info| return info;
+    return findEnumVariantIn(arena, source, arena.implicit_enum_decls.indices, name);
+}
+
+fn findEnumVariantIn(arena: *const AstArena, source: []const u8, decls: []const NodeIdx, name: []const u8) ?EnumVariantInfo {
+    for (decls) |decl_idx| {
         const decl = arena.get(decl_idx);
         if (decl.* != .enum_decl) continue;
         for (decl.enum_decl.variants.indices, 0..) |variant_idx, i| {
             const variant = arena.get(variant_idx);
-            if (std.mem.eql(u8, variant.enum_variant.name.slice(source), name)) {
+            if (std.mem.eql(u8, arena.sourceSlice(variant.enum_variant.name, source), name)) {
                 return .{
                     .enum_decl = decl_idx,
                     .variant_node = variant_idx,

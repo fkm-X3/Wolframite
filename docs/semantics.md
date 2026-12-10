@@ -742,6 +742,23 @@ runtime-only fn writing `x` + newline to stdout:
   (R31d). Integer-to-string conversion is specified by R61; other formatted IO functions
   are outside the prelude (future stdlib).
 
+### 9.4 Prelude Result and Option — R67
+
+- **R67 (implicit generic enums).** `Option[T]` with variants `Some(T)` and `None`, and
+  `Result[T, E]` with variants `Ok(T)` and `Err(E)`, are predeclared in every module's root
+  scope. They require neither an import nor a user declaration. Construction, match
+  patterns, generic application and substitution, aggregate layout, and `?` propagation
+  use the ordinary enum rules (R19–R29); no runtime constructor functions are emitted.
+- **R67a (graph-wide identity).** A module graph shares one implicit declaration of each
+  enum. Every `Option` or `Result` application with equal type arguments therefore has the
+  same nominal type and instantiation-cache key across module boundaries (R37/R62c).
+- **R67b (name reservation).** `Option` and `Result` cannot be redefined or shadowed by any
+  declaration or binding. A violation is a semantic error naming the prelude type.
+- **R67c (variant fallback).** Module declarations are searched for a variant constructor
+  before the implicit enums. Consequently a user-declared enum may use `Some`, `None`,
+  `Ok`, or `Err` without changing that enum's meaning; when no module declaration provides
+  the name, the constructor denotes the corresponding prelude variant.
+
 ## 10. Interaction rules
 
 - **R32 (fn values as data).** A fn value may appear in a struct field, array, slice,
@@ -1247,6 +1264,7 @@ Each `docs/syntax.md` surface construct and its binding rule:
 | `compose`/`curry`/`id`/`pipe` zero-cost | R31 |
 | `\|>` pipe + hole | R30 |
 | `print` IO prelude | R39 |
+| prelude `Result` / `Option`, shared identity, and reserved type names | R67–R67c |
 | `break` / `continue`, including targeted labels | R40–R41 |
 | `unreachable` / native trap | R42 |
 | `&T` / `&mut T`, postfix `.*`, non-null references | R43 |

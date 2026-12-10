@@ -7840,7 +7840,6 @@ test "typecheck: region-owned values cannot escape through return or outer assig
 
 test "typecheck: propagation cannot return a region-owned error payload" {
     var res = try runCheck(std.testing.allocator,
-        \\enum Result[T, E] { Ok(T), Err(E) }
         \\fn bad() -> Result[i32, String] {
         \\    region errors {
         \\        let failure: Result[i32, String] = Err("bad" + itoa(1))
@@ -8428,16 +8427,8 @@ test "typecheck: `?` on a concrete Result-shaped enum yields the success payload
     try std.testing.expect(!res.diagnostics.hasErrors());
 }
 
-test "typecheck: `?` accepts generic Result and Option in a matching fn" {
+test "typecheck: prelude Result and Option construct and propagate without declarations" {
     var res = try runCheck(std.testing.allocator,
-        \\enum Result[T, E] {
-        \\    Ok(T)
-        \\    Err(E)
-        \\}
-        \\enum Option[T] {
-        \\    Some(T)
-        \\    None
-        \\}
         \\fn fetch() -> Result[i32, String] {
         \\    return Ok(1)
         \\}
@@ -8459,14 +8450,6 @@ test "typecheck: `?` accepts generic Result and Option in a matching fn" {
 
 test "typecheck: `?` requires the enclosing fn to return the same enum" {
     var res = try runCheck(std.testing.allocator,
-        \\enum Result[T, E] {
-        \\    Ok(T)
-        \\    Err(E)
-        \\}
-        \\enum Option[T] {
-        \\    Some(T)
-        \\    None
-        \\}
         \\fn f(r: Result[i32, String]) -> Option[i32] {
         \\    let x = r?
         \\    return Some(1)
@@ -8479,10 +8462,6 @@ test "typecheck: `?` requires the enclosing fn to return the same enum" {
 
 test "typecheck: `?` in a void fn is rejected" {
     var res = try runCheck(std.testing.allocator,
-        \\enum Result[T, E] {
-        \\    Ok(T)
-        \\    Err(E)
-        \\}
         \\fn f(r: Result[i32, String]) {
         \\    let x = r?
         \\}
@@ -8555,10 +8534,6 @@ test "typecheck: `?` rejects a multi-field error variant" {
 
 test "typecheck: `?` at comptime is rejected" {
     var res = try runCheck(std.testing.allocator,
-        \\enum Result[T, E] {
-        \\    Ok(T)
-        \\    Err(E)
-        \\}
         \\fn f(r: Result[i32, String]) -> Result[i32, String] {
         \\    comptime {
         \\        let x = r?
@@ -8589,10 +8564,6 @@ test "typecheck: chained `?` on a self-referential enum" {
 
 test "typecheck: `?` in a closure fixes its inferred return to the enum" {
     var res = try runCheck(std.testing.allocator,
-        \\enum Result[T, E] {
-        \\    Ok(T)
-        \\    Err(E)
-        \\}
         \\fn main() -> i32 {
         \\    let f = |r: Result[i32, String]| {
         \\        let x = r?
@@ -8607,10 +8578,6 @@ test "typecheck: `?` in a closure fixes its inferred return to the enum" {
 
 test "typecheck: an expression-bodied closure cannot drop the propagated enum" {
     var res = try runCheck(std.testing.allocator,
-        \\enum Result[T, E] {
-        \\    Ok(T)
-        \\    Err(E)
-        \\}
         \\fn main() -> i32 {
         \\    let f = |r: Result[i32, String]| r?
         \\    return 1

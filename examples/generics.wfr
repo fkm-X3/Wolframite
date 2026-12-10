@@ -3,11 +3,6 @@ struct Pair[A, B] {
     second: B,
 }
 
-enum Option[T] {
-    Some(T),
-    None,
-}
-
 fn first[A, B](p: Pair[A, B]) -> A {
     return p.first
 }

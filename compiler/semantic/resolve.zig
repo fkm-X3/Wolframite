@@ -139,6 +139,42 @@ pub const Resolver = struct {
                 .prelude = .{ .index = @intCast(i) },
             });
         }
+
+        try self.installPreludeTypes();
+        for (self.arena.implicit_enum_decls.indices) |decl_idx| {
+            const e = self.arena.get(decl_idx).enum_decl;
+            try self.scopes.insert(self.nameSlice(e.name), .{
+                .name = e.name,
+                .kind = .enum_type,
+                .decl_node = decl_idx,
+                .type_idx = TypeIdx.none,
+            });
+        }
+    }
+
+    /// Parse the generic enum prelude once per shared AST arena. The same
+    /// declaration nodes are visible in every module, so their applied types
+    /// retain one nominal identity across imports.
+    fn installPreludeTypes(self: *Resolver) !void {
+        if (self.arena.implicit_enum_decls.indices.len != 0) return;
+        self.arena.setPreludeSource(prelude.generic_enum_source);
+
+        var lex = @import("../lexer/lexer.zig").Lexer.init(self.allocator, prelude.generic_enum_source);
+        defer lex.deinit();
+        const tokens = try lex.tokenize();
+        var parser = @import("../parser/parser.zig").Parser.initWithSourceId(
+            self.allocator,
+            tokens,
+            prelude.generic_enum_source,
+            self.arena,
+            self.diagnostics,
+            ast.prelude_source_id,
+            "<prelude>",
+        );
+        const module_node = parser.parseModule();
+        const decls = self.arena.get(module_node).module.decls;
+        std.debug.assert(decls.indices.len == 2);
+        self.arena.implicit_enum_decls = decls;
     }
 
     fn nameSlice(self: *const Resolver, ref: StringRef) []const u8 {
@@ -155,11 +191,15 @@ pub const Resolver = struct {
 
     /// Reject a declaration or binding that takes a prelude name.
     ///
-    /// The roster owns these names: shadowing one would make the same spelling
-    /// mean two things, and the direct-call lowering keys off the name
+    /// The prelude owns these names: shadowing one would make the same spelling
+    /// mean two things, and the direct-call lowering keys off function names
     /// (ADR-0001 §4). Reporting here rather than letting `insert` overwrite the
     /// predeclared symbol keeps the meaning of the name singular.
     fn checkPreludeCollision(self: *Resolver, node: NodeIdx, name: []const u8) bool {
+        if (prelude.isReservedType(name)) {
+            self.errorAt(node, "cannot redefine prelude type '{s}'", .{name});
+            return true;
+        }
         if (!prelude.isReserved(name)) return false;
         self.errorAt(node, "cannot redefine prelude function '{s}'", .{name});
         return true;
@@ -833,9 +873,9 @@ test "resolve: struct declaration" {
 
 test "resolve: enum declaration" {
     var res = try runResolve(std.testing.allocator,
-        \\enum Option[T] {
-        \\    Some(T)
-        \\    None
+        \\enum Maybe[T] {
+        \\    Just(T)
+        \\    Empty
         \\}
     );
     defer {
@@ -844,6 +884,50 @@ test "resolve: enum declaration" {
         res.diagnostics.deinit();
     }
     try std.testing.expect(!res.diagnostics.hasErrors());
+}
+
+test "resolve: Result and Option need no declarations or imports" {
+    var res = try runResolve(std.testing.allocator,
+        \\fn find(value: Option[i32]) -> Option[i32] {
+        \\    return match value {
+        \\        Some(item) => Some(item),
+        \\        None => None,
+        \\    }
+        \\}
+        \\fn load(value: Result[i32, String]) -> Result[i32, String] {
+        \\    return match value {
+        \\        Ok(item) => Ok(item),
+        \\        Err(message) => Err(message),
+        \\    }
+        \\}
+    );
+    defer {
+        res.arena.deinit();
+        res.type_pool.deinit();
+        res.diagnostics.deinit();
+    }
+    try std.testing.expect(!res.diagnostics.hasErrors());
+}
+
+test "resolve: prelude generic enum names cannot be redefined or shadowed" {
+    const cases = [_]struct { source: []const u8, name: []const u8 }{
+        .{ .source = "enum Option[T] { Some(T), None }", .name = "Option" },
+        .{ .source = "enum Result[T, E] { Ok(T), Err(E) }", .name = "Result" },
+        .{ .source = "struct Option { value: i32 }", .name = "Option" },
+        .{ .source = "fn Result() -> i32 { return 0 }", .name = "Result" },
+        .{ .source = "fn main() -> i32 {\nlet Option = 1\nreturn Option\n}", .name = "Option" },
+    };
+    for (cases) |case| {
+        var res = try runResolve(std.testing.allocator, case.source);
+        defer {
+            res.arena.deinit();
+            res.type_pool.deinit();
+            res.diagnostics.deinit();
+        }
+        try std.testing.expect(res.diagnostics.hasErrors());
+        try std.testing.expect(hasMessage(&res.diagnostics, "cannot redefine prelude type"));
+        try std.testing.expect(hasMessage(&res.diagnostics, case.name));
+    }
 }
 
 test "resolve: interface declaration no longer parses" {

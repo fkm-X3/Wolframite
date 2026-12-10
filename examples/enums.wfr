@@ -4,11 +4,6 @@ enum Color {
     Blue,
 }
 
-enum Option[T] {
-    Some(T),
-    None,
-}
-
 fn color_code(c: Color) -> i32 {
     return match c {
         Red => 1,
@@ -17,7 +12,14 @@ fn color_code(c: Color) -> i32 {
     }
 }
 
+fn value_or_zero(value: Option[i32]) -> i32 {
+    return match value {
+        Some(item) => item,
+        None => 0,
+    }
+}
+
 fn main() -> i32 {
     let c = Red
-    return color_code(c)
+    return color_code(c) + value_or_zero(Some(41))
 }

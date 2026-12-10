@@ -6067,12 +6067,8 @@ test "lower: if expression produces a phi at the merge" {
     try std.testing.expect(std.mem.indexOf(u8, text, "ret %") != null);
 }
 
-test "lower: match on enum with payload binding" {
+test "lower: match on a prelude Option with payload binding" {
     var res = try checkLower(std.testing.allocator,
-        \\enum Option[i32] {
-        \\    None
-        \\    Some(i32)
-        \\}
         \\fn main() -> i32 {
         \\    mut x: Option[i32] = Some(7)
         \\    match x {
@@ -6425,10 +6421,6 @@ test "lower: escaping closure records allocate outside the region before its res
 
 test "lower: propagation runs defers then resets nested regions innermost first" {
     var res = try checkLower(std.testing.allocator,
-        \\enum Result[T, E] {
-        \\    Ok(T),
-        \\    Err(E),
-        \\}
         \\fn fail() -> Result[i32, i32] { return Err(9) }
         \\fn propagate() -> Result[i32, i32] {
         \\    region outer {

@@ -1,8 +1,3 @@
-enum Result[T, E] {
-    Ok(T),
-    Err(E),
-}
-
 fn describe(r: Result[i32, String]) -> i32 {
     return match r {
         Ok(v) => v,

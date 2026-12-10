@@ -164,12 +164,14 @@ fn zero() -> Vec2 { return Vec2{ .x = 0.0, .y = 0.0 } }
 <variant>     ::= <identifier> ( '(' <type_repr> (',' <type_repr>)* ')' )?
 ```
 
-Target keeps `examples/enums.wfr` unchanged:
+For example, a user-declared generic enum can define its own variant names:
 
 ```wfr
-enum Option[T]   { Some(T)   None }
-enum Result[T, E]{ Ok(T)     Err(E) }
+enum Choice[T] { Yes(T)   No }
 ```
+
+The standard `Option[T] { Some(T), None }` and `Result[T, E] { Ok(T), Err(E) }`
+declarations are provided by the prelude (§6.3) and must not be repeated in source.
 
 ### 4.5 Import declarations
 
@@ -960,7 +962,24 @@ each lowers through the closure machinery and monomorphizes to direct calls / st
   decimal representation through `wfr_std_itoa` / `wfr_std_utoa`. The result is runtime-owned
   and can be printed, concatenated, compared, indexed, or sliced like any other `String`.
 
-### 6.3 Comptime builtins
+### 6.3 Result and Option
+
+```wfr
+enum Option[T] { Some(T), None }
+enum Result[T, E] { Ok(T), Err(E) }
+```
+
+These two generic enums are compiler-implicit and available in every module without an
+`import` or a source declaration. `Some`, `None`, `Ok`, and `Err` use the ordinary enum
+constructor and match-pattern syntax; generic construction, substitution, and `?`
+propagation follow the same rules as source-declared enums. All modules share one
+nominal declaration of each type.
+
+`Option` and `Result` may not be redefined or shadowed at any scope. The implicit variant
+names are fallback constructor names: a user-declared enum with its own `Some`, `None`,
+`Ok`, or `Err` variant keeps its existing meaning in that module.
+
+### 6.4 Comptime builtins
 
 The six `@`-builtins are listed in §4.14. They are the *only* comptime builtins; the
 roster is final (ADR-0001 §3).
@@ -979,10 +998,10 @@ The grammar above is the target for every rewritten example:
 | `variables.wfr` | `let`/`mut`, annotations, assignment, inference |
 | `control_flow.wfr` | `if` expr, labeled `while`/`for in a..b`, targeted `break`/`continue`, `defer`, block |
 | `unreachable.wfr` | `unreachable` statement, non-void function terminated by a trap |
-| `enums.wfr` | generic enum, variant payload `Some(T)`, `Ok(T)`/`Err(E)` |
+| `enums.wfr` | ordinary enums plus prelude `Option[T]`, variant payload `Some(T)`, `None` |
 | `match.wfr` | `match` expr, literal patterns, variant patterns, `_` wildcard, guard |
 | `structs.wfr` | pure-data struct, struct init, field access, free fns |
-| `generics.wfr` | generic fn `first[T]`, generic struct `Pair[A,B]`, generic enum, generic app |
+| `generics.wfr` | generic fn `first[T]`, generic struct `Pair[A,B]`, generic app |
 | `interfaces.wfr` | rewritten: free-fn module + comptime-generic constraint demo |
 | `imports.wfr` | `import a`, `import a as b`, namespace use |
 | `namespaces.wfr` | `import a::b`, nested-directory relative imports, final-component bindings, aliases |

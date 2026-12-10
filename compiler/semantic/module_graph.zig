@@ -296,6 +296,50 @@ test "module graph: recursive imports share one arena and bind aliases" {
     try std.testing.expectEqual(import_decl, alias.decl_node);
 }
 
+test "module graph: prelude enums share one nominal type across modules" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestFile(tmp.dir, "main.wfr",
+        \\import ops
+        \\fn main() -> i32 {
+        \\    let value = ops.make_some()
+        \\    return match value {
+        \\        Some(item) => item,
+        \\        None => 0,
+        \\    }
+        \\}
+    );
+    try writeTestFile(tmp.dir, "ops.wfr",
+        \\fn make_some() -> Option[i32] { return Some(42) }
+    );
+
+    var diagnostics = diag.Diagnostics.init(std.testing.allocator);
+    diagnostics.owns_messages = true;
+    defer diagnostics.deinit();
+    var graph = ModuleGraph.init(std.testing.allocator, &diagnostics);
+    defer graph.deinit();
+    try graph.load(std.testing.io, tmp.dir, "main.wfr");
+
+    for (graph.modules.items) |module| {
+        var checker = typecheck_mod.TypeChecker.initInGraphShared(
+            std.testing.allocator,
+            &graph.arena,
+            module.source,
+            &graph.type_pool,
+            &diagnostics,
+            &graph.scopes,
+            module.scope,
+            module.node,
+            module.source_id,
+            &graph.semantic_state,
+        );
+        defer checker.deinit();
+        try checker.check();
+    }
+    try std.testing.expect(!diagnostics.hasErrors());
+    try std.testing.expectEqual(@as(usize, 2), graph.arena.implicit_enum_decls.indices.len);
+}
+
 test "module graph: comptime calls evaluate in the defining module" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
