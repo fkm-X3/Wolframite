@@ -550,7 +550,6 @@ const Analyzer = struct {
         self.checkExpr(m.scrutinee);
         if (!self.reachable) return;
 
-        const exhaustive = self.matchIsExhaustive(m.arms);
         var entry = self.captureFlow();
         defer entry.deinit(self.allocator);
         var merged = Flow{};
@@ -569,14 +568,6 @@ const Analyzer = struct {
             arm_flow.deinit(self.allocator);
         }
 
-        if (!exhaustive) {
-            var fallthrough = Flow{
-                .states = entry.states.clone(self.allocator) catch @panic("OOM"),
-                .reachable = entry.reachable,
-            };
-            self.mergeInto(&merged, &fallthrough);
-            fallthrough.deinit(self.allocator);
-        }
         self.restoreFlow(&merged);
     }
 
@@ -595,15 +586,6 @@ const Analyzer = struct {
         return ast.findEnumVariant(self.arena, self.source, self.module_node, name);
     }
 
-    fn isWildcardPattern(self: *const Analyzer, pattern_idx: NodeIdx) bool {
-        const pattern = self.arena.get(pattern_idx);
-        return switch (pattern.*) {
-            .identifier => |id| std.mem.eql(u8, self.nameSlice(id), "_"),
-            .paren_expr => |inner| self.isWildcardPattern(inner),
-            else => false,
-        };
-    }
-
     fn declareMatchBindings(self: *Analyzer, pattern_idx: NodeIdx) void {
         const info = self.matchPatternVariant(pattern_idx) orelse return;
         const pattern = self.arena.get(pattern_idx);
@@ -614,31 +596,5 @@ const Analyzer = struct {
             const arg = self.arena.get(arg_idx);
             if (arg.* == .identifier) self.declare(arg.identifier, arg_idx, .initialized);
         }
-    }
-
-    fn matchIsExhaustive(self: *const Analyzer, arms: NodeList) bool {
-        var enum_decl: ?NodeIdx = null;
-        var seen: std.AutoHashMapUnmanaged(NodeIdx, void) = .empty;
-        defer seen.deinit(self.allocator);
-
-        for (arms.indices) |arm_idx| {
-            const arm = self.arena.get(arm_idx).match_arm;
-            if (arm.guard != null) continue;
-            if (self.isWildcardPattern(arm.pattern)) return true;
-            const info = self.matchPatternVariant(arm.pattern) orelse continue;
-            if (enum_decl) |selected| {
-                if (selected != info.enum_decl) return false;
-            } else {
-                enum_decl = info.enum_decl;
-            }
-            seen.put(self.allocator, info.variant_node, {}) catch @panic("OOM");
-        }
-
-        const selected = enum_decl orelse return false;
-        const declaration = self.arena.get(selected).enum_decl;
-        for (declaration.variants.indices) |variant| {
-            if (!seen.contains(variant)) return false;
-        }
-        return true;
     }
 };

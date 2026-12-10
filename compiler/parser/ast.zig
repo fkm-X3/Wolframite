@@ -182,7 +182,7 @@ pub const Node = union(enum) {
     while_expr: struct { label: ?StringRef, cond: NodeIdx, body: NodeIdx },
     for_range: struct { label: ?StringRef, var_name: StringRef, start: NodeIdx, end: NodeIdx, body: NodeIdx },
     for_each: struct { label: ?StringRef, var_name: StringRef, iterable: NodeIdx, body: NodeIdx },
-    match_expr: struct { scrutinee: NodeIdx, arms: NodeList },
+    match_expr: struct { keyword: StringRef, scrutinee: NodeIdx, arms: NodeList },
     block: struct { stmts: NodeList },
 
     // Module root
@@ -539,7 +539,7 @@ fn cloneNode(
         .match_expr => |m| {
             const scrutinee = try cloneNode(arena, m.scrutinee, map);
             const arms = try cloneList(arena, m.arms, map);
-            return appendClone(arena, idx, map, .{ .match_expr = .{ .scrutinee = scrutinee, .arms = arms } });
+            return appendClone(arena, idx, map, .{ .match_expr = .{ .keyword = m.keyword, .scrutinee = scrutinee, .arms = arms } });
         },
         .block => |b| {
             const stmts = try cloneList(arena, b.stmts, map);

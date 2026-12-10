@@ -241,6 +241,7 @@ pub fn locationFromNode(arena: *const ast.AstArena, source: []const u8, node: as
         .param => |p| p.name,
         .enum_variant => |v| v.name,
         .region_expr => |r| r.name,
+        .match_expr => |m| m.keyword,
         .while_expr => |w| w.label,
         .for_range => |fr| fr.label orelse fr.var_name,
         .for_each => |fe| fe.label orelse fe.var_name,

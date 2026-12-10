@@ -668,7 +668,7 @@ pub const Parser = struct {
             .lbrace => return self.parseBlock(),
             .match_kw => {
                 _ = self.advance();
-                return self.parseMatchExpr();
+                return self.parseMatchExpr(self.makeStringRef(tok));
             },
             .identifier => {
                 if (self.peekNext().tag == .colon) {
@@ -819,7 +819,7 @@ pub const Parser = struct {
         } });
     }
 
-    fn parseMatchExpr(self: *Parser) ?NodeIdx {
+    fn parseMatchExpr(self: *Parser, keyword: StringRef) ?NodeIdx {
         const scrutinee = self.parseExpr(Precedence.none.toInt()) orelse return null;
         if (self.expect(.lbrace) == null) return null;
 
@@ -861,6 +861,7 @@ pub const Parser = struct {
 
         _ = self.expect(.rbrace);
         return self.appendNode(.{ .match_expr = .{
+            .keyword = keyword,
             .scrutinee = scrutinee,
             .arms = self.arena.allocNodeList(arms.items) catch NodeList{ .indices = &.{} },
         } });
@@ -1036,7 +1037,7 @@ pub const Parser = struct {
             },
             .match_kw => {
                 _ = self.advance();
-                return self.parseMatchExpr();
+                return self.parseMatchExpr(self.makeStringRef(tok));
             },
             .minus => {
                 _ = self.advance();

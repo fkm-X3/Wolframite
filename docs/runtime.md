@@ -155,9 +155,9 @@ Linux receives the status directly through the exit syscall; Windows passes its 
 
 ## `print` and convenience entry points
 
-The prelude exposes `print(String)`, `assert(bool)`, and the string helpers below, but no
-generic allocation, free, read, write, or exit wrapper. `print` lowers to `wfr_std_print`
-and is routed through the same I/O contract as explicit callers:
+The prelude exposes `print(String)`, `assert(bool)`, `panic(String)`, and the string helpers
+below, but no generic allocation, free, read, write, or exit wrapper. `print` lowers to
+`wfr_std_print` and is routed through the same I/O contract as explicit callers:
 
 ```text
 print(s)
@@ -166,8 +166,11 @@ print(s)
   -> wfr_std_write(1, ...)
 ```
 
-`print` retains its `void` signature, so output errors are intentionally ignored. The
-runtime also exports these convenience functions:
+`print` retains its `void` signature, so output errors are intentionally ignored. `panic`
+lowers directly to `wfr_std_panic`: the runtime writes `panic: <message>\n` to descriptor
+`2` and terminates with status `1`, without running defers or resetting regions. Compiler-
+generated match fallbacks use this same entry point with a message containing the original
+`match` keyword's source location. The runtime also exports these convenience functions:
 
 | Symbol | Behavior |
 |---|---|

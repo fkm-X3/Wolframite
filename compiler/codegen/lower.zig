@@ -798,6 +798,20 @@ pub const Lowerer = struct {
         return repr;
     }
 
+    /// Terminate a match's no-arm path through the runtime panic contract. The
+    /// trap is only a backend safeguard for the extern declaration's void type:
+    /// `wfr_std_panic` writes the message and exits before it can execute.
+    fn emitMatchPanic(self: *Lowerer, node_idx: NodeIdx) !void {
+        const loc = diag.locationFromNode(self.arena, self.source, node_idx) orelse diag.Location{ .line = 0, .column = 0 };
+        const path = if (loc.source_file) |file| file.path else "<unknown>";
+        const message = try std.fmt.allocPrint(self.gpa, "non-exhaustive match at {s}:{d}:{d}", .{ path, loc.line, loc.column });
+        defer self.gpa.free(message);
+        const msg = try self.buildStringLiteral(message);
+        _ = try self.ctx.buildExternCall("wfr_std_panic", self.void_ty, &.{msg});
+        _ = try self.ctx.buildTrap();
+        self.terminated();
+    }
+
     fn generateTestMain(self: *Lowerer) !void {
         const fidx = try self.ctx.addFunction("main", self.void_ty, 0);
         self.ctx.setCurrentFunction(fidx);
@@ -1895,12 +1909,27 @@ pub const Lowerer = struct {
         var terminated_flags = std.ArrayList(bool).empty;
         defer terminated_flags.deinit(self.gpa);
 
+        const panic_block = try self.ctx.appendBlock();
+        const dispatch = try self.ctx.appendBlock();
         for (dense) |_| {
             try bodies.append(self.gpa, try self.ctx.appendBlock());
             try body_blocks.append(self.gpa, undefined);
             try terminated_flags.append(self.gpa, false);
         }
         const merge = try self.ctx.appendBlock();
+
+        // Keep table dispatch for valid values, but route the source-level
+        // missing-arm case through the ordinary match panic contract rather
+        // than the opcode's own raw-trap safeguard.
+        const first = try self.ctx.buildIntConst(self.i64_ty, dense[0].value);
+        const offset = try self.ctx.buildSub(self.i64_ty, scrutinee, first);
+        const len = try self.ctx.buildIntConst(self.i64_ty, @intCast(dense.len));
+        const in_range = try self.ctx.buildIcmp(.icmp_ult, self.bool_ty, offset, len);
+        _ = try self.ctx.buildCondBr(in_range, dispatch, panic_block);
+
+        self.setBlock(panic_block);
+        try self.emitMatchPanic(node_idx);
+        self.setBlock(dispatch);
         _ = try self.ctx.buildTableSwitch(scrutinee, dense[0].value, bodies.items);
 
         for (dense, 0..) |dense_arm, i| {
@@ -1986,12 +2015,13 @@ pub const Lowerer = struct {
             try terminated_flags.append(self.gpa, false);
         }
         const merge = try self.ctx.appendBlock();
+        const panic_block = try self.ctx.appendBlock();
         _ = try self.ctx.buildBr(checks.items[0]);
 
         for (m.arms.indices, 0..) |arm_idx, i| {
             const arm = self.arena.get(arm_idx);
             self.setBlock(checks.items[i]);
-            const next_check = if (i + 1 < checks.items.len) checks.items[i + 1] else merge;
+            const next_check = if (i + 1 < checks.items.len) checks.items[i + 1] else panic_block;
             if (wildcards.items[i]) {
                 _ = try self.ctx.buildBr(bodies.items[i]);
             } else {
@@ -2024,6 +2054,8 @@ pub const Lowerer = struct {
             if (!self.block_terminated) _ = try self.ctx.buildBr(merge);
         }
 
+        self.setBlock(panic_block);
+        try self.emitMatchPanic(node_idx);
         self.setBlock(merge);
         if (!want_value) return self.ctx.buildIntConst(self.i64_ty, 0);
         var incoming = std.ArrayList(api.PhiIncoming).empty;
@@ -2061,12 +2093,13 @@ pub const Lowerer = struct {
             try terminated_flags.append(self.gpa, false);
         }
         const merge = try self.ctx.appendBlock();
+        const panic_block = try self.ctx.appendBlock();
         _ = try self.ctx.buildBr(checks.items[0]);
 
         for (m.arms.indices, 0..) |arm_idx, i| {
             const arm = self.arena.get(arm_idx);
             const pattern = self.arena.get(arm.match_arm.pattern);
-            const next_check = if (i + 1 < checks.items.len) checks.items[i + 1] else merge;
+            const next_check = if (i + 1 < checks.items.len) checks.items[i + 1] else panic_block;
             const wildcard = self.isWildcardPattern(pattern);
             const variant: ?ast.EnumVariantInfo = if (wildcard) null else self.matchVariantFor(arm_idx, pattern);
 
@@ -2132,6 +2165,8 @@ pub const Lowerer = struct {
             try self.popLocalScope(local_marker);
         }
 
+        self.setBlock(panic_block);
+        try self.emitMatchPanic(node_idx);
         self.setBlock(merge);
         if (!want_value) return self.ctx.buildIntConst(self.i64_ty, 0);
         var incoming = std.ArrayList(api.PhiIncoming).empty;
@@ -4988,6 +5023,21 @@ test "lower: print lowers to an extern call into the runtime" {
     try std.testing.expect(std.mem.indexOf(u8, text, "iconst 42") != null);
 }
 
+test "lower: panic prelude calls the runtime panic path" {
+    var res = try checkLower(std.testing.allocator,
+        \\fn main() -> i32 {
+        \\    panic("explicit failure")
+        \\    return 0
+        \\}
+    );
+    defer res.deinit();
+
+    var buf: [8192]u8 = undefined;
+    const text = res.text(&buf);
+    try std.testing.expect(std.mem.indexOf(u8, text, "extern_call wfr_std_panic(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "call @") == null);
+}
+
 test "lower: extern calls have no env and return usable SSA values" {
     var res = try checkLower(std.testing.allocator,
         \\extern fn external_len(value: String) -> i64
@@ -6147,6 +6197,35 @@ test "lower: match expression as a value" {
     try std.testing.expect(std.mem.indexOf(u8, text, "icmp eq") != null);
 }
 
+test "lower: non-exhaustive enum match panics with its source location" {
+    var res = try checkLower(std.testing.allocator,
+        \\enum Choice { First Second }
+        \\fn choose(choice: Choice) -> i32 {
+        \\    return match choice {
+        \\        First => 1,
+        \\    }
+        \\}
+    );
+    defer res.deinit();
+
+    var saw_location = false;
+    for (res.ctx.module.globals.items) |global| {
+        switch (global.kind) {
+            .string => |ref| {
+                const bytes = res.ctx.module.strings.get(ref);
+                if (std.mem.eql(u8, bytes, "non-exhaustive match at <unknown>:3:12")) saw_location = true;
+            },
+            else => {},
+        }
+    }
+    try std.testing.expect(saw_location);
+
+    var buf: [16384]u8 = undefined;
+    const text = res.text(&buf);
+    try std.testing.expect(std.mem.indexOf(u8, text, "extern_call wfr_std_panic(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "trap") != null);
+}
+
 test "lower: 64 dense integer arms use a native table switch" {
     var source_buf: [32768]u8 = undefined;
     var source_w = std.Io.Writer.fixed(&source_buf);
@@ -6176,6 +6255,8 @@ test "lower: 64 dense integer arms use a native table switch" {
     const text = res.text(&text_buf);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "table_switch"));
     try std.testing.expect(std.mem.indexOf(u8, text, "icmp eq") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "icmp ult") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "extern_call wfr_std_panic(") != null);
 
     const bytes = try res.ctx.emitObject();
     defer res.ctx.gpa.free(bytes);

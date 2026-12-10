@@ -196,6 +196,14 @@ pub const roster: []const PreludeFn = &.{
         .params = &.{.u64},
         .return_type = .string,
     },
+    .{
+        .name = "panic",
+        .kind = .io,
+        .symbol = "wfr_std_panic",
+        .shape = null,
+        .params = &.{.string},
+        .return_type = .void,
+    },
 };
 
 /// The prelude entry named `name`, or null when `name` is ordinary.
@@ -250,6 +258,15 @@ test "string helpers are runtime entries with value results" {
     try testing.expectEqual(ParamType.bool, eq.return_type);
     const len = lookup("string_len").?;
     try testing.expectEqual(ParamType.i64, len.return_type);
+}
+
+test "panic is a runtime entry that writes a String and exits" {
+    const panic_fn = lookup("panic").?;
+    try testing.expectEqual(Kind.io, panic_fn.kind);
+    try testing.expectEqualStrings("wfr_std_panic", panic_fn.symbol.?);
+    try testing.expectEqual(@as(usize, 1), panic_fn.params.len);
+    try testing.expectEqual(ParamType.string, panic_fn.params[0]);
+    try testing.expect(panic_fn.returnsVoid());
 }
 
 test "integer conversion helpers are runtime entries returning Strings" {

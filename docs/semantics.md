@@ -769,6 +769,22 @@ runtime-only fn writing `x` + newline to stdout:
   `Ok`, or `Err` without changing that enum's meaning; when no module declaration provides
   the name, the constructor denotes the corresponding prelude variant.
 
+### 9.5 Panic and match fallback — R68
+
+- **R68 (prelude panic).** `panic(message: String)` is a reserved runtime-prelude call. It
+  lowers to a direct `wfr_std_panic` extern call with no environment argument. The runtime
+  writes `panic: `, the complete message, and a newline to stderr, then terminates with
+  status `1`. It does not return, run defers, or reset regions. Its source-level result is
+  `void` because Wolframite has no separate `noreturn` return type.
+- **R68a (match no-arm path).** If no arm pattern matches, or every matched arm's guard
+  fails, execution calls the R68 panic path with `non-exhaustive match at path:line:column`.
+  The location identifies the `match` keyword in the original source file, including for
+  imported modules. This applies to statement and expression matches and to the range
+  precheck for R57 dense dispatch; an expression merge receives values only from arms that
+  actually reach it. The compiler may place a defensive IR `trap` after the nonreturning
+  extern call, but source `unreachable` remains the raw trap specified by R42 and does not
+  print a panic message. No-arm execution never joins the ordinary post-match control flow.
+
 ## 10. Interaction rules
 
 - **R32 (fn values as data).** A fn value may appear in a struct field, array, slice,
@@ -875,11 +891,11 @@ runtime-only fn writing `x` + newline to stdout:
   `return`, `unreachable`, `break`, or `continue` does not contribute a fallthrough state.
   Consequently, one-sided assignments do not initialize for the join, while assignments
   in both branches, or in one branch whose alternative cannot fall through, do.
-- **R46b.** A `match` join includes every arm that can fall through. An unguarded `_` arm or
-  unguarded arms covering every variant of one enum make the match exhaustive; otherwise
-  the unmatched entry state also reaches the join. `while` and `for` bodies are optional
-  for the post-loop state, so assignments only in a loop body are not definite after it.
-  The right operand of `&&`/`||` is likewise optional at their expression join.
+- **R46b.** A `match` join includes every arm that can fall through. The no-arm path does
+  not contribute the entry state: it terminates through R68a's panic path, whether the
+  match is non-exhaustive or a guard rejects the final candidate. `while` and `for` bodies
+  are optional for the post-loop state, so assignments only in a loop body are not definite
+  after it. The right operand of `&&`/`||` is likewise optional at their expression join.
 - **R46c.** Creating a closure reads every binding it captures. Any read or write capture
   of an uninitialized or maybe-initialized outer binding is rejected at its use in the
   closure, even if the closure is never called or the outer binding is assigned later.
@@ -1044,11 +1060,12 @@ runtime-only fn writing `x` + newline to stdout:
   consecutive literal arms and no guards or wildcard may lower to the Tungsten
   `table_switch` terminator instead of an `icmp` ladder. Source arm order is irrelevant:
   the table is sorted into value order and maps `scrutinee - first_value` to its target.
-  A scrutinee below or above the contiguous range traps, including in expression matches;
-  wildcard and guarded matches retain their ordinary compare-ladder behavior. Native
-  x86-64 lowering uses a position-independent table of signed 32-bit target offsets and
-  emits `int3` for the out-of-range path. The simulator performs the same bounds check,
-  returns `Trap` on failure, and otherwise transfers directly to the selected block.
+  Wildcard and guarded matches retain their ordinary compare-ladder behavior. The source
+  lowerer performs an unsigned range check before dispatch so a scrutinee below or above
+  the contiguous range follows R68a's panic path, including in expression matches. Native
+  x86-64 table emission uses a position-independent table of signed 32-bit target offsets.
+  The `table_switch` opcode itself retains its defensive out-of-range `int3`/`Trap`
+  behavior for direct IR consumers, but that raw trap is not the source match's fallback.
 - **R58 (extern declarations).** `extern fn name(params) -> T` declares a bodyless external
   function. Extern declarations cannot have generic parameters, a block or shorthand body,
   or the entry-point name `main`; an omitted return type means `void`. Their parameter and
@@ -1277,6 +1294,7 @@ Each `docs/syntax.md` surface construct and its binding rule:
 | `compose`/`curry`/`id`/`pipe` zero-cost | R31 |
 | `\|>` pipe + hole | R30 |
 | `print` IO prelude | R39 |
+| `panic` runtime path and source-located match fallback | R68–R68a |
 | prelude `Result` / `Option`, shared identity, and reserved type names | R67–R67c |
 | `break` / `continue`, including targeted labels | R40–R41 |
 | `unreachable` / native trap | R42 |
@@ -1291,7 +1309,7 @@ Each `docs/syntax.md` surface construct and its binding rule:
 | module-level constants, mutable globals, and checked global access | R51–R51d |
 | `as` casts, pointer interop, bitcasts, and pointer-width aliases | R52–R52b |
 | strict integer widths and expected-type literal inference | R53–R53a |
-| dense integer `match` table dispatch and out-of-range trap | R57 |
+| dense integer `match` table dispatch and out-of-range panic | R57, R68a |
 | `?` on `Result`/`Option` | R26–R29 |
 | `match` exhaustiveness with `?` | R28b |
 | comptime generics `first[T]` | R19–R25 |

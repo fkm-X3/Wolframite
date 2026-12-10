@@ -7232,7 +7232,7 @@ test "typecheck: definite initialization accepts assignments in every enum arm" 
     try std.testing.expect(!res.diagnostics.hasErrors());
 }
 
-test "typecheck: definite initialization keeps the unmatched path in a match join" {
+test "typecheck: definite initialization excludes the panicking unmatched path" {
     var res = try runCheck(std.testing.allocator,
         \\enum Choice { First Second }
         \\fn choose(choice: Choice) -> i32 {
@@ -7244,7 +7244,7 @@ test "typecheck: definite initialization keeps the unmatched path in a match joi
         \\}
     );
     defer deinitCheck(&res);
-    try std.testing.expect(hasMessage(&res.diagnostics, "use of possibly uninitialized binding 'x'"));
+    try std.testing.expect(!res.diagnostics.hasErrors());
 }
 
 test "typecheck: definite initialization treats short-circuit right operands as optional" {

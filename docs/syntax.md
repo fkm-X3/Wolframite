@@ -296,7 +296,10 @@ and may end a function of any return type. Reaching it executes a raw processor 
 than returning normally.
 
 `if` and `match` are **expressions** (each arm/body yields a value when used as an expression).
-`match` arms are delimited by newlines/commas; arms may share commas.
+`match` arms are delimited by newlines/commas; arms may share commas. If no arm matches, or
+all matched guards fail, the program panics with `non-exhaustive match at path:line:column`
+on stderr and exits with status `1`; there is no unmatched fallthrough. This panic path is
+distinct from `unreachable`, which remains a raw processor trap with no message.
 From `examples/control_flow.wfr`:
 
 ```wfr
@@ -964,6 +967,9 @@ each lowers through the closure machinery and monomorphizes to direct calls / st
 - `itoa(value: i64) -> String` / `utoa(value: u64) -> String` — allocate and return the
   decimal representation through `wfr_std_itoa` / `wfr_std_utoa`. The result is runtime-owned
   and can be printed, concatenated, compared, indexed, or sliced like any other `String`.
+- `panic(message: String)` — writes `panic: `, the message, and a newline to stderr through
+  `wfr_std_panic`, then exits with status `1`. It does not run defers or reset regions. Its
+  source-level result is `void`; the runtime never returns from the call.
 
 ### 6.3 Result and Option
 
@@ -1001,6 +1007,8 @@ The grammar above is the target for every rewritten example:
 | `variables.wfr` | `let`/`mut`, annotations, assignment, inference |
 | `control_flow.wfr` | `if` expr, labeled `while`/`for in a..b`, targeted `break`/`continue`, `defer`, block |
 | `unreachable.wfr` | `unreachable` statement, non-void function terminated by a trap |
+| `panic.wfr` | prelude `panic(String)`, stderr diagnostic, exit status `1` |
+| `match_panic.wfr` | non-exhaustive integer `match`, source-located runtime panic |
 | `enums.wfr` | ordinary enums plus prelude `Option[T]`, variant payload `Some(T)`, `None` |
 | `match.wfr` | `match` expr, literal patterns, variant patterns, `_` wildcard, guard |
 | `structs.wfr` | pure-data struct, struct init, field access, free fns |

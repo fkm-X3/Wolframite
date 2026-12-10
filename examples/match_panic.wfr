@@ -1,0 +1,10 @@
+fn classify(value: i32) -> i32 {
+    return match value {
+        0 => 10,
+        1 => 20,
+    }
+}
+
+fn main() -> i32 {
+    return classify(2)
+}
