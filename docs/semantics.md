@@ -535,8 +535,10 @@ A generic param is constrained **by the comptime code that mentions it**.
   use.
 - **R23c.** **Specialization** is `comptime if` over substituted types inside the generic
   body: `comptime if @hasField(T, "len") { ... } else { ... }` picks one branch per `T`.
-  Both branches type-check after substitution (they are real clone code); dead
-  comptime branches are pruned at lowering.
+  The condition must evaluate to a known `bool`. Both branches are parsed, but only the
+  selected branch is type-checked, analyzed for initialization and moves, and lowered.
+  The dead branch emits no runtime code and need not be valid for the substituted type.
+  Outside generics, the same rule selects one branch for the current compilation.
 - **R23d.** The `interface Speakable → comptime-generic constraint` mapping of
   `docs/syntax.md` §5 is realized *only* through R23 (there is no `satisfiesInterface`
   machinery left): a generic `fn greet[T](p: T) -> String` constrains `T` by

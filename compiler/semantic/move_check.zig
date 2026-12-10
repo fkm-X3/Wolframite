@@ -11,6 +11,8 @@ const StringRef = ast.StringRef;
 const TypePool = types_mod.TypePool;
 const TypeIdx = types_mod.TypeIdx;
 
+const ComptimeBranches = std.AutoHashMapUnmanaged(NodeIdx, bool);
+
 const Certainty = enum {
     moved,
     maybe_moved,
@@ -89,6 +91,7 @@ pub fn checkFunction(
     diagnostics: *diag.Diagnostics,
     module_node: NodeIdx,
     node_types: []const TypeIdx,
+    comptime_branches: *const ComptimeBranches,
     params: NodeList,
     body: NodeIdx,
 ) void {
@@ -100,6 +103,7 @@ pub fn checkFunction(
         .diagnostics = diagnostics,
         .module_node = module_node,
         .node_types = node_types,
+        .comptime_branches = comptime_branches,
     };
     defer analyzer.deinit();
     analyzer.checkBoundary(params, body);
@@ -113,6 +117,7 @@ const Analyzer = struct {
     diagnostics: *diag.Diagnostics,
     module_node: NodeIdx,
     node_types: []const TypeIdx,
+    comptime_branches: *const ComptimeBranches,
 
     scopes: std.ArrayListUnmanaged(Scope) = .empty,
     places: std.ArrayListUnmanaged(Place) = .empty,
@@ -582,8 +587,8 @@ const Analyzer = struct {
             },
             .paren_expr,
             .try_propagate,
-            .comptime_expr,
             => |inner| self.checkExpr(inner),
+            .comptime_expr => |inner| self.checkComptimeExpr(inner),
             .move_expr => |inner| {
                 if (self.placeFor(inner)) |place| {
                     self.checkProjectionIndices(inner);
@@ -662,6 +667,23 @@ const Analyzer = struct {
             .paren_expr => |inner| self.isRestorableTarget(inner),
             else => false,
         };
+    }
+
+    fn checkComptimeExpr(self: *Analyzer, inner: NodeIdx) void {
+        const node = self.arena.get(inner);
+        if (node.* != .if_expr) {
+            self.checkExpr(inner);
+            return;
+        }
+        const taken = self.comptime_branches.get(inner) orelse {
+            self.checkExpr(inner);
+            return;
+        };
+        const i = node.if_expr;
+        self.checkExpr(i.cond);
+        if (!self.reachable) return;
+        const branch = if (taken) i.then_body else (i.else_body orelse return);
+        self.checkStmt(branch);
     }
 
     fn checkBinary(self: *Analyzer, op: ast.BinaryOp, left: NodeIdx, right: NodeIdx) void {

@@ -1,0 +1,22 @@
+let use_fast = true
+
+fn selected_implementation() -> i32 {
+    comptime if use_fast {
+        return 42
+    } else {
+        let unsupported: i32 = "this implementation is disabled"
+        return unsupported
+    }
+}
+
+fn main() -> i32 {
+    let selected = comptime if use_fast {
+        selected_implementation()
+    } else {
+        "this implementation is also disabled"
+    }
+
+    if selected != 42 { return 1 }
+    print("comptime branches ok")
+    return 0
+}

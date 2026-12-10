@@ -562,7 +562,6 @@ pub const TypeChecker = struct {
     }
 
     pub fn check(self: *TypeChecker) !void {
-        definite_init.check(self.allocator, self.arena, self.source, self.diagnostics, self.module_node);
         // Evaluating a global can instantiate a generic and grow the AST arena,
         // so keep the declaration list by value rather than a module pointer.
         const decls = self.arena.get(self.module_node).module.decls;
@@ -575,6 +574,14 @@ pub const TypeChecker = struct {
         for (decls.indices) |decl_idx| {
             try self.checkDecl(decl_idx);
         }
+        definite_init.check(
+            self.allocator,
+            self.arena,
+            self.source,
+            self.diagnostics,
+            self.module_node,
+            &self.state.comptime_branches,
+        );
     }
 
     fn nameSlice(self: *const TypeChecker, ref: StringRef) []const u8 {
@@ -591,6 +598,7 @@ pub const TypeChecker = struct {
             self.diagnostics,
             self.module_node,
             self.state.node_types.items,
+            &self.state.comptime_branches,
             params,
             body,
         );
@@ -1122,6 +1130,16 @@ pub const TypeChecker = struct {
 
         if (clone.body != NodeIdx.none) {
             try self.checkStmt(clone.body);
+            definite_init.checkFunction(
+                self.allocator,
+                self.arena,
+                self.source,
+                self.diagnostics,
+                self.module_node,
+                &self.state.comptime_branches,
+                clone.params,
+                clone.body,
+            );
             self.checkMoves(clone.params, clone.body);
         }
 
@@ -6496,6 +6514,69 @@ test "typecheck: comptime evaluation reports arithmetic and execution failures" 
     );
     defer deinitCheck(&endless);
     try std.testing.expect(hasMessage(&endless.diagnostics, "comptime evaluation exceeded the 100000-step limit"));
+}
+
+test "typecheck: comptime if prunes dead branches in every semantic pass" {
+    var res = try runCheck(std.testing.allocator,
+        \\struct Box { value: i32 }
+        \\fn main() -> i32 {
+        \\    let source = Box{ .value = 1 }
+        \\    let selected = comptime if true { 42 } else { "dead expression" }
+        \\    comptime if false {
+        \\        let wrong: i32 = "dead statement"
+        \\        let uninitialized: i32
+        \\        let moved = move source
+        \\        return source.value + wrong + uninitialized
+        \\    }
+        \\    return selected
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(!res.diagnostics.hasErrors());
+}
+
+test "typecheck: comptime if specializes each generic instance" {
+    var res = try runCheck(std.testing.allocator,
+        \\struct Sized { len: i32 }
+        \\struct Plain { value: i32 }
+        \\fn select_field[T](value: T) -> i32 {
+        \\    comptime if @hasField(T, "len") {
+        \\        return value.len
+        \\    } else {
+        \\        return value.value
+        \\    }
+        \\}
+        \\fn main() -> i32 {
+        \\    let sized = Sized{ .len = 4 }
+        \\    let plain = Plain{ .value = 5 }
+        \\    return select_field(sized) + select_field(plain)
+        \\}
+    );
+    defer deinitCheck(&res);
+    try std.testing.expect(!res.diagnostics.hasErrors());
+}
+
+test "typecheck: comptime if validates its condition and selected branch" {
+    var condition = try runCheck(std.testing.allocator,
+        \\fn main() -> i32 {
+        \\    comptime if 1 { return 0 } else { return 1 }
+        \\}
+    );
+    defer deinitCheck(&condition);
+    try std.testing.expect(hasMessage(&condition.diagnostics, "a comptime condition must be a bool"));
+
+    var selected = try runCheck(std.testing.allocator,
+        \\fn main() -> i32 {
+        \\    comptime if true {
+        \\        let uninitialized: i32
+        \\        return uninitialized
+        \\    } else {
+        \\        return 0
+        \\    }
+        \\}
+    );
+    defer deinitCheck(&selected);
+    try std.testing.expect(hasMessage(&selected.diagnostics, "use of uninitialized binding 'uninitialized'"));
 }
 
 test "typecheck: module globals require an initializer" {

@@ -642,6 +642,12 @@ fn-value calls cannot. Array and struct results can initialize globals, integer
 results can determine array lengths and match-arm values, and a block used only
 for its side effects (such as `@assert`) emits no runtime statements.
 
+`comptime if condition { ... } else { ... }` selects a branch during compilation in
+both statement and expression position. The condition must evaluate to a known `bool`.
+Only the selected branch is type-checked and lowered; the other branch is parsed but may
+contain code that is invalid for the selected configuration. An expression form takes its
+type from the selected branch. No runtime condition or dead-branch code is emitted.
+
 ```
 let squares = comptime {
     mut values: [4]i32 = [0, 0, 0, 0]

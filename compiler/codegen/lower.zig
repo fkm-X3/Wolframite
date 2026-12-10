@@ -1030,7 +1030,13 @@ pub const Lowerer = struct {
                 _ = try self.ctx.buildTrap();
                 self.terminated();
             },
-            .expr_stmt => |e| _ = try self.lowerExpr(e.expr),
+            .expr_stmt => |e| {
+                if (self.arena.get(e.expr).* == .comptime_expr) {
+                    try self.lowerStmt(e.expr);
+                } else {
+                    _ = try self.lowerExpr(e.expr);
+                }
+            },
             .defer_stmt => |d| try self.pending_defers.append(self.gpa, d.expr),
             .if_expr => try self.lowerIf(node_idx),
             .while_expr => try self.lowerWhile(node_idx),
@@ -5842,6 +5848,39 @@ test "lower: comptime evaluator emits computed aggregate static data" {
     try std.testing.expect(std.mem.indexOf(u8, text, "global @lookup = const data [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0]") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "global @pair = const data [5, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0]") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "global_addr @pair") != null);
+}
+
+test "lower: comptime if emits only the selected branch" {
+    var res = try checkLower(std.testing.allocator,
+        \\let use_primary = true
+        \\fn main() -> i32 {
+        \\    let value = comptime if use_primary { 42 } else { "dead branch must not be emitted" }
+        \\    comptime if false {
+        \\        return 99
+        \\    } else {
+        \\        return value
+        \\    }
+        \\}
+    );
+    defer res.deinit();
+
+    var buf: [16384]u8 = undefined;
+    const text = res.text(&buf);
+    try std.testing.expect(std.mem.indexOf(u8, text, "iconst 42") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "iconst 99") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "dead branch must not be emitted") == null);
+
+    var terminated = try checkLower(std.testing.allocator,
+        \\fn main() -> i32 {
+        \\    comptime if true { return 42 } else { return 0 }
+        \\}
+    );
+    defer terminated.deinit();
+    var terminated_buf: [4096]u8 = undefined;
+    const terminated_text = terminated.text(&terminated_buf);
+    try std.testing.expect(std.mem.indexOf(u8, terminated_text, "iconst 42") != null);
+    try std.testing.expect(std.mem.indexOf(u8, terminated_text, "iconst 0") == null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, terminated_text, "ret "));
 }
 
 test "lower: as casts pick the conversion opcode per width and signedness" {

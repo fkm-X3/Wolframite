@@ -9,6 +9,8 @@ const NodeList = ast.NodeList;
 const StringRef = ast.StringRef;
 const BinaryOp = ast.BinaryOp;
 
+const ComptimeBranches = std.AutoHashMapUnmanaged(NodeIdx, bool);
+
 const InitState = enum {
     uninitialized,
     maybe_initialized,
@@ -37,15 +39,16 @@ const Flow = struct {
 };
 
 /// Check that every read of a delayed local binding is dominated by an
-/// assignment on every path that can reach it. The pass runs on the original
-/// AST, before generic instantiation, because initialization is independent of
-/// the types substituted into a generic body.
+/// assignment on every path that can reach it. The pass runs after type checking
+/// so it can follow selected comptime branches; generic instances are checked
+/// after substitution through `checkFunction`.
 pub fn check(
     allocator: Allocator,
     arena: *AstArena,
     source: []const u8,
     diagnostics: *diag.Diagnostics,
     module_node: NodeIdx,
+    comptime_branches: *const ComptimeBranches,
 ) void {
     var analyzer = Analyzer{
         .allocator = allocator,
@@ -53,9 +56,34 @@ pub fn check(
         .source = source,
         .diagnostics = diagnostics,
         .module_node = module_node,
+        .comptime_branches = comptime_branches,
     };
     defer analyzer.deinit();
     analyzer.checkModule();
+}
+
+/// Check one concrete function instance whose comptime branches have already
+/// been selected. Generic templates are checked here only after substitution.
+pub fn checkFunction(
+    allocator: Allocator,
+    arena: *AstArena,
+    source: []const u8,
+    diagnostics: *diag.Diagnostics,
+    module_node: NodeIdx,
+    comptime_branches: *const ComptimeBranches,
+    params: NodeList,
+    body: NodeIdx,
+) void {
+    var analyzer = Analyzer{
+        .allocator = allocator,
+        .arena = arena,
+        .source = source,
+        .diagnostics = diagnostics,
+        .module_node = module_node,
+        .comptime_branches = comptime_branches,
+    };
+    defer analyzer.deinit();
+    analyzer.checkBoundary(params, body);
 }
 
 const Analyzer = struct {
@@ -64,6 +92,7 @@ const Analyzer = struct {
     source: []const u8,
     diagnostics: *diag.Diagnostics,
     module_node: NodeIdx,
+    comptime_branches: *const ComptimeBranches,
 
     scopes: std.ArrayListUnmanaged(Scope) = .empty,
     states: StateMap = .empty,
@@ -180,7 +209,9 @@ const Analyzer = struct {
         for (module.decls.indices) |decl_idx| {
             const decl = self.arena.get(decl_idx);
             switch (decl.*) {
-                .fn_decl => |f| self.checkBoundary(f.params, f.body),
+                .fn_decl => |f| {
+                    if (f.generic_params.indices.len == 0) self.checkBoundary(f.params, f.body);
+                },
                 .test_decl => |t| self.checkBoundary(.{ .indices = &.{} }, t.body),
                 .comptime_block, .comptime_expr, .comptime_call => self.checkExpr(decl_idx),
                 else => {},
@@ -301,7 +332,9 @@ const Analyzer = struct {
             .while_expr => self.checkWhile(stmt_idx),
             .for_range, .for_each => self.checkFor(stmt_idx),
             .match_expr => self.checkMatch(stmt_idx),
-            .fn_decl => |f| self.checkBoundary(f.params, f.body),
+            .fn_decl => |f| {
+                if (f.generic_params.indices.len == 0) self.checkBoundary(f.params, f.body);
+            },
             .test_decl => |t| self.checkBoundary(.{ .indices = &.{} }, t.body),
             else => self.checkExpr(stmt_idx),
         }
@@ -327,8 +360,8 @@ const Analyzer = struct {
             .paren_expr,
             .try_propagate,
             .move_expr,
-            .comptime_expr,
             => |inner| self.checkExpr(inner),
+            .comptime_expr => |inner| self.checkComptimeExpr(inner),
             .cast_expr => |c| {
                 self.checkExpr(c.operand);
                 self.checkExpr(c.target);
@@ -394,6 +427,23 @@ const Analyzer = struct {
             .import_decl,
             => {},
         }
+    }
+
+    fn checkComptimeExpr(self: *Analyzer, inner: NodeIdx) void {
+        const node = self.arena.get(inner);
+        if (node.* != .if_expr) {
+            self.checkExpr(inner);
+            return;
+        }
+        const taken = self.comptime_branches.get(inner) orelse {
+            self.checkExpr(inner);
+            return;
+        };
+        const i = node.if_expr;
+        self.checkExpr(i.cond);
+        if (!self.reachable) return;
+        const branch = if (taken) i.then_body else (i.else_body orelse return);
+        self.checkStmt(branch);
     }
 
     fn checkBinary(self: *Analyzer, op: BinaryOp, left: NodeIdx, right: NodeIdx) void {
