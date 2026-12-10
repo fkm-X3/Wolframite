@@ -480,9 +480,9 @@ test "compileFileInDir: test runner schedules tests from the whole graph" {
     try std.testing.expect(!result.diagnostics.hasErrors());
     const text = result.text.?;
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "fn @main()"));
-    try std.testing.expect(std.mem.indexOf(u8, text, "test: \\\"entry\\\"\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "test: \\\"imported\\\"\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "test: \\\"transitive\\\"\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "test: \\\"entry\\\"\\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "test: \\\"imported\\\"\\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "test: \\\"transitive\\\"\\n") != null);
 }
 
 test "compileFileSeparateInDir: five modules emit five linked-symbol objects" {

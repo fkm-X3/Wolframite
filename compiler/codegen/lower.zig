@@ -5296,7 +5296,7 @@ test "lower: struct init and field access" {
     const text = res.text(&buf);
     try std.testing.expect(std.mem.indexOf(u8, text, "alloca 16") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "ptr_add") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "fconst 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "fconst 0x3ff0000000000000") != null);
 }
 
 test "lower: small aggregate copies stay on the inline slot path" {
