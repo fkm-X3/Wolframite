@@ -212,12 +212,21 @@ pub fn locationFromNode(arena: *const ast.AstArena, source: []const u8, node: as
         .deref,
         .paren_expr,
         .move_expr,
+        .comptime_block,
         .comptime_expr,
+        .unsafe_block,
         .try_propagate,
         => |operand| return locationFromNode(arena, source, operand),
         .unary_op => |u| return locationFromNode(arena, source, u.operand),
         .binary_op => |b| return locationFromNode(arena, source, b.left) orelse locationFromNode(arena, source, b.right),
         .cast_expr => |c| return locationFromNode(arena, source, c.operand) orelse locationFromNode(arena, source, c.target),
+        .call => |c| return locationFromNode(arena, source, c.func),
+        .if_expr => |i| return locationFromNode(arena, source, i.cond),
+        .range_expr => |r| {
+            if (r.start != .none) return locationFromNode(arena, source, r.start);
+            if (r.end != .none) return locationFromNode(arena, source, r.end);
+            return null;
+        },
         .index_access => |i| return locationFromNode(arena, source, i.object),
         .array_type => |at| return locationFromNode(arena, source, at.elem),
         .array_literal => |elements| {
@@ -241,6 +250,7 @@ pub fn locationFromNode(arena: *const ast.AstArena, source: []const u8, node: as
         .param => |p| p.name,
         .enum_variant => |v| v.name,
         .region_expr => |r| r.name,
+        .comptime_call => |c| c.name,
         .match_expr => |m| m.keyword,
         .while_expr => |w| w.label,
         .for_range => |fr| fr.label orelse fr.var_name,

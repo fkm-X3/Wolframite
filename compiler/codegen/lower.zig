@@ -2257,6 +2257,10 @@ pub const Lowerer = struct {
                 self.codegenError(node_idx, "a type application is not a value", .{});
                 return self.ctx.buildIntConst(self.i64_ty, 0);
             },
+            .fn_type => {
+                self.codegenError(node_idx, "a function type is not a runtime value", .{});
+                return self.ctx.buildIntConst(self.i64_ty, 0);
+            },
             .paren_expr => |p| return self.lowerExpr(p),
             .closure => |cl| return self.lowerClosure(node_idx, cl),
             .pipeline => |p| return self.lowerPipeline(node_idx, p),
@@ -2297,8 +2301,26 @@ pub const Lowerer = struct {
                 return self.ctx.buildIntConst(self.i64_ty, 0);
             },
             .block => |b| return self.lowerBlockValue(b),
-            else => {
-                self.codegenError(node_idx, "expression not lowered", .{});
+            .let_stmt,
+            .return_stmt,
+            .break_stmt,
+            .continue_stmt,
+            .unreachable_stmt,
+            .expr_stmt,
+            .defer_stmt,
+            .fn_decl,
+            .test_decl,
+            .struct_decl,
+            .enum_decl,
+            .import_decl,
+            .module,
+            .param,
+            .field,
+            .enum_variant,
+            .match_arm,
+            .struct_init_field,
+            => {
+                self.codegenError(node_idx, "syntax node '{s}' cannot be lowered as an expression", .{@tagName(node.*)});
                 return self.ctx.buildIntConst(self.i64_ty, 0);
             },
         }

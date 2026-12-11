@@ -668,7 +668,23 @@ pub const TypeChecker = struct {
             .enum_decl => try self.checkEnumDecl(decl_idx),
             .test_decl => try self.checkTestDecl(decl_idx),
             .comptime_block, .comptime_expr, .comptime_call => _ = self.inferExprType(decl_idx),
-            else => {},
+            // These declarations are resolved or checked by their dedicated
+            // module-level paths and have no body to visit here.
+            .let_stmt, .struct_decl, .import_decl => {},
+            .return_stmt,
+            .break_stmt,
+            .continue_stmt,
+            .unreachable_stmt,
+            .expr_stmt,
+            .defer_stmt,
+            .if_expr,
+            .while_expr,
+            .for_range,
+            .for_each,
+            .match_expr,
+            .block,
+            => self.errorAt(decl_idx, "a statement cannot be used as a module declaration", .{}),
+            else => self.errorAt(decl_idx, "syntax node '{s}' cannot be used as a module declaration", .{@tagName(decl.*)}),
         }
     }
 
@@ -2703,15 +2719,27 @@ pub const TypeChecker = struct {
                 self.setNodeType(stmt_idx, self.void_ty);
             },
             .for_range => |fr| {
-                _ = self.inferExprType(fr.start);
-                _ = self.inferExprType(fr.end);
+                const start_ty = self.inferExprType(fr.start);
+                const end_ty = if (self.type_pool.get(start_ty) == .int)
+                    self.inferExprTypeExpected(fr.end, start_ty)
+                else
+                    self.inferExprType(fr.end);
+                self.checkRangeBound(stmt_idx, start_ty);
+                self.checkRangeBound(stmt_idx, end_ty);
+                if (self.type_pool.get(start_ty) == .int and self.type_pool.get(end_ty) == .int and
+                    !self.typesEqual(start_ty, end_ty))
+                {
+                    self.errorAt(stmt_idx, "range loop bounds must have the same integer type, got '{s}' and '{s}'", .{
+                        self.typeName(start_ty), self.typeName(end_ty),
+                    });
+                }
                 _ = self.pushBorrowScope(self.scopes.currentScope()) catch @panic("OOM");
                 self.recordStorage(stmt_idx);
                 self.scopes.insert(self.nameSlice(fr.var_name), .{
                     .name = fr.var_name,
                     .kind = .local,
                     .decl_node = stmt_idx,
-                    .type_idx = self.i32_ty,
+                    .type_idx = if (self.type_pool.get(start_ty) == .int) start_ty else self.i32_ty,
                 }) catch @panic("OOM");
                 try self.checkLoopBody(stmt_idx, fr.body, fr.label);
                 self.popBorrowScope();
@@ -2914,16 +2942,15 @@ pub const TypeChecker = struct {
             .binary_op => |b| return self.inferBinaryType(expr_idx, b, null),
             .unary_op => |u| {
                 const operand_ty = self.inferExprType(u.operand);
-                return switch (u.op) {
-                    .ref, .mut_ref => blk: {
-                        if (!self.in_type_ref) self.checkAddressOf(expr_idx, u.op, u.operand);
-                        break :blk self.type_pool.add(.{ .pointer = .{
-                            .elem = operand_ty,
-                            .mutable = u.op == .mut_ref,
-                        } }) catch @panic("OOM");
-                    },
-                    else => operand_ty,
-                };
+                if (u.op == .ref or u.op == .mut_ref) {
+                    if (!self.in_type_ref) self.checkAddressOf(expr_idx, u.op, u.operand);
+                    return self.type_pool.add(.{ .pointer = .{
+                        .elem = operand_ty,
+                        .mutable = u.op == .mut_ref,
+                    } }) catch @panic("OOM");
+                }
+                self.checkUnaryOperandType(expr_idx, u.op, operand_ty);
+                return operand_ty;
             },
             .deref => |operand| {
                 const operand_ty = self.inferExprType(operand);
@@ -3158,15 +3185,35 @@ pub const TypeChecker = struct {
                     for (m.arms.indices) |arm_idx| {
                         const arm = self.arena.get(arm_idx);
                         _ = self.inferExprType(arm.match_arm.pattern);
-                        if (arm.match_arm.guard) |guard| {
-                            _ = self.inferExprType(guard);
-                        }
+                        self.checkMatchGuard(arm_idx);
                         result_ty = self.inferExprType(arm.match_arm.body);
                     }
                 }
                 return result_ty;
             },
-            else => return self.void_ty,
+            .while_expr, .for_range, .for_each => {
+                self.errorAt(expr_idx, "loops in expression position are not supported", .{});
+                return self.void_ty;
+            },
+            .let_stmt,
+            .return_stmt,
+            .break_stmt,
+            .continue_stmt,
+            .unreachable_stmt,
+            .expr_stmt,
+            .defer_stmt,
+            => {
+                self.errorAt(expr_idx, "a statement cannot be used as a value", .{});
+                return self.void_ty;
+            },
+            .fn_decl, .test_decl, .struct_decl, .enum_decl, .import_decl, .module => {
+                self.errorAt(expr_idx, "a declaration cannot be used as a value", .{});
+                return self.void_ty;
+            },
+            .param, .field, .enum_variant, .match_arm, .struct_init_field => {
+                self.errorAt(expr_idx, "syntax node '{s}' cannot be used as a value", .{@tagName(expr.*)});
+                return self.void_ty;
+            },
         }
     }
 
@@ -3293,6 +3340,25 @@ pub const TypeChecker = struct {
             .int, .float => true,
             else => false,
         };
+    }
+
+    fn checkUnaryOperandType(self: *TypeChecker, expr_idx: NodeIdx, op: ast.UnaryOp, operand_ty: TypeIdx) void {
+        const sem = self.type_pool.get(operand_ty);
+        switch (op) {
+            .neg => switch (sem) {
+                .int, .float, .inferred, .generic_param, .void => {},
+                else => self.errorAt(expr_idx, "operator '-' requires a numeric operand, got '{s}'", .{self.typeName(operand_ty)}),
+            },
+            .not => switch (sem) {
+                .bool_type, .inferred, .generic_param, .void => {},
+                else => self.errorAt(expr_idx, "operator '!' requires a bool operand, got '{s}'", .{self.typeName(operand_ty)}),
+            },
+            .bit_not => switch (sem) {
+                .int, .inferred, .generic_param, .void => {},
+                else => self.errorAt(expr_idx, "operator '~' requires an integer operand, got '{s}'", .{self.typeName(operand_ty)}),
+            },
+            .ref, .mut_ref => {},
+        }
     }
 
     /// `String` is the source-level alias for a byte slice. There is no
@@ -4304,6 +4370,7 @@ pub const TypeChecker = struct {
             .unary_op => |u| {
                 if ((u.op == .neg or u.op == .bit_not) and self.isNumericType(expected)) {
                     const ty = self.inferExprTypeExpected(u.operand, expected);
+                    self.checkUnaryOperandType(expr_idx, u.op, ty);
                     self.setNodeType(expr_idx, ty);
                     return ty;
                 }
@@ -5642,6 +5709,15 @@ pub const TypeChecker = struct {
         };
     }
 
+    fn checkMatchGuard(self: *TypeChecker, arm_idx: NodeIdx) void {
+        const arm = self.arena.get(arm_idx);
+        const guard = arm.match_arm.guard orelse return;
+        const guard_ty = self.inferExprType(guard);
+        if (!self.typesEqual(guard_ty, self.bool_ty)) {
+            self.errorAt(guard, "match guard must be bool, got '{s}'", .{self.typeName(guard_ty)});
+        }
+    }
+
     fn checkMatchStmt(self: *TypeChecker, stmt_idx: NodeIdx, m: anytype) anyerror!void {
         const scrut_ty = self.inferExprType(m.scrutinee);
         const scrut_sem = self.type_pool.get(scrut_ty);
@@ -5660,9 +5736,7 @@ pub const TypeChecker = struct {
             for (m.arms.indices) |arm_idx| {
                 const arm = self.arena.get(arm_idx);
                 _ = self.inferExprType(arm.match_arm.pattern);
-                if (arm.match_arm.guard) |guard| {
-                    _ = self.inferExprType(guard);
-                }
+                self.checkMatchGuard(arm_idx);
                 _ = self.inferExprType(arm.match_arm.body);
             }
         }
@@ -5687,12 +5761,7 @@ pub const TypeChecker = struct {
             _ = try self.pushBorrowScope(self.scopes.currentScope());
             defer self.popBorrowScope();
             _ = self.inferExprType(arm.match_arm.pattern);
-            if (arm.match_arm.guard) |guard| {
-                const guard_ty = self.inferExprType(guard);
-                if (!self.typesEqual(guard_ty, self.bool_ty)) {
-                    self.errorAt(arm_idx, "match guard must be bool, got '{s}'", .{self.typeName(guard_ty)});
-                }
-            }
+            self.checkMatchGuard(arm_idx);
             return self.inferExprType(arm.match_arm.body);
         }
         const variant = self.enumVariantFor(enum_node, pattern) orelse {
@@ -5720,12 +5789,7 @@ pub const TypeChecker = struct {
             }
         }
         _ = self.inferExprType(arm.match_arm.pattern);
-        if (arm.match_arm.guard) |guard| {
-            const guard_ty = self.inferExprType(guard);
-            if (!self.typesEqual(guard_ty, self.bool_ty)) {
-                self.errorAt(arm_idx, "match guard must be bool, got '{s}'", .{self.typeName(guard_ty)});
-            }
-        }
+        self.checkMatchGuard(arm_idx);
         const body_ty = self.inferExprType(arm.match_arm.body);
         self.popBorrowScope();
         return body_ty;
@@ -5815,6 +5879,13 @@ pub const TypeChecker = struct {
                 }
             },
             else => {},
+        }
+    }
+
+    fn checkRangeBound(self: *TypeChecker, node_idx: NodeIdx, bound_ty: TypeIdx) void {
+        switch (self.type_pool.get(bound_ty)) {
+            .int, .inferred, .generic_param, .void => {},
+            else => self.errorAt(node_idx, "range loop bounds must be integers, got '{s}'", .{self.typeName(bound_ty)}),
         }
     }
 

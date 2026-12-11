@@ -1272,6 +1272,24 @@ runtime-only fn writing `x` + newline to stdout:
   `?` and is checked at its eventual escape. These are R44 storage-escape checks, not borrow-
   checker extensions; `unsafe` does not disable them. Diagnostics name the region whose
   storage could be invalidated.
+- **R69 (unary operand discipline).** Prefix `-` requires an integer or float operand, `!`
+  requires `bool`, and `~` requires an integer. The result retains the operand type. These
+  checks apply both to ordinary inference and to expected-type inference under R53a: an
+  annotation cannot make an invalid unary expression valid. Unresolved closure/generic
+  placeholders remain permissive until their concrete types are known, at which point the
+  same rules apply.
+- **R69a (range-bound and match-guard typing).** Both bounds of a numeric `for` range must be
+  integers of the same type, including width and signedness under R53; a literal bound may
+  adopt the other bound's integer type through R53a. The loop variable has that common type.
+  Every `match` guard must have type `bool`, whether the scrutinee is an enum, an integer, or
+  another scalar and whether the match is a statement or a value expression. Guard checking
+  is independent of pattern validity and of R68a's runtime no-arm path.
+- **R69b (value-position rejection).** Statements, declarations, and structural AST nodes do
+  not silently acquire `void` type when used as values. Loops are statements rather than value
+  expressions; array/slice/function type constructors and generic type applications are not
+  runtime values. Typechecking or lowering rejects each misplaced node with a diagnostic that
+  identifies the invalid context. Error-recovery sentinel values may still be emitted after a
+  diagnostic, but never as a successful silent no-op.
 
 ## 11. Conformance checklist
 
@@ -1309,6 +1327,7 @@ Each `docs/syntax.md` surface construct and its binding rule:
 | module-level constants, mutable globals, and checked global access | R51–R51d |
 | `as` casts, pointer interop, bitcasts, and pointer-width aliases | R52–R52b |
 | strict integer widths and expected-type literal inference | R53–R53a |
+| unary operands, numeric range bounds, match guards, and value-position rejection | R69–R69b |
 | dense integer `match` table dispatch and out-of-range panic | R57, R68a |
 | `?` on `Result`/`Option` | R26–R29 |
 | `match` exhaustiveness with `?` | R28b |

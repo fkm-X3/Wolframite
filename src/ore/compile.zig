@@ -14,6 +14,8 @@ const compiler = @import("compiler");
 const api = @import("Tungsten").api;
 const ferro = @import("Tungsten").ferro;
 const wfr_abi_reader = @import("Tungsten").reader;
+const verify_ir = @import("Tungsten").verify_ir;
+const sim = @import("Tungsten").sim;
 
 const Allocator = std.mem.Allocator;
 const lexer_mod = compiler.lexer;
@@ -557,7 +559,15 @@ test "compileFileSeparateInDir: five modules emit five linked-symbol objects" {
     }
 }
 
-fn expectExampleWfrAbiRoundTrip(dir: std.Io.Dir, path: []const u8) !void {
+const example_opcode_count = @typeInfo(api.Opcode).@"enum".field_names.len;
+const ExampleOpcodeCoverage = [example_opcode_count]bool;
+
+fn expectExampleWfrAbiRoundTrip(
+    dir: std.Io.Dir,
+    path: []const u8,
+    opcodes: *ExampleOpcodeCoverage,
+    simulated_count: *usize,
+) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
@@ -581,19 +591,95 @@ fn expectExampleWfrAbiRoundTrip(dir: std.Io.Dir, path: []const u8) !void {
         return err;
     };
     defer parsed.deinit();
+
+    var verifier = verify_ir.init(gpa, &parsed.module);
+    defer verify_ir.deinit(&verifier);
+    const report_count = try verify_ir.verifyAll(&verifier);
+    if (report_count != 0) {
+        std.debug.print("IR verification failed for example '{s}':\n", .{path});
+        for (verifier.reports.items) |report| {
+            std.debug.print("  {s} %{d}.{d}: {s}\n", .{ report.function, report.inst, report.operand, report.message });
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 0), report_count);
+
+    var main_function: ?usize = null;
+    for (parsed.module.functions.items, 0..) |function, function_idx| {
+        if (std.mem.eql(u8, parsed.module.strings.get(function.name), "main")) main_function = function_idx;
+        for (function.instructions.items) |inst| {
+            opcodes[@backingInt(inst.opcode)] = true;
+        }
+    }
+
+    if (main_function) |function_idx| {
+        var simulator = try sim.Simulator.init(gpa, &parsed.module, function_idx);
+        defer simulator.deinit();
+        simulator.instruction_limit = 1_000_000;
+        simulator.run() catch |err| switch (err) {
+            error.Trap, error.ExternalCallUnimplemented, error.InstructionLimitExceeded => {},
+            else => {
+                const failed_function = parsed.module.functions.items[simulator.current_func];
+                const failed_opcode = if (simulator.pc < failed_function.instructions.items.len)
+                    @tagName(failed_function.instructions.items[simulator.pc].opcode)
+                else
+                    "<out of range>";
+                std.debug.print("simulation failed for example '{s}' after {d} instructions: {s} in {s} at pc {d} ({s}), bb{d}\n", .{
+                    path,
+                    simulator.instructions_executed,
+                    @errorName(err),
+                    parsed.module.strings.get(failed_function.name),
+                    simulator.pc,
+                    failed_opcode,
+                    simulator.current_block,
+                });
+                if (simulator.pc < failed_function.instructions.items.len and failed_function.instructions.items[simulator.pc].opcode == .load) {
+                    const load_ops = failed_function.getOperands(failed_function.instructions.items[simulator.pc].operands);
+                    const pointer_slot = load_ops[0];
+                    if (pointer_slot < simulator.slots.items.len) {
+                        const address: u64 = @bitCast(simulator.slots.items[pointer_slot]);
+                        const memory_slot = address / 8;
+                        std.debug.print("  load pointer %{d} = {d}; memory words {d}, target word {d}, defined {any}\n", .{
+                            pointer_slot,
+                            address,
+                            simulator.memory.items.len,
+                            memory_slot,
+                            if (memory_slot < simulator.memory_defined.items.len) simulator.memory_defined.items[memory_slot] else false,
+                        });
+                    }
+                }
+                return err;
+            },
+        };
+        try std.testing.expect(simulator.instructions_executed != 0);
+        simulated_count.* += 1;
+    }
+
     const round_tripped = try parsed.emitObject();
     try std.testing.expectEqualSlices(u8, object_result.text.?, round_tripped);
 }
 
-test "wfr_abi reader round trips every Wolframite example to identical object bytes" {
+test "examples round trip verify and execute through the IR simulator" {
     var examples = try std.Io.Dir.cwd().openDir(std.testing.io, "examples", .{ .iterate = true });
     defer examples.close(std.testing.io);
-    var iterator = examples.iterate();
+    var opcodes: ExampleOpcodeCoverage = undefined;
+    @memset(&opcodes, false);
+    var simulated_count: usize = 0;
     var example_count: usize = 0;
+
+    var iterator = examples.iterate();
     while (try iterator.next(std.testing.io)) |entry| {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".wfr")) continue;
-        try expectExampleWfrAbiRoundTrip(examples, entry.name);
+        try expectExampleWfrAbiRoundTrip(examples, entry.name, &opcodes, &simulated_count);
         example_count += 1;
     }
+    try expectExampleWfrAbiRoundTrip(examples, "bootstrap/main.wfr", &opcodes, &simulated_count);
+    example_count += 1;
+
+    var observed_opcodes: usize = 0;
+    for (opcodes) |observed| {
+        if (observed) observed_opcodes += 1;
+    }
     try std.testing.expect(example_count > 40);
+    try std.testing.expect(simulated_count > 30);
+    try std.testing.expect(observed_opcodes > 20);
 }
