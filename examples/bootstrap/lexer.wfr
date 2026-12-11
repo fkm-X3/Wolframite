@@ -1,0 +1,394 @@
+// The toy lexer owns fixed-capacity scalar token columns. Tokens exposed to
+// callers are structs, while their storage has simple static initializers.
+
+fn configured_token_limit() -> i32 {
+    return 96
+}
+
+let token_limit = comptime configured_token_limit()
+
+let kind_end = 0
+let kind_number = 1
+let kind_identifier = 2
+let kind_let = 3
+let kind_plus = 4
+let kind_minus = 5
+let kind_star = 6
+let kind_slash = 7
+let kind_percent = 8
+let kind_left_paren = 9
+let kind_right_paren = 10
+let kind_equal = 11
+let kind_equal_equal = 12
+let kind_bang = 13
+let kind_bang_equal = 14
+let kind_less = 15
+let kind_less_equal = 16
+let kind_greater = 17
+let kind_greater_equal = 18
+let kind_and_and = 19
+let kind_or_or = 20
+let kind_semicolon = 21
+
+struct Token {
+    kind: i32,
+    start: i32,
+    end: i32,
+    value: i64,
+}
+
+mut token_kinds: [token_limit]i32 = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+mut token_starts: [token_limit]i32 = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+mut token_ends: [token_limit]i32 = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+mut token_values: [token_limit]i64 = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+mut token_total: i32 = 0
+mut scanned_tokens: i64 = 0
+mut offset: i32 = 0
+
+fn token_at(index: i32) -> Token {
+    return Token{
+        .kind = token_kinds[index],
+        .start = token_starts[index],
+        .end = token_ends[index],
+        .value = token_values[index],
+    }
+}
+
+fn token_count() -> i32 {
+    return token_total
+}
+
+fn scanned_token_count() -> i64 {
+    return scanned_tokens
+}
+
+fn token(kind: i32, start: i32, end: i32) -> Token {
+    return Token{ .kind = kind, .start = start, .end = end, .value = 0 }
+}
+
+fn emit(item: Token) -> Result[i32, i32] {
+    let index = token_total
+    if index >= token_limit {
+        return Err(1)
+    }
+    token_kinds[index] = item.kind
+    token_starts[index] = item.start
+    token_ends[index] = item.end
+    token_values[index] = item.value
+    token_total = index + 1
+    scanned_tokens += 1
+    return Ok(index)
+}
+
+fn is_end(item: Token) -> bool {
+    return item.kind == kind_end
+}
+
+fn is_number(item: Token) -> bool {
+    return item.kind == kind_number
+}
+
+fn is_identifier(item: Token) -> bool {
+    return item.kind == kind_identifier
+}
+
+fn is_let(item: Token) -> bool {
+    return item.kind == kind_let
+}
+
+fn is_left_paren(item: Token) -> bool {
+    return item.kind == kind_left_paren
+}
+
+fn is_right_paren(item: Token) -> bool {
+    return item.kind == kind_right_paren
+}
+
+fn is_assignment(item: Token) -> bool {
+    return item.kind == kind_equal
+}
+
+fn is_semicolon(item: Token) -> bool {
+    return item.kind == kind_semicolon
+}
+
+fn is_unary(item: Token) -> bool {
+    return item.kind == kind_plus || item.kind == kind_minus || item.kind == kind_bang
+}
+
+fn unary_operator(item: Token) -> i32 {
+    if item.kind == kind_plus { return 15 }
+    if item.kind == kind_minus { return 14 }
+    if item.kind == kind_bang { return 16 }
+    return 0
+}
+
+fn binary_precedence(item: Token) -> i32 {
+    return match item.kind {
+        kind_or_or => 1,
+        kind_and_and => 2,
+        kind_equal_equal => 3,
+        kind_bang_equal => 3,
+        kind_less => 4,
+        kind_less_equal => 4,
+        kind_greater => 4,
+        kind_greater_equal => 4,
+        kind_plus => 5,
+        kind_minus => 5,
+        kind_star => 6,
+        kind_slash => 6,
+        kind_percent => 6,
+        _ => 0,
+    }
+}
+
+fn binary_operator(item: Token) -> i32 {
+    return match item.kind {
+        kind_plus => 1,
+        kind_minus => 2,
+        kind_star => 3,
+        kind_slash => 4,
+        kind_percent => 5,
+        kind_equal_equal => 6,
+        kind_bang_equal => 7,
+        kind_less => 8,
+        kind_less_equal => 9,
+        kind_greater => 10,
+        kind_greater_equal => 11,
+        kind_and_and => 12,
+        kind_or_or => 13,
+        _ => 0,
+    }
+}
+
+fn is_alpha(byte: u8) -> bool {
+    return (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || byte == '_'
+}
+
+fn is_digit(byte: u8) -> bool {
+    return byte >= '0' && byte <= '9'
+}
+
+fn is_punctuation(byte: u8) -> bool {
+    return byte == '+' || byte == '-' || byte == '*' || byte == '/' || byte == '%' || byte == '(' || byte == ')' || byte == ';' || byte == '=' || byte == '!' || byte == '<' || byte == '>' || byte == '&' || byte == '|'
+}
+
+fn digit_value(byte: u8) -> i32 {
+    if byte >= '0' && byte <= '9' {
+        return (byte - '0') as i32
+    }
+    if byte >= 'a' && byte <= 'f' {
+        return (byte - 'a') as i32 + 10
+    }
+    if byte >= 'A' && byte <= 'F' {
+        return (byte - 'A') as i32 + 10
+    }
+    return -1
+}
+
+fn digit_checker(base: i32) -> fn(u8) -> bool {
+    return |byte| {
+        let value = digit_value(byte)
+        return value >= 0 && value < base
+    }
+}
+
+fn scan_number(source: String) -> Result[i32, i32] {
+    let length = source.len as i32
+    let start = offset
+    mut base = 10
+    mut value: i64 = 0
+
+    if start + 1 < length && source[start] == '0' && (source[start + 1] == 'x' || source[start + 1] == 'X') {
+        base = 16
+        offset += 2
+    } else if start + 1 < length && source[start] == '0' && (source[start + 1] == 'b' || source[start + 1] == 'B') {
+        base = 2
+        offset += 2
+    }
+
+    if offset >= length || digit_value(source[offset]) < 0 || digit_value(source[offset]) >= base {
+        return Err(2)
+    }
+
+    region digit_scope {
+        let accepts = digit_checker(base)
+        digits: while offset < length {
+            let byte = source[offset]
+            if !accepts(byte) {
+                break digits
+            }
+            let digit = digit_value(byte)
+            value = value * (base as i64) + (digit as i64)
+            offset += 1
+        }
+    }
+
+    let item = Token{ .kind = kind_number, .start = start, .end = offset, .value = value }
+    return emit(item)
+}
+
+fn scan_identifier(source: String) -> Result[i32, i32] {
+    let length = source.len as i32
+    let start = offset
+    while offset < length {
+        let byte = source[offset]
+        if !is_alpha(byte) && !is_digit(byte) {
+            break
+        }
+        offset += 1
+    }
+    let spelling = source[start..offset]
+    let kind = if string_eq(spelling, "let") { kind_let } else { kind_identifier }
+    let item = token(kind, start, offset)
+    return emit(item)
+}
+
+fn lex(source: String) -> Result[i32, i32] {
+    token_total = 0
+    offset = 0
+    let length = source.len as i32
+
+    scan: while offset < length {
+        let byte = source[offset]
+
+        if byte == ' ' || byte == '\t' || byte == '\r' || byte == '\n' {
+            offset += 1
+            continue scan
+        }
+        if byte == '/' && offset + 1 < length && source[offset + 1] == '/' {
+            comment: while offset < length {
+                if source[offset] == '\n' {
+                    break comment
+                }
+                offset += 1
+            }
+            continue scan
+        }
+
+        if is_digit(byte) {
+            let _ = scan_number(source)?
+            continue scan
+        }
+        if is_alpha(byte) {
+            let _ = scan_identifier(source)?
+            continue scan
+        }
+
+        if byte == '&' && (offset + 1 >= length || source[offset + 1] != '&') {
+            return Err(3)
+        }
+        if byte == '|' && (offset + 1 >= length || source[offset + 1] != '|') {
+            return Err(4)
+        }
+        if !is_punctuation(byte) {
+            return Err(5)
+        }
+
+        let start = offset
+        mut width: i32 = 1
+        mut kind = kind_end
+        if byte == '+' {
+            kind = kind_plus
+        } else if byte == '-' {
+            kind = kind_minus
+        } else if byte == '*' {
+            kind = kind_star
+        } else if byte == '/' {
+            kind = kind_slash
+        } else if byte == '%' {
+            kind = kind_percent
+        } else if byte == '(' {
+            kind = kind_left_paren
+        } else if byte == ')' {
+            kind = kind_right_paren
+        } else if byte == ';' {
+            kind = kind_semicolon
+        } else if byte == '=' {
+            if offset + 1 < length && source[offset + 1] == '=' {
+                width = 2
+                kind = kind_equal_equal
+            } else {
+                kind = kind_equal
+            }
+        } else if byte == '!' {
+            if offset + 1 < length && source[offset + 1] == '=' {
+                width = 2
+                kind = kind_bang_equal
+            } else {
+                kind = kind_bang
+            }
+        } else if byte == '<' {
+            if offset + 1 < length && source[offset + 1] == '=' {
+                width = 2
+                kind = kind_less_equal
+            } else {
+                kind = kind_less
+            }
+        } else if byte == '>' {
+            if offset + 1 < length && source[offset + 1] == '=' {
+                width = 2
+                kind = kind_greater_equal
+            } else {
+                kind = kind_greater
+            }
+        } else if byte == '&' {
+            width = 2
+            kind = kind_and_and
+        } else if byte == '|' {
+            width = 2
+            kind = kind_or_or
+        }
+        let item = token(kind, start, start + width)
+        let _ = emit(item)?
+        offset += width
+    }
+
+    let end = token(kind_end, length, length)
+    let _ = emit(end)?
+    return Ok(token_total)
+}
+
+fn assert_valid_stream() {
+    assert(token_total == 11)
+    assert(token_at(3).value == 16)
+    assert(token_at(5).value == 3)
+    assert(!is_identifier(token_at(0)))
+    assert(is_let(token_at(0)))
+}
+
+test "lex numbers names and operators" {
+    let result = lex("let total = 0x10 + 0b11; total >= 19")
+    match result {
+        Ok(_) => assert_valid_stream(),
+        Err(_) => assert(false),
+    }
+}

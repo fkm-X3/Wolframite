@@ -1,0 +1,82 @@
+import console
+import evaluator
+import errors
+import lexer
+
+fn print_value(value: i64) {
+    print("= " + itoa(value))
+}
+
+fn print_error(code: i32) {
+    print("error: " + errors.message(code))
+}
+
+fn print_help() {
+    print("grammar: let name = expr; name = expr; expr")
+    print("operators: + - * / % == != < <= > >= && || !")
+    print("commands: :env :stats :clear :help :quit")
+}
+
+fn print_stats() {
+    print("tokens scanned: " + itoa(lexer.scanned_token_count()))
+    print("nodes evaluated: " + itoa(evaluator.evaluation_count()))
+    print("variables: " + itoa(evaluator.variable_count() as i64))
+}
+
+fn execute(source: String) {
+    let result = evaluator.run(source)
+    match result {
+        Ok(value) => print_value(value),
+        Err(code) => print_error(code),
+    }
+}
+
+fn main() -> i32 {
+    print("bootstrap calculator")
+    print("type :help for commands")
+
+    repl: while true {
+        console.prompt()
+        let input = console.read_line()
+        match input {
+            Ok(length) => {
+                if length < 0 {
+                    print("")
+                    break repl
+                }
+
+                let source = console.source()
+                if source.len == 0 {
+                    continue repl
+                }
+                if string_eq(source, ":quit") {
+                    print("bye")
+                    break repl
+                }
+                if string_eq(source, ":help") {
+                    print_help()
+                    continue repl
+                }
+                if string_eq(source, ":env") {
+                    evaluator.print_environment()
+                    continue repl
+                }
+                if string_eq(source, ":stats") {
+                    print_stats()
+                    continue repl
+                }
+                if string_eq(source, ":clear") {
+                    evaluator.clear_environment()
+                    print("variables cleared")
+                    continue repl
+                }
+                execute(source)
+            },
+            Err(code) => {
+                print_error(code)
+                return 1
+            },
+        }
+    }
+    return 0
+}

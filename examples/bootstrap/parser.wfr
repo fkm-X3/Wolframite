@@ -1,0 +1,166 @@
+import lexer
+import ast
+
+// Recursive-descent statements plus Pratt expression parsing. All child links
+// are indices into the AST module's checked, fixed-capacity storage.
+
+mut cursor: i32 = 0
+
+fn peek() -> lexer.Token {
+    return lexer.token_at(cursor)
+}
+
+fn peek_next() -> lexer.Token {
+    if cursor + 1 >= lexer.token_count() {
+        return lexer.token_at(lexer.token_count() - 1)
+    }
+    return lexer.token_at(cursor + 1)
+}
+
+fn advance() {
+    if cursor + 1 < lexer.token_count() {
+        cursor += 1
+    }
+}
+
+fn parse_expression(min_precedence: i32) -> Result[i32, i32] {
+    mut left = parse_prefix()?
+
+    operators: while true {
+        let item = peek()
+        let precedence = lexer.binary_precedence(item)
+        if precedence == 0 || precedence < min_precedence {
+            break operators
+        }
+
+        advance()
+        let right = parse_expression(precedence + 1)?
+        let node = ast.binary(lexer.binary_operator(item), left, right, item.start)
+        left = ast.emit(node)?
+    }
+    return Ok(left)
+}
+
+fn parse_prefix() -> Result[i32, i32] {
+    let item = peek()
+
+    if lexer.is_number(item) {
+        advance()
+        let node = ast.number(item.value, item.start, item.end)
+        return ast.emit(node)
+    }
+
+    if lexer.is_identifier(item) {
+        advance()
+        let node = ast.name(item.start, item.end)
+        return ast.emit(node)
+    }
+
+    if lexer.is_left_paren(item) {
+        advance()
+        let inner = parse_expression(1)?
+        if !lexer.is_right_paren(peek()) {
+            return Err(8)
+        }
+        advance()
+        return Ok(inner)
+    }
+
+    if lexer.is_unary(item) {
+        advance()
+        let operand = parse_expression(7)?
+        let node = ast.unary(lexer.unary_operator(item), operand, item.start)
+        return ast.emit(node)
+    }
+
+    return Err(9)
+}
+
+fn parse_statement() -> Result[i32, i32] {
+    let first = peek()
+
+    if lexer.is_let(first) {
+        advance()
+        let name_token = peek()
+        if !lexer.is_identifier(name_token) {
+            return Err(10)
+        }
+        advance()
+        if !lexer.is_assignment(peek()) {
+            return Err(11)
+        }
+        advance()
+        let value = parse_expression(1)?
+        let node = ast.binding(ast.bind_kind(), name_token.start, name_token.end, value)
+        return ast.emit(node)
+    }
+
+    if lexer.is_identifier(first) && lexer.is_assignment(peek_next()) {
+        advance()
+        advance()
+        let value = parse_expression(1)?
+        let node = ast.binding(ast.assign_kind(), first.start, first.end, value)
+        return ast.emit(node)
+    }
+
+    return parse_expression(1)
+}
+
+fn parse(source: String) -> Result[i32, i32] {
+    let _ = lexer.lex(source)?
+    cursor = 0
+    ast.reset()
+
+    statements: while !lexer.is_end(peek()) {
+        if lexer.is_semicolon(peek()) {
+            advance()
+            continue statements
+        }
+
+        let root = parse_statement()?
+        let _ = ast.append_root(root)?
+
+        if lexer.is_semicolon(peek()) {
+            advance()
+            continue statements
+        }
+        if !lexer.is_end(peek()) {
+            return Err(12)
+        }
+    }
+    return Ok(ast.root_count())
+}
+
+fn assert_expression_shape() {
+    assert(ast.root_count() == 1)
+    let root = ast.node_at(ast.root_at(0))
+    assert(root.kind == ast.binary_kind())
+    assert(root.operator == ast.add_op())
+    let right = ast.node_at(root.right)
+    assert(right.kind == ast.binary_kind())
+    assert(right.operator == ast.multiply_op())
+}
+
+test "parse precedence into flat AST nodes" {
+    let result = parse("1 + 2 * 3")
+    match result {
+        Ok(_) => assert_expression_shape(),
+        Err(_) => assert(false),
+    }
+}
+
+fn assert_statement_shape() {
+    assert(ast.root_count() == 2)
+    let binding = ast.node_at(ast.root_at(0))
+    let assignment = ast.node_at(ast.root_at(1))
+    assert(binding.kind == ast.bind_kind())
+    assert(assignment.kind == ast.assign_kind())
+}
+
+test "parse bindings assignments and semicolons" {
+    let result = parse("let x = 4; x = x + 1")
+    match result {
+        Ok(_) => assert_statement_shape(),
+        Err(_) => assert(false),
+    }
+}

@@ -1,0 +1,24 @@
+bootstrap calculator
+type :help for commands
+boot> = 7
+boot> = 18
+boot> = 18
+boot> = 4
+boot> = 4
+boot> = 9
+boot> = 0
+boot> = 1
+boot> = 1
+boot> = 1
+boot> error: division by zero
+boot> error: unknown variable
+boot> error: cannot assign an undeclared variable
+boot> error: expected a number, name, unary operator, or parenthesized expression
+boot> x = 4
+y = 8
+boot> tokens scanned: 76
+nodes evaluated: 47
+variables: 2
+boot> variables cleared
+boot> (no variables)
+boot> bye

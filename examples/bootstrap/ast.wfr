@@ -1,0 +1,271 @@
+// Flat AST storage keeps ownership simple: nodes refer to children by index,
+// and names remain source ranges instead of borrowing temporary input buffers.
+
+fn configured_node_limit() -> i32 {
+    return 128
+}
+
+fn configured_root_limit() -> i32 {
+    return 24
+}
+
+let node_limit = comptime configured_node_limit()
+let root_limit = comptime configured_root_limit()
+
+let kind_number = 1
+let kind_name = 2
+let kind_unary = 3
+let kind_binary = 4
+let kind_bind = 5
+let kind_assign = 6
+
+let op_none = 0
+let op_add = 1
+let op_subtract = 2
+let op_multiply = 3
+let op_divide = 4
+let op_remainder = 5
+let op_equal = 6
+let op_not_equal = 7
+let op_less = 8
+let op_less_equal = 9
+let op_greater = 10
+let op_greater_equal = 11
+let op_and = 12
+let op_or = 13
+let op_negate = 14
+let op_positive = 15
+let op_not = 16
+
+struct Node {
+    kind: i32,
+    operator: i32,
+    left: i32,
+    right: i32,
+    value: i64,
+    start: i32,
+    end: i32,
+}
+
+mut node_kinds: [node_limit]i32 = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+mut node_operators: [node_limit]i32 = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+mut node_left: [node_limit]i32 = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+mut node_right: [node_limit]i32 = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+mut node_values: [node_limit]i64 = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+mut node_starts: [node_limit]i32 = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+mut node_ends: [node_limit]i32 = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+mut roots: [root_limit]i32 = [
+    -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1,
+]
+mut node_total: i32 = 0
+mut root_total: i32 = 0
+
+fn reset() {
+    node_total = 0
+    root_total = 0
+}
+
+fn node_count() -> i32 {
+    return node_total
+}
+
+fn root_count() -> i32 {
+    return root_total
+}
+
+fn node_at(index: i32) -> Node {
+    return Node{
+        .kind = node_kinds[index],
+        .operator = node_operators[index],
+        .left = node_left[index],
+        .right = node_right[index],
+        .value = node_values[index],
+        .start = node_starts[index],
+        .end = node_ends[index],
+    }
+}
+
+fn root_at(index: i32) -> i32 {
+    return roots[index]
+}
+
+fn emit(item: Node) -> Result[i32, i32] {
+    let index = node_total
+    if index >= node_limit {
+        return Err(6)
+    }
+    node_kinds[index] = item.kind
+    node_operators[index] = item.operator
+    node_left[index] = item.left
+    node_right[index] = item.right
+    node_values[index] = item.value
+    node_starts[index] = item.start
+    node_ends[index] = item.end
+    node_total = index + 1
+    return Ok(index)
+}
+
+fn append_root(index: i32) -> Result[i32, i32] {
+    if root_total >= root_limit {
+        return Err(7)
+    }
+    let slot = root_total
+    roots[slot] = index
+    root_total = slot + 1
+    return Ok(slot)
+}
+
+fn number(value: i64, start: i32, end: i32) -> Node {
+    return Node{
+        .kind = kind_number,
+        .operator = op_none,
+        .left = -1,
+        .right = -1,
+        .value = value,
+        .start = start,
+        .end = end,
+    }
+}
+
+fn name(start: i32, end: i32) -> Node {
+    return Node{
+        .kind = kind_name,
+        .operator = op_none,
+        .left = -1,
+        .right = -1,
+        .value = 0,
+        .start = start,
+        .end = end,
+    }
+}
+
+fn unary(operator: i32, operand: i32, start: i32) -> Node {
+    return Node{
+        .kind = kind_unary,
+        .operator = operator,
+        .left = operand,
+        .right = -1,
+        .value = 0,
+        .start = start,
+        .end = 0,
+    }
+}
+
+fn binary(operator: i32, left: i32, right: i32, start: i32) -> Node {
+    return Node{
+        .kind = kind_binary,
+        .operator = operator,
+        .left = left,
+        .right = right,
+        .value = 0,
+        .start = start,
+        .end = 0,
+    }
+}
+
+fn binding(kind: i32, start: i32, end: i32, value: i32) -> Node {
+    return Node{
+        .kind = kind,
+        .operator = op_none,
+        .left = -1,
+        .right = value,
+        .value = 0,
+        .start = start,
+        .end = end,
+    }
+}
+
+fn number_kind() -> i32 { return kind_number }
+fn name_kind() -> i32 { return kind_name }
+fn unary_kind() -> i32 { return kind_unary }
+fn binary_kind() -> i32 { return kind_binary }
+fn bind_kind() -> i32 { return kind_bind }
+fn assign_kind() -> i32 { return kind_assign }
+
+fn add_op() -> i32 { return op_add }
+fn subtract_op() -> i32 { return op_subtract }
+fn multiply_op() -> i32 { return op_multiply }
+fn divide_op() -> i32 { return op_divide }
+fn remainder_op() -> i32 { return op_remainder }
+fn equal_op() -> i32 { return op_equal }
+fn not_equal_op() -> i32 { return op_not_equal }
+fn less_op() -> i32 { return op_less }
+fn less_equal_op() -> i32 { return op_less_equal }
+fn greater_op() -> i32 { return op_greater }
+fn greater_equal_op() -> i32 { return op_greater_equal }
+fn and_op() -> i32 { return op_and }
+fn or_op() -> i32 { return op_or }
+fn negate_op() -> i32 { return op_negate }
+fn positive_op() -> i32 { return op_positive }
+fn not_op() -> i32 { return op_not }
+
+comptime {
+    @assert(node_limit == 128, "unexpected AST node capacity")
+    @assert(root_limit == 24, "unexpected AST root capacity")
+    @assert(op_not == 16, "operator tags must remain stable")
+}

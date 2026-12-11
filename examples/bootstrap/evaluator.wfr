@@ -1,0 +1,255 @@
+import parser
+import ast
+
+// The evaluator owns a small persistent environment. Names are copied into
+// runtime-owned strings so later REPL input buffers cannot invalidate them.
+
+let variable_limit = 16
+
+mut variable_names: [variable_limit]String = [
+    "", "", "", "", "", "", "", "",
+    "", "", "", "", "", "", "", "",
+]
+mut variable_values: [variable_limit]i64 = [
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+]
+mut variable_total: i32 = 0
+mut evaluated_nodes: i64 = 0
+
+fn clear_environment() {
+    variable_total = 0
+}
+
+fn variable_count() -> i32 {
+    return variable_total
+}
+
+fn evaluation_count() -> i64 {
+    return evaluated_nodes
+}
+
+fn lookup(name: String) -> Result[i64, i32] {
+    for i in 0..variable_total {
+        if string_eq(variable_names[i], name) {
+            return Ok(variable_values[i])
+        }
+    }
+    return Err(13 as i32)
+}
+
+fn store(name: String, value: i64, create: bool) -> Result[i64, i32] {
+    for i in 0..variable_total {
+        if string_eq(variable_names[i], name) {
+            variable_values[i] = value
+            return Ok(value)
+        }
+    }
+
+    if !create {
+        return Err(17 as i32)
+    }
+    if variable_total >= variable_limit {
+        return Err(14 as i32)
+    }
+
+    let owned_name = "" + name
+    let slot = variable_total
+    variable_names[slot] = owned_name
+    variable_values[slot] = value
+    variable_total = slot + 1
+    return Ok(value)
+}
+
+fn truth(value: i64) -> bool {
+    return value != 0
+}
+
+fn boolean(value: bool) -> i64 {
+    return if value { 1 as i64 } else { 0 as i64 }
+}
+
+fn apply_unary(operator: i32, value: i64) -> Result[i64, i32] {
+    if operator == ast.negate_op() {
+        return Ok(-value)
+    }
+    if operator == ast.positive_op() {
+        return Ok(value)
+    }
+    if operator == ast.not_op() {
+        return Ok(boolean(!truth(value)))
+    }
+    return Err(16 as i32)
+}
+
+fn apply_binary(operator: i32, left: i64, right: i64) -> Result[i64, i32] {
+    if operator == ast.add_op() {
+        return Ok(left + right)
+    }
+    if operator == ast.subtract_op() {
+        return Ok(left - right)
+    }
+    if operator == ast.multiply_op() {
+        return Ok(left * right)
+    }
+    if operator == ast.divide_op() {
+        if right == 0 {
+            return Err(15 as i32)
+        }
+        return Ok(left / right)
+    }
+    if operator == ast.remainder_op() {
+        if right == 0 {
+            return Err(15 as i32)
+        }
+        return Ok(left % right)
+    }
+    if operator == ast.equal_op() {
+        return Ok(boolean(left == right))
+    }
+    if operator == ast.not_equal_op() {
+        return Ok(boolean(left != right))
+    }
+    if operator == ast.less_op() {
+        return Ok(boolean(left < right))
+    }
+    if operator == ast.less_equal_op() {
+        return Ok(boolean(left <= right))
+    }
+    if operator == ast.greater_op() {
+        return Ok(boolean(left > right))
+    }
+    if operator == ast.greater_equal_op() {
+        return Ok(boolean(left >= right))
+    }
+    return Err(16 as i32)
+}
+
+fn evaluate_node(index: i32, source: String) -> Result[i64, i32] {
+    if index < 0 || index >= ast.node_count() {
+        return Err(16 as i32)
+    }
+    evaluated_nodes += 1
+    let node = ast.node_at(index)
+
+    if node.kind == ast.number_kind() {
+        return Ok(node.value)
+    }
+
+    if node.kind == ast.name_kind() {
+        let name = source[node.start..node.end]
+        return lookup(name)
+    }
+
+    if node.kind == ast.unary_kind() {
+        let operand = evaluate_node(node.left, source)?
+        return apply_unary(node.operator, operand)
+    }
+
+    if node.kind == ast.binary_kind() {
+        if node.operator == ast.and_op() {
+            let left = evaluate_node(node.left, source)?
+            if !truth(left) {
+                return Ok(0 as i64)
+            }
+            let right = evaluate_node(node.right, source)?
+            return Ok(boolean(truth(right)))
+        }
+        if node.operator == ast.or_op() {
+            let left = evaluate_node(node.left, source)?
+            if truth(left) {
+                return Ok(1 as i64)
+            }
+            let right = evaluate_node(node.right, source)?
+            return Ok(boolean(truth(right)))
+        }
+
+        let left = evaluate_node(node.left, source)?
+        let right = evaluate_node(node.right, source)?
+        return apply_binary(node.operator, left, right)
+    }
+
+    if node.kind == ast.bind_kind() {
+        let name = source[node.start..node.end]
+        let value = evaluate_node(node.right, source)?
+        return store(name, value, true)
+    }
+
+    if node.kind == ast.assign_kind() {
+        let name = source[node.start..node.end]
+        let value = evaluate_node(node.right, source)?
+        return store(name, value, false)
+    }
+
+    return Err(16 as i32)
+}
+
+fn evaluate(source: String) -> Result[i64, i32] {
+    mut last: i64 = 0
+    for i in 0..ast.root_count() {
+        last = evaluate_node(ast.root_at(i), source)?
+    }
+    return Ok(last)
+}
+
+fn run(source: String) -> Result[i64, i32] {
+    let _ = parser.parse(source)?
+    return evaluate(source)
+}
+
+fn print_environment() {
+    if variable_total == 0 {
+        print("(no variables)")
+        return
+    }
+    for i in 0..variable_total {
+        print(variable_names[i] + " = " + itoa(variable_values[i]))
+    }
+}
+
+fn assert_i64(actual: i64, expected: i64) {
+    assert(actual == expected)
+}
+
+fn assert_i32(actual: i32, expected: i32) {
+    assert(actual == expected)
+}
+
+fn assert_value(result: Result[i64, i32], expected: i64) {
+    match result {
+        Ok(value) => assert_i64(value, expected),
+        Err(_) => assert(false),
+    }
+}
+
+fn assert_error(result: Result[i64, i32], expected: i32) {
+    match result {
+        Ok(_) => assert(false),
+        Err(code) => assert_i32(code, expected),
+    }
+}
+
+test "evaluate arithmetic precedence and unary operators" {
+    clear_environment()
+    assert_value(run("1 + 2 * 3"), 7)
+    assert_value(run("-(4 + 3) * 2"), -14)
+    assert_value(run("!0 + !5"), 1)
+}
+
+test "evaluate persistent bindings and assignments" {
+    clear_environment()
+    assert_value(run("let x = 10"), 10)
+    assert_value(run("x = x * 4 + 2"), 42)
+    assert_value(run("x"), 42)
+    assert_error(run("missing = 3"), 17)
+}
+
+test "evaluate short circuit and checked division" {
+    clear_environment()
+    assert_value(run("0 && missing"), 0)
+    assert_value(run("1 || missing"), 1)
+    assert_value(run("3 < 4 && 5 >= 5"), 1)
+    assert_error(run("10 / 0"), 15)
+    assert_error(run("10 % 0"), 15)
+}
+

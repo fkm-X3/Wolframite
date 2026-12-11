@@ -1,0 +1,27 @@
+// Scalar diagnostic codes keep Result propagation independent of aggregate
+// payload layout. The user-facing boundary owns all diagnostic text.
+
+fn message(code: i32) -> String {
+    return match code {
+        1 => "too many tokens on one input line",
+        2 => "a base prefix must be followed by a digit",
+        3 => "expected '&' after '&'",
+        4 => "expected '|' after '|'",
+        5 => "unrecognized byte in input",
+        6 => "too many AST nodes on one input line",
+        7 => "too many statements on one input line",
+        8 => "expected ')' after expression",
+        9 => "expected a number, name, unary operator, or parenthesized expression",
+        10 => "expected a name after 'let'",
+        11 => "expected '=' after binding name",
+        12 => "expected ';' or end of input after statement",
+        13 => "unknown variable",
+        14 => "variable table is full",
+        15 => "division by zero",
+        16 => "invalid AST node",
+        17 => "cannot assign an undeclared variable",
+        18 => "standard input read failed",
+        19 => "input line is too long",
+        _ => "unknown internal error",
+    }
+}
