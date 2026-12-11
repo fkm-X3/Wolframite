@@ -13,6 +13,7 @@ const std = @import("std");
 const compiler = @import("compiler");
 const api = @import("Tungsten").api;
 const ferro = @import("Tungsten").ferro;
+const wfr_abi_reader = @import("Tungsten").reader;
 
 const Allocator = std.mem.Allocator;
 const lexer_mod = compiler.lexer;
@@ -554,4 +555,45 @@ test "compileFileSeparateInDir: five modules emit five linked-symbol objects" {
         try std.testing.expect(owner_defined);
         if (module_idx < 4) try std.testing.expect(dependency_undefined);
     }
+}
+
+fn expectExampleWfrAbiRoundTrip(dir: std.Io.Dir, path: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+
+    const ir_result = try compileFileInDir(gpa, std.testing.io, dir, path, .ir, .linux_x86_64, false);
+    if (!ir_result.ok) std.debug.print("IR compilation failed for example '{s}'\n", .{path});
+    try std.testing.expect(ir_result.ok);
+
+    const object_result = try compileFileInDir(gpa, std.testing.io, dir, path, .obj, .linux_x86_64, false);
+    if (!object_result.ok) std.debug.print("object compilation failed for example '{s}'\n", .{path});
+    try std.testing.expect(object_result.ok);
+
+    var diagnostic: wfr_abi_reader.Diagnostic = .{};
+    const parsed = wfr_abi_reader.parse(gpa, ir_result.text.?, &diagnostic) catch |err| {
+        std.debug.print("wfr_abi parsing failed for example '{s}' at {d}:{d}: {s}\n", .{
+            path,
+            diagnostic.line,
+            diagnostic.column,
+            diagnostic.message,
+        });
+        return err;
+    };
+    defer parsed.deinit();
+    const round_tripped = try parsed.emitObject();
+    try std.testing.expectEqualSlices(u8, object_result.text.?, round_tripped);
+}
+
+test "wfr_abi reader round trips every Wolframite example to identical object bytes" {
+    var examples = try std.Io.Dir.cwd().openDir(std.testing.io, "examples", .{ .iterate = true });
+    defer examples.close(std.testing.io);
+    var iterator = examples.iterate();
+    var example_count: usize = 0;
+    while (try iterator.next(std.testing.io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".wfr")) continue;
+        try expectExampleWfrAbiRoundTrip(examples, entry.name);
+        example_count += 1;
+    }
+    try std.testing.expect(example_count > 40);
 }

@@ -2396,6 +2396,7 @@ pub const Lowerer = struct {
                         // canonical form, so a re-signed value is re-extended
                         // for it (a register-level no-op when they match).
                         if (src_int.signed == dst.signed) return value;
+                        value = try self.ctx.buildTrunc(self.irTypeForSem(effective_src), value);
                         return if (dst.signed)
                             self.ctx.buildSext(target_ir, value)
                         else
@@ -2403,6 +2404,10 @@ pub const Lowerer = struct {
                     }
                     // Widening reads the source's bits in its own signedness.
                     if (dst.bits > src_int.bits) {
+                        // Scalar loads use 64-bit storage slots. Materialize
+                        // the declared source width first so the extension's
+                        // IR source type matches the semantic conversion.
+                        value = try self.ctx.buildTrunc(self.irTypeForSem(effective_src), value);
                         return if (src_int.signed)
                             self.ctx.buildSext(target_ir, value)
                         else

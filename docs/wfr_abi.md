@@ -245,7 +245,12 @@ function's return `TypeIdx`, and `.param-count` gives its parameter count. Both
 directives are mandatory, appear in that order, and precede every block.
 
 Blocks and functions are numbered from zero in declaration order. A block label
-is local to its function.
+is local to its function. Block declaration order need not match physical
+instruction-array order: each block owns a contiguous instruction range, but
+those ranges can be non-monotonic in printed block order. Explicit result slots
+anchor ranges containing values; non-value-only blocks can occupy the remaining
+gaps. Readers must preserve these ranges rather than compacting instructions in
+printed order.
 
 Parameters occupy value slots `%0` through `%(param-count - 1)`. If an
 instruction at function-wide instruction index `I` produces a value, its result
@@ -442,6 +447,7 @@ type indices. After parsing it must run Tungsten IR verification before object
 emission. In particular, a reader must not:
 
 - renumber types, functions, blocks, or SSA values for convenience;
+- compact non-contiguous block instruction ranges into printed block order;
 - deduplicate types or declarations;
 - infer omitted function metadata;
 - parse `fconst` through a host decimal floating-point formatter;
@@ -452,3 +458,27 @@ emission. In particular, a reader must not:
 Syntactically valid text can still be semantically invalid IR. Verification
 errors are distinct from syntax errors and do not relax the canonical writer
 rules above.
+
+## 11. Tungsten reader API
+
+The Zig module exposes the reader as `Tungsten.reader`:
+
+```zig
+const parsed = try Tungsten.reader.parse(gpa, source, &diagnostic);
+defer parsed.deinit();
+const object_bytes = try parsed.emitObject();
+```
+
+`parse` preserves the serialized tables and indices and runs `verify_ir` before
+returning the `api.Context`. `Tungsten.reader.emitObject(gpa, source,
+&diagnostic)` combines parsing and object emission when the context itself is
+not needed. The caller owns the returned context or object bytes.
+
+`error.MalformedInput` reports lexical or grammatical errors. `Diagnostic.kind`
+is `.syntax`, and `line` and `column` are one-based byte positions.
+`error.VerificationFailed` reports unresolved references or `verify_ir`
+failures with kind `.verification`; a verifier-originated diagnostic may have
+zero line and column because it describes the reconstructed module rather than
+one token. Allocation and object-emission errors retain their normal Zig error
+values. Passing `null` instead of a diagnostic pointer is supported when error
+names alone are sufficient.
