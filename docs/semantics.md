@@ -41,21 +41,24 @@ The memory model of the rewrite is the memory model of today, restated for clari
 
 - **M1. No garbage collector, no tracing, no finalizers.** All deallocation is
   deterministic and static.
-- **M2. RAII drives destruction.** A value drops exactly when it leaves scope:
-  at block exit, at `defer` execution, and at function return. Drop order is reverse
-  declaration order; `defer` runs last-in-first-out after the block's other drops.
+- **M2. Scoped cleanup is explicit and deterministic.** `defer` expressions run
+  last-in-first-out when their scope exits, including during returns and loop control.
+  Aggregates have value-copy semantics but no user-defined destructors. Runtime-allocated
+  closure, string, and fn-value records are reclaimed by their owning region or retained by
+  the runtime; the compiler emits no hidden scope-exit destructor for them.
 - **M3. Region-based allocation.** `region name { ... }` (§4.15 of `docs/syntax.md`)
   creates an arena freed at block exit. Allocations go through the region's allocator.
   Regions may nest; an inner region is freed before its enclosing region.
-- **M4. Value semantics.** Bindings and parameters are immutable unless `mut`. Passing a
-  value to a fn, `let dst = move src`, and closure capture copy or move the value; there
-  is no hidden aliasing or hidden `this`.
+- **M4. Value semantics.** Local bindings are immutable with `let` and mutable with `mut`;
+  parameters are always immutable. Passing a value to a fn, `let dst = move src`, and closure
+  capture copy or move the value; there is no hidden aliasing or hidden `this`.
 - **M5. No vtables, no class layout, no hidden pointer.** There is no
   `[vtable_ptr][ref_count][...]` class preamble anywhere. Structs are plain aggregates
   (§3).
 - **M6. Explicit allocation control.** Any heap/arena allocation is visible in source
-  (`region`, explicit allocator params) or is a documented compiler rule (escaping
-  closure envs, §5.4).
+  (`region` or an explicit extern allocation call) or is a documented compiler rule (closure
+  envs and fn-value records, §5.4). Custom region allocator annotations are reserved and
+  currently rejected.
 
 `design.md` §1–§3 are the philosophical backing for M1–M6 and are not changed by this
 rewrite.
@@ -76,7 +79,7 @@ lowerer: struct field access is a static byte offset exactly as the current
 `enum E { V0(T0…) V1 … }` lowers to an **inline tag + inline payload** record
 (no indirection):
 
-```
+```text
 offset 0                    tag (u8, or u16/u32 if > 256 variants — see below)
 offset align(payload)        payload union sized to the largest variant
 ```
@@ -97,7 +100,7 @@ unchanged.
 
 A **fn value** is a 16-byte record in the codegen slot model:
 
-```
+```text
 offset 0    fn_ptr   (u64 — address of the lifted callee)
 offset 8    env_ptr  (u64 — address of the capture record, or 0)
 ```
@@ -181,7 +184,7 @@ return-slot arguments (R14/R55) retain their positions before the expanded visib
 The semantic type of a function is described by the `function` member of `SemType`
 (already present):
 
-```
+```text
 function_type := { param_types: []TypeIdx, return_type: TypeIdx }
 ```
 
@@ -249,7 +252,7 @@ For a closure literal `|p1, ..., pn| body`:
 
 The capture set `{c0, c1, ..., ck}` compiles to a record type private to the lowering:
 
-```
+```text
 env_type := struct { c0: T0,   // types from the environment at the literal's site
                      c1: T1,
                      ...
@@ -260,21 +263,27 @@ env_type := struct { c0: T0,   // types from the environment at the literal's si
 - **R8b.** A closure with empty capture set compiles with a zero-size/none env; its
   fn value carries `env_ptr = 0` (R3a).
 - **R8c.** Captures are **by value at creation**: the record is materialized (copied)
-  when the closure literal evaluates. The closure owns its copies (RAII drops them,
-  §5.6).
-- **R8d.** A captured `mut` binding is copied by value too; the copy inside the env is
-  mutable **when and only when** the closure body assigns to it (the compiler analyzes
-  the body for assignment before deciding the field's mutability). A by-value copy means
-  closure-local mutation never aliases the outer binding; there is **no shared-reference
-  capture** in this design, and no hidden mutable state leaks outward.
+  when the closure literal evaluates. Its storage lifetime follows R12 rather than a hidden
+  per-capture destructor.
+- **R8d.** The lifted body copies each capture from the env into a fresh local slot. A capture
+  of a `mut` binding may be assigned through that local copy; assigning a capture of an
+  immutable `let` binding or a parameter is rejected. In every case the write never aliases
+  the outer binding: there is **no shared-reference capture** and no hidden mutable state
+  leaks outward.
 
 ### 5.3 Nested closures — R9
 
 A closure inside a closure captures, by value, whatever its own body uses free —
 including params and captures of the enclosing closure, which are ordinary values:
 
-```
-let outer = |x| { let inner = |y| x + y; return inner }   // inner env: { x }
+```wfr
+fn makeOuter(x: i32) -> fn(i32) -> fn(i32) -> i32 {
+    let outer = |ignored: i32| {
+        let inner = |y| x + y   // inner env: { x }
+        return inner
+    }
+    return outer
+}
 ```
 
 - **R9a.** Because every capture is a by-value copy, an inner closure never needs a
@@ -284,34 +293,35 @@ let outer = |x| { let inner = |y| x + y; return inner }   // inner env: { x }
 
 ### 5.4 Env placement and the escape rule — R10
 
-An env record must live somewhere addressable. Placement is decided once, at lowering,
-by a **flow-based escape check** over the closure literal:
+Closure envs and fn-value records are addressable runtime allocations, not stack records.
+Their placement follows the dynamic region stack and the storage-escape analysis:
 
 | Case | Placement |
 |---|---|
-| Closure value provably does **not** outlive the creating frame (called locally, passed **downward** to a callee that cannot store it, stored into data that stays inside the frame) | **Stack slot** (`buildAlloca`) in the creating frame — the fast, default path |
-| Closure value is returned, stored into a struct that escapes upward, or stored into region-allocated/heap data | **Raising** to the innermost enclosing `region` arena if one exists; otherwise a heap allocation from the default allocator with an RAII drop |
+| Ordinary closure/fn-value construction | Runtime allocation in the innermost active `region`, or non-region runtime-owned storage when no region is active |
+| A closure/fn value returned or assigned into longer-lived storage while regions are active | **Outer placement** under R65b, skipping every active region whose reset could invalidate the value |
 
-- **R10a.** *Stack default.* The stack path is created by default; the escape check only
-  raises the env when it finds an escape.
-- **R10b.** *Escape detection.* A closure result (or a struct/aggregate containing one)
-  is escaping when it is: (1) the value of a `return`; (2) assigned into a binding that
-  outlives the creating frame (module-level bindings: the env is a static/global record);
-  (3) stored through a pointer whose pointee is not frame-local (region/heap); (4) passed
-  to a callee whose parameter storage is unknown — the conservative default is *escape*,
-  but monomorphized callees are analyzed precisely (§7) rather than assumed.
-- **R10c.** *Module-level closures.* A closure literal in module scope has its env in a
-  module-global record (one per literal); module bindings referenced by it are globals.
-  The closure never dangles.
-- **R10d.** *Cost.* All non-escaping closures cost one `alloca` plus per-capture copies —
-  the zero-cost stack path of `design.md` §2. Escaping envs allocate exactly once at the
-  literal's site and are freed by the region or by the RAII drop that owns them.
+- **R10a.** *Ordinary placement.* Record construction uses the runtime allocator; the IR
+  `malloc` operation routes to the same active allocation scope as explicit `wfr_std_alloc`.
+  Captures are copied into the env at the literal's site, and the lifted body copies them into
+  fresh local slots when called.
+- **R10b.** *Escape detection.* Returning a closure/fn record or assigning it into a
+  longer-lived local or aggregate marks every literal that can produce the value for outer
+  placement. Captured local addresses, region-derived values, global/unknown-lifetime writes,
+  and other unsafe escapes remain errors under R44/R65; outer placement never extends a
+  capture's own lifetime.
+- **R10c.** *Module-level closures.* Closure literals are runtime allocations and are not
+  comptime values, so they cannot initialize module-level bindings. A module can instead
+  export an ordinary function name or a function that returns a closure.
+- **R10d.** *Cost.* Construction performs the documented runtime record allocations and
+  per-capture copies. Statically known call targets can still use direct calls; eliminating
+  indirect dispatch does not imply stack allocation or allocation-free closure construction.
 
 ### 5.5 Closure typing — R11
 
 A closure `|p1: A, ..., pn: B| body` with captured set `{c0..ck}` has:
 
-```
+```text
 function_type { param_types = [A..B], return_type = typeof(body) }
 env schema       = [c0..ck]             (lowering metadata, not type identity)
 ```
@@ -325,21 +335,22 @@ env schema       = [c0..ck]             (lowering metadata, not type identity)
   Without an expected type, the param types are inferred from the body ("unification
   only", §7.6). Without an expected type and with an ununifiable body, the closure is an
   error ("cannot infer parameter type of closure"); it never defaults.
-- **R11c.** Closure bodies are typed exactly like fn bodies: same `?` rules
-  (§8), same immutable-by-default params (`mut`-declared params may mutate).
+- **R11c.** Closure bodies are typed exactly like fn bodies: the same `?` rules (§8)
+  and immutable parameters apply. There is no `mut` parameter syntax; mutation uses a local
+  `mut` binding or an `&mut` pointee.
 
 ### 5.6 Env lifecycle — R12
 
-- **R12a.** The env record and its captured copies drop at the scope exit of the site
-  that created them (RAII, M2), for stack envs.
-- **R12b.** Region-raised envs are freed by the region's block exit (M3).
-- **R12c.** Heap-raised envs drop via a hidden drop call on the creating frame's scope
-  exit (the compiler emits the drop; the user writes no destructor). If the closure can
-  still be alive after that (e.g. captured into a region whose lifetime it escapes),
-  the compiler rejects the program ("closure env outlives its region") rather than
-  emitting dangling code. Escaping closures are therefore region-bounded: a returned
-  closure's env lives in a region that outlives the caller.
-- **R12d.** `defer` in the creating scope runs after the env's drop, matching M2.
+- **R12a.** Ordinary env/fn records live until their active region resets. Outside every
+  region they remain runtime-owned; no hidden scope-exit free or per-capture destructor is
+  emitted.
+- **R12b.** Region-owned records are released together by the region's block exit (M3), and
+  every use that could outlive that reset follows the R65 escape rules.
+- **R12c.** R65b outer-placed records live in the nearest destination region outside the
+  skipped active levels, or in non-region runtime-owned storage when no such region exists.
+  A returned closure therefore cannot point into an arena that was reset on return.
+- **R12d.** Pending `defer` expressions run before each region reset (R63a/R65a). They are
+  the source-visible cleanup mechanism; there is no additional hidden env drop to order.
 
 ## 6. Calling convention and IR lowering
 
@@ -363,7 +374,7 @@ prefix — the mangling rules in §7.4 reserve `__` for the compiler).
 Every function lowered by the Wolframite frontend — declared `fn`, lifted closure, and
 compiler-generated prelude/instance functions — has a **leading hidden env parameter**:
 
-```
+```text
 fn f(env: &Env_f, p0: T0, ..., pn: Tn) -> R
 ```
 
@@ -409,8 +420,8 @@ The backend gains the value model needed by §3.3/§6.2:
 - **R16d.** Loads/stores/blocks handle `function_value` as a 16-byte aggregate; a fn
   value inside a struct field or env record is just bytes at a static offset.
 - **R16e.** The fn-value **fast path**: when a call goes through a fn value whose
-  `fn_ptr` is statically known (monomorphized prelude, `compose` of known fns, closure
-  lifts), the lowerer emits a direct `buildCall` to that target with the known env —
+  `fn_ptr` is statically known (a composition-prelude expansion, `compose` of known fns, or a
+  closure lift), the lowerer emits a direct `buildCall` to that target with the known env —
   no `call_ptr` at all (§7.5, §9). This is the "direct function calls" zero-cost target
   of `design.md` §2.
 
@@ -425,9 +436,10 @@ With R14, the lowerer's call emission is uniform:
 - vtable/`fn_array` globals and `lowerIfaceMethodCall` are deleted; `GlobalKind.fn_array`
   is removed from the backend global model (R18).
 
-**R18.** No `fn_array` globals, no vtable globals, no `GlobalKind.fn_array`,
-no class preamble, after this rewrite. The only global data is string literals and
-module-level closure envs (R10c) and monomorphized static records.
+**R18.** No `fn_array` globals, no vtable globals, no `GlobalKind.fn_array`, and no class
+preamble exist. Global data consists of string literals, user-written R51 module globals, and
+compiler-generated static records; runtime closure/fn records follow R10 rather than becoming
+implicit module-global closure values.
 
 ## 7. Comptime generics and monomorphization
 
@@ -490,7 +502,7 @@ and driven by use**:
 
 Instance function names are compiler-internal and deterministic:
 
-```
+```text
 <base>__<mangled args...>
 ```
 
@@ -593,9 +605,12 @@ At a generic **call** `f(args)` with generic fn `f[P0..Pk](...)`:
 `struct Pair[A, B] { first: A, second: B }` and `enum Option[T] { Some(T) None }`
 instantiate per R20–R21: a use site `Pair[i32, f64]{ .first = 1, .second = 2.0 }`
 (§4.9 of `docs/syntax.md`) applies the instance and types fields after substitution.
-Struct init may omit `[args]` when they are recoverable from the field values and the
-field types mention exactly the generic params (one-way unification, R24). All fields
-remain required.
+Struct init may omit `[args]` when they are recoverable from the provided field values and
+the field types mention exactly the generic params (one-way unification, R24). Field order is
+free and unknown fields are errors. Omitted fields receive R54b zero initialization, provided
+the generic arguments remain inferable; comptime construction additionally requires each
+omitted field's zero value to be representable at comptime. The current surface initializer
+writes at least one field rather than accepting bare `Type{}`.
 
 ## 8. Error propagation `?`
 
@@ -644,7 +659,7 @@ two-variant enum with payloads on both variants is rejected with
 
 `x?` lowers to a **branch-to-return** (no helper, no exception runtime):
 
-```
+```text
 t = load tag of x
 cond_br t == err_tag, bb_propagate, bb_ok
 
@@ -705,19 +720,19 @@ level before lowering:
 ### 9.2 Composition prelude — R31
 
 The composition prelude is **final** (ADR-0001 §1): exactly `id`, `compose`, `curry`,
-`uncurry`, `pipe` (`docs/syntax.md` §6.1). All five are compiler-implicit generic
-functions predeclared in every module's root scope. Each has source-expansion semantics:
-it is equivalent to an explicit closure, so each compiles through the exact closure
-machinery of §5–§6 (stack envs, hidden-env ABI, R16e direct-call fast path when operands
-are statically known):
+`uncurry`, `pipe` (`docs/syntax.md` §6.1). All five are reserved, call-only compiler builtins
+predeclared in every module's root scope; they are not first-class fn values. Each has
+source-expansion semantics equivalent to an explicit closure, so its result compiles through
+the closure machinery of §5–§6 (runtime closure/env records, hidden-env ABI, and the R16e
+direct-call fast path when operands are statically known):
 
 | Prelude call | Equivalent (source expansion) |
 |---|---|
 | `id(x)` | `x` |
 | `pipe(x, f)` | `f(x)` |
 | `compose(f, g)` | `\|x\| f(g(x))` — a closure capturing `f`, `g` by value |
-| `curry(f)` | `\|a\| \|b\| f(a, b)` (2-ary; generalized to `n` by nesting) |
-| `uncurry(h)` | `\|a, b\| h(a)(b)` (2-ary; generalized similarly) |
+| `curry(f)` | `\|a\| \|b\| f(a, b)` (exactly binary) |
+| `uncurry(h)` | `\|a, b\| h(a)(b)` (exactly binary) |
 
 - **R31a.** `compose(f, g).type = fn(A) -> C` when `g: fn(A) -> B` and `f: fn(B) -> C`;
   the captured-env types come from the operands (§4.2/R5 value typing, R11 closure
@@ -726,31 +741,39 @@ are statically known):
   `pipe(x, f) = f(x)` typed `fn(T, fn(T) -> U) -> U`.
 - **R31b.** When `f`/`g` are statically known fn names (or lifted closures the compiler
   can see), the expansion's inner calls lower directly (`buildCall`) — `curry(add)(1)(2)`
-  emits two direct calls with stack envs, no `call_ptr`, satisfying the "monomorphized to
-  direct calls" requirement. Dynamic operands use fn-value `call_ptr` (§6.4).
-- **R31c.** `compose`/`curry` have no runtime identity: a `compose` expression is *not* a
-  boxed heap object; it is the closure (16-byte fn value + env record).
-- **R31d.** **Name reservation.** `id`, `pipe`, `compose`, `curry`, `uncurry` (and the IO
-  prelude `print`, R39) are predeclared symbols in every module's root scope. Redefining
-  or shadowing them at any scope is an error — R6's at-most-one-`fn`-per-name rule extended
-  so the R16e/constraint machinery's by-name recognition of prelude uses is always sound.
-- **R31e.** Because all five are generic, their instantiation follows §7 (lazy per-args
-  clone, cache, mangling when lowered as fn instances). A user never writes them.
+  emits direct calls with the ordinary runtime closure/env records and no `call_ptr`.
+  Dynamic operands use fn-value `call_ptr` (§6.4).
+- **R31c.** The builtin names `compose`/`curry` have no standalone runtime identity: a
+  `compose` expression produces an ordinary closure (16-byte fn value plus env record), not a
+  separate composition object.
+- **R31d.** **Name reservation and call-only use.** Every composition/runtime-prelude name is
+  predeclared in every module's root scope. Redefining or shadowing one at any scope is an
+  error, and using one outside call position is an error because it has no fn-value body or
+  standalone signature to instantiate. This keeps by-name checking and expansion sound.
+- **R31e.** Polymorphic composition calls use their dedicated operand-driven type checking and
+  expansion rules above. They do not clone §7 generic declarations, enter the ordinary generic
+  instance cache, or receive R22 instance symbols. Only ordinary source functions and the
+  resulting lifted closures are emitted as functions.
 
 ### 9.3 IO prelude — R39
 
 `print(x: String)` (ADR-0001 §2; `docs/syntax.md` §6.2) is a predeclared, non-generic,
-runtime-only fn writing `x` + newline to stdout:
+runtime-only builtin call writing `x` + newline to stdout:
 
 - **R39a.** Lowers to a **direct extern call** to `wfr_std_print`; it participates in the
   uniform calling convention only as any extern call does (R17: `buildExternCall`, no env
   slot). The runtime routes the string and its newline through `wfr_std_write` (R59b).
   It is not zero-cost-monomorphized — it is IO.
-- **R39b.** `print` in any comptime context is a compile error ("cannot call IO prelude at
-  comptime").
+- **R39b.** Runtime-prelude calls, including `print` and `assert`, in any comptime context are
+  compile errors. Comptime assertions use the separate `@assert` builtin.
 - **R39c.** `print` and the other runtime-prelude helpers obey §9.2's name reservation
   (R31d). Integer-to-string conversion is specified by R61; other formatted IO functions
-  are outside the prelude (future stdlib).
+  are outside the frozen prelude and remain follow-on stdlib work.
+- **R39d (runtime assertions and tests).** `assert(condition: bool)` returns `void` on success.
+  Outside a source test declaration, false lowers to `wfr_std_assert`, which emits an assertion
+  diagnostic and terminates nonzero. Within a source test, false records a test failure for the
+  synthetic runner instead of using the ordinary immediate-fatal path. Test declarations have
+  void bodies, optional string-literal names, and graph-wide execution/order under R62d.
 
 ### 9.4 Prelude Result and Option — R67
 
@@ -800,8 +823,9 @@ runtime-only fn writing `x` + newline to stdout:
   `?` on a pipeline RHS is therefore normalized around the completed pipeline:
   `x |> f()?` becomes `(x |> f())?`. In a multi-stage pipeline each stage's `?` unwraps
   that stage before its success payload feeds the next stage.
-- **R35 (defer + envs).** Env drops are plain RAII locals (R12); defer ordering is
-  unchanged (M2).
+- **R35 (defer + envs).** Env/fn-record lifetime follows R12. Deferred expressions run in
+  source scope order before any region reset; there is no hidden env destructor whose ordering
+  changes M2.
 - **R36 (comptime + generics).** Generic fn/struct instances are comptime products:
   no RTTI, no runtime generics, instance mangling (§7.4) only. Comptime builtins operate
   on substituted types (§7.5).
@@ -1008,10 +1032,10 @@ runtime-only fn writing `x` + newline to stdout:
   the destination's signedness defining the value's canonical form; integer↔float, except
   equal-width `f32`/`f64` pairs — the conversion treats the integer source as signed, so
   unsigned values above 2⁶³ convert through their signed interpretation; float↔float between
-  `f16`, `f32`, and `f64`; and enum→tag-integer, which reads the variant index the enum
+  `f32` and `f64`; and enum→tag-integer, which reads the variant index the enum
   aggregate carries in its first slot (the only direction — an integer never becomes an
   enum). Equal-width `f32`/`f64` and integer pairs instead belong to R52a and reinterpret
-  their bits; `f16` integer conversions remain numeric. Every other
+  their bits. Every other
   operand/target pair outside R52a is a compile-time error: struct, `String`, array, slice,
   function, and `bool` values do not cast, and no cast may reinterpret aggregates. `as`
   binds at postfix-tight precedence (tighter than every binary and prefix operator) and
@@ -1039,7 +1063,8 @@ runtime-only fn writing `x` + newline to stdout:
   `u64` and `i64`. They are ordinary integer types for literal inference, arithmetic, array
   and slice indices, `@sizeOf`/`@alignOf` results, and generic type arguments. Only these
   aliases, not every same-width integer spelling, are the integer side
-  of R52a pointer conversions.
+  of R52a pointer conversions. The frozen source-type roster admits `f32` and `f64` but not
+  `f16`; backend IR `f16` values and conversions do not make `f16` a source type.
 - **R53 (strict integer widths and literal inference).** Integer types differ when their
   widths or signednesses differ. There is no implicit conversion of an already-typed integer
   expression: widening, narrowing, and signedness changes all require `as`. Arithmetic,
@@ -1165,14 +1190,16 @@ runtime-only fn writing `x` + newline to stdout:
   diamond imports. Tests run in deterministic order: entry-module declarations first,
   followed by non-entry modules in graph load order and declarations in source order.
   Imported test functions retain their R62b module-qualified symbols.
-- **R62e (module namespaces and export visibility).** Every user-written module declaration
-  is exported by default; there is no `pub` keyword or visibility annotation. An import
-  makes the target declarations visible through the imported module binding without
-  flattening them into the importer's unqualified scope. The binding name is the final
-  path component unless `as` supplies an alias. If two imports in one module would bind
-  the same name, qualified access is ambiguous and the second binding is a compile error,
-  even when the imports denote different directory paths; distinct aliases disambiguate
-  them. A non-import declaration that collides with an import binding is likewise an error.
+- **R62e (module namespaces and export visibility).** Function and struct/enum declarations
+  are exported by default; there is no `pub` keyword or visibility annotation. An import makes
+  those declarations visible through the imported module binding without flattening them into
+  the importer's unqualified scope. Qualified access supports type members and direct function
+  calls; R51 globals are accessed through exported functions rather than qualified global-value
+  reads/writes. The binding name is the final path component unless `as` supplies an alias. If
+  two imports in one module would bind the same name, qualified access is ambiguous and the
+  second binding is a compile error, even when the imports denote different directory paths;
+  distinct aliases disambiguate them. A non-import declaration that collides with an import
+  binding is likewise an error.
 - **R63 (region-scoped arenas).** `region name { body }` is a void expression. Lowering calls
   `wfr_std_region_new` before `body` and associates the resulting opaque handle with the
   source scope. Except for R65b's explicit outer placement, every nonzero runtime allocation
@@ -1300,7 +1327,7 @@ Each `docs/syntax.md` surface construct and its binding rule:
 | `fn(A, B) -> R` type + value typing | R4, R4b |
 | fn-name-as-value | R5, R6 |
 | closure `\|x\| e` / `\|x\| {...}` | R7, R8, R11, R13 |
-| closure captures by value into stack env | R8, R10, R12 |
+| closure captures by value into runtime/region env records | R8, R10, R12 |
 | closure→`fn(T)->U` coercion | R11a |
 | nested closures / closure-in-closure | R9, R33 |
 | first-class fn values (call-through-ptr) | R3, R6, R14, R16 |
@@ -1309,9 +1336,9 @@ Each `docs/syntax.md` surface construct and its binding rule:
 | `String` as `[]u8`, `char` as `u8`, string operations and helpers | R60–R60a |
 | signed and unsigned integer-to-string conversion | R61 |
 | recursive and nested imports, aliases, export-by-default namespaces, cross-module calls/types, shared monomorphization, graph-wide tests | R62–R62e |
-| `compose`/`curry`/`id`/`pipe` zero-cost | R31 |
+| `compose`/`curry`/`id`/`pipe` call-only expansion and known-target direct calls | R31 |
 | `\|>` pipe + hole | R30 |
-| `print` IO prelude | R39 |
+| `print` and runtime `assert`; source test declarations and failure reporting | R39, R62d |
 | `panic` runtime path and source-located match fallback | R68–R68a |
 | prelude `Result` / `Option`, shared identity, and reserved type names | R67–R67c |
 | `break` / `continue`, including targeted labels | R40–R41 |

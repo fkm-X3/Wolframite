@@ -77,7 +77,7 @@ complete port of ore.
 | `void` | functions and IR types | `void` | existing type | ✅ |
 | `bool`, `i8/i16/i32/i64`, `u8/u16/u32/u64`, `usize/isize`, `f32/f64` | all roots | same named types; pointer-width aliases are target-dependent | existing integers/floats; pointer-width aliases, R52b | ✅ |
 | `u1`, `u4`, `u6`, `i128` | shift counts, dense-match checks, fuzz scaffolding | use `bool`, `u8`, or `u64` plus masks/range checks; replace the `i128` comparison with an overflow-safe `i64`/`u64` check | strict widths and explicit casts | Planned |
-| `f16` | `libs/backend/src/ir.zig`, `libs/backend/src/sim.zig` | IR and conversion opcodes know `f16`, but the source resolver currently admits only `f32`/`f64`; port the simulator conversion through explicit half-float bit routines or fix that conformance gap before using source `f16` | backend conversion opcodes; source `f16` not yet green | Planned |
+| `f16` | `libs/backend/src/ir.zig`, `libs/backend/src/sim.zig` | IR and conversion opcodes know `f16`, but the frozen source roster admits only `f32`/`f64`; port simulator conversion through explicit half-float bit routines | backend conversion opcodes; source `f16` deliberately excluded | Planned |
 
 ## 3. Statements, control flow, and errors
 
@@ -200,7 +200,7 @@ syntax-only audit would hide real port requirements.
 | `std.fmt.parseInt`, `parseFloat` | numeric lexer/reader conversion | follow-on checked parsers over `[]u8`; integer parsing is straightforward, while full floating parsing is a library task | Planned |
 | `std.Io.Writer`, `std.Io.File.Writer`, `std.Io.Writer.fixed` | buffered IR/diagnostic output over caller storage | a custom writer struct with byte-slice storage, a position, and typed write functions | Planned |
 | `std.Io.Writer.Allocating` | buffered output with owned growth | deferred together with the growable byte-array container; use a fixed writer or explicit raw-buffer owner initially | Deferred |
-| `std.debug.assert` | invariant checks | `if (!condition) { panic(...) }`, or `@assert` for comptime conditions | ✅ |
+| `std.debug.assert` | invariant checks | runtime `assert(condition)`, or `@assert` for comptime conditions | R39d and comptime builtins | ✅ |
 | `std.debug.panic`, `std.log.info` | fatal diagnostics/tracing | `panic` for fatal paths; structured logging is host tooling and not required for compilation | Planned |
 | `std.debug.print` | diagnostics and tests | stderr runtime writes plus specialized formatting; general formatted printing remains deferred | Deferred |
 | `std.process.exit` | CLI termination | `wfr_std_exit` followed by `unreachable` when required by return typing | ✅ |
@@ -240,7 +240,7 @@ earlier tables is authoritative.
 |---|---|---|
 | Extern varargs and general varargs generics | large ABI/type-system surface; no scanned production extern requires it | specialized typed functions and runtime calls |
 | Arbitrary-width integer types and wrapping-operator spellings | fixed 8/16/32/64-bit types cover the implementation with helpers | masks, range checks, explicit modular helpers |
-| Source-level `f16` for the initial port | the backend IR kind exists, but the current source resolver does not admit it | use explicit half-float bit routines; enable source `f16` only after a conformance fix |
+| Source-level `f16` for the initial port | the backend IR kind exists, but `f16` is deliberately outside the frozen source-type roster | use explicit half-float bit routines; adding source `f16` would require a post-freeze language revision |
 | Integer-to-enum casts and non-exhaustive enum handles | closed source enums and arbitrary integer handles model different invariants | validated handle constructors or `u32` fields |
 | Explicit enum discriminants | ordinary source enums need identity, not object-file numbers | separate typed constants for external encodings |
 | Packed structs/unions and host-layout byte casts | explicit serialization is deterministic, endian-correct, and avoids alignment traps | byte arrays plus read/write helpers |
@@ -255,8 +255,8 @@ earlier tables is authoritative.
 | Additional numeric separators, multiline strings, and `\xNN` escapes | lexical conveniences, not additional expressive power | normalize literals during the port |
 
 The direct source-level `f16` spelling is **not** marked ✅ merely because the backend has an
-`f16` IR kind. Its current frontend resolver gap must be fixed or avoided with explicit bit
-routines before a port depends on it.
+`f16` IR kind. The freeze intentionally excludes that spelling; the port uses explicit bit
+routines instead.
 
 ## 8. Backend and ABI boundary
 

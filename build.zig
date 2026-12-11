@@ -39,11 +39,17 @@ pub fn build(b: *std.Build) void {
         .target = target,
     });
 
+    const docs_mod = b.createModule(.{
+        .root_source_file = b.path("docs/docs.zig"),
+        .target = target,
+    });
+
     const compiler_mod = b.addModule("compiler", .{
         .root_source_file = b.path("compiler/root.zig"),
         .target = target,
         .imports = &.{
             .{ .name = "Tungsten", .module = tungsten_mod },
+            .{ .name = "docs", .module = docs_mod },
         },
     });
 
@@ -374,15 +380,13 @@ fn addInstallCompilerStep(
     // and install-compiler.sh).
     switch (builtin.os.tag) {
         .windows => {
-            const script_step = b.addSystemCommand(&.{"python", "scripts/install-compiler.py"});
+            const script_step = b.addSystemCommand(&.{ "python", "scripts/install-compiler.py" });
             install_step.dependOn(&script_step.step);
         },
         .linux => {
-            const script_step = b.addSystemCommand(&.{"python3", "scripts/install-compiler.py"});
+            const script_step = b.addSystemCommand(&.{ "python3", "scripts/install-compiler.py" });
             install_step.dependOn(&script_step.step);
         },
         else => {},
     }
 }
-
-

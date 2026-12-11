@@ -277,8 +277,25 @@ const Analyzer = struct {
         };
     }
 
+    fn checkMutableAssignment(self: *Analyzer, target: NodeIdx) void {
+        const binding = self.directBinding(target) orelse return;
+        const state = self.states.get(binding.decl_node) orelse return;
+        if (state == .uninitialized) return;
+        const decl = self.arena.get(binding.decl_node);
+        const mutable = switch (decl.*) {
+            .let_stmt => |binding_decl| binding_decl.mutable,
+            else => false,
+        };
+        if (!mutable) {
+            self.errorAt(target, "cannot assign to immutable binding '{s}'; declare it with 'mut'", .{
+                self.storageName(binding.decl_node),
+            });
+        }
+    }
+
     fn markAssigned(self: *Analyzer, target: NodeIdx) void {
         const binding = self.directBinding(target) orelse return;
+        self.checkMutableAssignment(target);
         if (self.states.get(binding.decl_node)) |state| {
             if (state != .initialized and binding.closure_depth < self.closure_depth) {
                 self.reportUninitializedRead(target, binding, state);
@@ -458,6 +475,7 @@ const Analyzer = struct {
         if (op == .add_assign or op == .sub_assign or op == .mul_assign or op == .div_assign) {
             self.checkExpr(left);
             self.checkExpr(right);
+            self.checkMutableAssignment(left);
             return;
         }
         if (op == .and_op or op == .or_op) {

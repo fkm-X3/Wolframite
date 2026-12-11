@@ -1,7 +1,14 @@
 # Wolframite Syntax Specification
 
-The **target** grammar for the functional-imperative rewrite. The header table below ties
-each surface feature to the language constraint it satisfies.
+The implemented, frozen grammar for the functional-imperative language. The header table
+below ties each surface feature to the language constraint it satisfies. Features explicitly
+listed as reserved or unsupported are not part of the frozen source language.
+
+Documentation fences have a conformance contract: `wfr` contains a complete module,
+`wfr-body` contains statements wrapped in a synthetic void function, and `wfr-imports` is a
+multi-file entry compiled with its documented support modules. `text` is reserved for grammar,
+IR, pseudocode, and intentionally invalid historical syntax. The compiler conformance test
+compiles every Wolframite fence through IR verification and relocatable-object emission.
 
 ## 1. Design constraints that shape the grammar
 
@@ -15,25 +22,25 @@ The syntax must express:
 | **Value-oriented errors** | `Result[T, E]` / `Option[T]` sum types + `match` + postfix `?` |
 | **Zero-cost functional abstractions** | fn types `fn(T) -> U`, fn-name-as-value, closures `|...|`, pipeline `|>`, prelude `compose`/`curry`/`id` |
 | **No lifetime annotations** | no `'a`-style syntax anywhere |
-| **Regions / explicit allocation** | `region name { ... }` arena scope, explicit allocator params |
+| **Regions / explicit allocation** | `region name { ... }` arena scope; custom allocator annotations remain reserved |
 
-## 2. Token set (target)
+## 2. Token set
 
 The keywords `impl` and `interface` are **de-lexed**: they are no
 longer keywords and re-lex as ordinary identifiers. No token grammar depends on them.
 
 ### 2.1 Keywords
 
-```
+```text
 fn  extern  let  mut  struct  enum  return  break  continue  unreachable  if  else  while  for  in
-match  import  as  defer  true  false  null  comptime  move  region  unsafe
+match  import  as  defer  true  false  null  comptime  move  region  unsafe  test
 ```
 
 `true`/`false` are keyword literals; `null` is the unit/null literal.
 
 ### 2.2 Punctuation & operators
 
-```
+```text
 ( ) { } [ ]                 delimiters
 : ; ,                       separators
 .   field access            ..  range
@@ -51,7 +58,7 @@ Literal lexing: `int_literal`, `float_literal`, `string_literal` (double-quoted)
 
 ## 3. Lexical grammar
 
-```
+```text
 identifier  ::= [a-zA-Z_][a-zA-Z0-9_]*
 int_literal ::= decimal | 0x hex | 0b binary | 0o octal        (parsed base-0)
 float_literal ::= digits '.' digits ( [eE] [+-]? digits )?
@@ -75,10 +82,11 @@ Terminals are the tokens of §2. Non-terminals in `<...>`.
 
 ### 4.1 Program / module
 
-```
+```text
 <module>      ::= <decl>*
 <decl>        ::= <fn_decl>
                 | <extern_fn_decl>
+                | <test_decl>
                 | <struct_decl>
                 | <enum_decl>
                 | <import_decl>
@@ -97,7 +105,7 @@ One file = one module; module name is derived from its path (§ `imports.wfr`).
 
 ### 4.2 Function declarations
 
-```
+```text
 <fn_decl>     ::= 'fn' <identifier> <generic_params>? '(' <param_list> ')' <return_ty>? <fn_body>
 <extern_fn_decl> ::= 'extern' 'fn' <identifier> '(' <param_list> ')' <return_ty>? ';'?
 <generic_params> ::= '[' <identifier> (',' <identifier>)* ']'
@@ -109,7 +117,7 @@ One file = one module; module name is derived from its path (§ `imports.wfr`).
                                                            implicit return
 ```
 
-Examples (from `examples/functions.wfr` target):
+Examples (from `examples/functions.wfr`):
 
 ```wfr
 fn add(a: i32, b: i32) -> i32 { return a + b }
@@ -137,12 +145,33 @@ fn main() -> i32 {
 }
 ```
 
+### 4.2.1 Test declarations
+
+```text
+<test_decl>   ::= 'test' string_literal? <block>
+```
+
+A test declaration has an optional string-literal name and a void block body. Tests may use
+ordinary declarations visible in their module and the runtime `assert(bool)` prelude call.
+`ore test` compiles the entry's complete import graph in test mode and runs every test exactly
+once: entry-module tests first, then imported modules in graph load order and declarations in
+source order (R62d). A false assertion records a test failure in test mode; outside test mode,
+`assert(false)` takes the ordinary fatal runtime assertion path.
+
+```wfr
+fn add(a: i32, b: i32) -> i32 = a + b
+
+test "addition" {
+    assert(add(1, 2) == 3)
+}
+```
+
 ### 4.3 Struct declarations (pure data)
 
 `struct` is **data only**. There is no method syntax, no `self`, no associated
 functions. Behavior lives in free functions over the struct.
 
-```
+```text
 <struct_decl> ::= 'struct' <identifier> <generic_params>? '{' <field>+ '}'
 <field>       ::= <identifier> ':' <type_repr>
 ```
@@ -159,7 +188,7 @@ fn zero() -> Vec2 { return Vec2{ .x = 0.0, .y = 0.0 } }
 
 ### 4.4 Enum declarations (sum types)
 
-```
+```text
 <enum_decl>   ::= 'enum' <identifier> <generic_params>? '{' <variant>+ '}'
 <variant>     ::= <identifier> ( '(' <type_repr> (',' <type_repr>)* ')' )?
 ```
@@ -175,7 +204,7 @@ declarations are provided by the prelude (§6.3) and must not be repeated in sou
 
 ### 4.5 Import declarations
 
-```
+```text
 <import_decl> ::= 'import' <identifier> ( '::' <identifier> )* ( 'as' <identifier> )?
 ```
 
@@ -189,7 +218,7 @@ The import binds the module's final path component, or the name after `as`, in t
 importing module's root scope. Functions, generic functions, and struct/enum type names
 are used through that binding with field syntax:
 
-```wfr
+```wfr-imports
 import math
 import os::path
 import util::helpers as u
@@ -199,15 +228,20 @@ fn main() -> i32 {
 }
 ```
 
+For this example, the support modules define `math.abs(i32) -> i32` and an
+`increment(i32) -> i32` function in each of `os/path.wfr` and `util/helpers.wfr`.
+
 Imported generic calls use the same inferred or explicit type arguments as local generics
 (`u.identity(1)` and `u.identity[i32](1)`). Qualified generic types are also ordinary type
 references, as in `let p: types.Pair[i32, i32] = types.make_pair(1, 2)`.
 
-All user-written module declarations are exported by default; there is no `pub` keyword or
-visibility annotation. An import makes the target's declarations available through its
-module binding, not as unqualified names in the importer. Two imports that bind the same
-name are ambiguous and are rejected even when their paths differ; use `as` to give them
-distinct names. Declarations that collide with an import binding are also errors.
+Functions and struct/enum declarations are exported by default; there is no `pub` keyword or
+visibility annotation. An import makes those declarations available through its module
+binding, not as unqualified names in the importer. Qualified access currently accepts type
+members and direct function calls; module-global values require an exported accessor function.
+Two imports that bind the same name are ambiguous and are rejected even when their paths
+differ; use `as` to give them distinct names. Declarations that collide with an import binding
+are also errors.
 
 Import cycles and unreadable files are compile errors. `examples/imports.wfr` is a complete
 three-file example, `examples/namespaces.wfr` exercises nested directory modules with
@@ -222,7 +256,7 @@ modules.
 
 ### 4.6 Statements & bindings
 
-```
+```text
 <stmt>        ::= <let_stmt> | <return_stmt> | <break_stmt> | <continue_stmt> | <unreachable_stmt> | <expr_stmt>
                 | <if_expr> | <while_expr> | <for_stmt> | <match_expr>
                 | <block> | <defer_stmt>
@@ -244,9 +278,9 @@ Assignment targets only `mut` bindings, apart from the initializing assignment t
 declared without a value. Such a delayed declaration requires an explicit type (`let x: T;`);
 definite-initialization rule R46 requires every read or closure capture to be dominated by
 an assignment on every reachable path. There is no `:=` token; `let name = expr` (with type
-inference) is the ordinary binding form. From `examples/variables.wfr` target:
+inference) is the ordinary binding form. From `examples/variables.wfr`:
 
-```wfr
+```wfr-body
 let x: i32 = 42        // immutable, annotated
 mut y: f64 = 3.14      // mutable, annotated; `y = 2.71` allowed later
 let z = x + 10         // type inferred: z: i32
@@ -267,7 +301,7 @@ array indices, sizes, arithmetic, and pointer roundtrips inside `unsafe` (R52a/R
 
 ### 4.7 Control flow
 
-```
+```text
 <if_expr>     ::= 'if' <expr> <block_or_if> ( 'else' ( 'if' <expr> <block_or_if> | <block> ) )?
 <loop_label>  ::= <identifier> ':'
 <while_expr>  ::= <loop_label>? 'while' <expr> <block>
@@ -347,7 +381,7 @@ Precedence, loosest→tightest. Assumed left-associative except assignment/arrow
 
 (This mirrors the parser's `Precedence` ladder in `parser.zig`.)
 
-```
+```text
 <expr>        ::= <pipe_expr>
 <pipe_expr>   ::= <assign_expr> ( '|>' <assign_expr> )*
 <assign_expr> ::= <range_expr> ( assign_op <range_expr> )?          -- right assoc
@@ -376,9 +410,9 @@ Precedence, loosest→tightest. Assumed left-associative except assignment/arrow
                 | <closure>                    -- see §4.11
                 | <comptime_expr>
                 | <region_expr>
+                | <unsafe_block>               -- see §4.20
                 | <struct_init>
                 | <array_literal>              -- fixed-length array value, see §4.18
-                | <fn_type_literal>            -- fn-type as first-class expr, see §4.10
 ```
 
 Postfix `.*` dereferences a reference. Both `&T` and `&mut T` permit reads;
@@ -412,7 +446,7 @@ fn addresses(box: Box, p: &mut i32, text: String) {
 
 ### 4.8.1 `as` cast expressions
 
-```wfr
+```text
 <expr> 'as' <type_repr>       -- e.g. `x as i64`, `ratio as u8`, `color as u64`
 ```
 
@@ -429,7 +463,7 @@ The ordinary numeric conversions (docs/semantics.md R52) are:
   equal widths reinterpret the signedness;
 - **integer ↔ float**, except equal-width `f32`/`f64` pairs: `sitofp`/`fptosi`;
   float→int truncates toward zero;
-- **float ↔ float**: widening and narrowing between `f16`/`f32`/`f64`;
+- **float ↔ float**: widening and narrowing between `f32` and `f64`;
 - **enum → tag-integer**: reads the variant index the enum aggregate carries.
 
 The following reinterpretations are legal only inside `unsafe` (R52a):
@@ -440,8 +474,7 @@ The following reinterpretations are legal only inside `unsafe` (R52a):
   including casts to byte references such as `&i32 as &u8`;
 - **`f32`/`f64` ↔ integer of the same width** with `bitcast`, such as
   `f64 ↔ u64`. This preserves the bits rather than converting the numeric value.
-  Use a different-width numeric conversion when value conversion is intended;
-  `f16` integer conversions remain numeric.
+  Use a different-width numeric conversion when value conversion is intended.
 
 A pointer created from an integer or by a pointer-to-pointer bitcast is raw:
 dereferencing it also requires `unsafe`, even when the pointer is carried out of
@@ -452,14 +485,20 @@ or address-of'd. An ordinary numeric cast over compile-time constants folds at
 compile time, so `1000 as u8` is the constant `232`; unsafe bitcasts do not fold:
 
 ```wfr
+enum Color { Red Green }
+
 let narrow = 1000 as u8        // 232 — truncation wraps modulo the width
 let ratio = 3 as f64           // 3.0
 let whole = 3.75 as i32        // 3 — truncates toward zero
-let tag = color as u64         // the enum variant's index
-let bits = unsafe { 1.0 as u64 }       // 0x3ff0000000000000
-let restored = unsafe { bits as f64 }  // 1.0
-let address = unsafe { pointer as usize }
-let same_pointer = unsafe { address as &i32 }
+
+fn castExamples(color: Color, pointer: &i32) -> u64 {
+    let tag = color as u64     // the enum variant's index
+    let bits = unsafe { 1.0 as u64 }       // 0x3ff0000000000000
+    let restored = unsafe { bits as f64 }  // 1.0
+    let address = unsafe { pointer as usize }
+    let same_pointer = unsafe { address as &i32 }
+    return tag
+}
 ```
 
 Taking the address of a literal, call result, arithmetic result, or other rvalue is
@@ -493,12 +532,15 @@ Typed references support element-scaled arithmetic and address comparisons:
 ```wfr
 fn advance(p: &i32, distance: i32) -> &i32 { return p + distance }
 
-let values = [10, 20, 30, 40]
-let start = &values[0]
-let third = advance(start, 2)
-let second = third - 1
-let ordered = start < second && second < third
-let middle = values[1]  // checked indexing performs the actual access
+fn pointerExample() -> i32 {
+    let values = [10, 20, 30, 40]
+    let start = &values[0]
+    let third = advance(start, 2)
+    let second = third - 1
+    let ordered = start < second && second < third
+    let middle = values[1]  // checked indexing performs the actual access
+    return middle
+}
 ```
 
 `p + i` and `p - i` require a reference on the left and an integer offset on the
@@ -518,20 +560,23 @@ bounds checks. See `docs/semantics.md` R49/R52a.
 
 ### 4.9 Struct initializers
 
-```
-<struct_init> ::= <type_ident> ( '[' <type_args> ']' )? '{' ( '.' <identifier> '=' <expr> (',' ...)* )? '}'
+```text
+<struct_init> ::= <type_ident> ( '[' <type_args> ']' )? '{' '.' <identifier> '=' <expr> (',' '.' <identifier> '=' <expr>)* ','? '}'
 ```
 
 `Type{ .field = expr, ... }`. Generic application is implicit from context in the
 initializer, e.g. `Pair{ .first = 1, .second = 2.0 }` infers `Pair[i32, f64]`.
-Field order is free; all fields required (no defaults).
+Field order is free, unknown fields are errors, and omitted fields are zero-initialized under
+R54b. At least one field is written in the current initializer syntax; bare `Type{}` is not an
+empty struct initializer. Generic arguments must remain inferable from the fields that are
+present. Comptime construction applies the same omission rule when the omitted field's zero
+value is representable at comptime.
 
-### 4.10 Function types (first-class values) — NEW
+### 4.10 Function types
 
-```
+```text
 <fn_type_literal> ::= 'fn' '(' <type_list> ')' '->' <type_repr>
-<fn_type>         ::= <fn_type_literal>    -- as a type in <type_repr> position
-                    | <fn_type_literal>    -- as an expression (a function value)
+<fn_type>         ::= <fn_type_literal>
 <type_list>       ::= ( <type_repr> (',' <type_repr>)* )?
 ```
 
@@ -550,28 +595,32 @@ fn main() -> i32 {
 }
 ```
 
-The `fn_type_literal` in expression position eta-expands a plain anonymous fn value;
-capturing closures are always written with `|...|` (§4.11).
+A function-type literal is valid in type annotations and supported comptime type contexts. It
+is not an anonymous runtime function value. Use a function name or a `|...|` closure when a
+runtime value is required (R4b).
 
-### 4.11 Closures — NEW
+### 4.11 Closures
 
-```
+```text
 <closure> ::= '|' ( <closure_param> (',' <closure_param>)* )? '|' <fn_body>
 <closure_param> ::= <identifier> (':' <type_repr>)?
 ```
 
-- Immutable-by-default parameters (must be `mut`-declared to mutate captured state).
+- Parameters are immutable; there is no `mut` parameter syntax.
 - Both expression bodies (`|x| x + 1`) and block bodies (`|x| { ... }`) are legal.
-- Captured bindings come from the enclosing scope **by value** by default — the compiler
-  composes a stack-allocated capture record (`env`) for the closure (§ `closure.env` in AST).
-- A closure closes over its lexical environment via that env record.
+- Captured bindings come from the enclosing scope **by value**. The compiler composes a
+  capture record (`env`) and a fn-value record through runtime allocation; inside a region they
+  use the active arena. Assignments in the lifted body affect fresh local copies, never the
+  outer bindings.
+- Escaping closure records inside a region use the outer-placement rule R65b so they cannot
+  dangle when the active arena resets.
 
-Target (`examples/closures.wfr`):
+Example (`examples/closures.wfr`):
 
 ```wfr
 fn main() -> i32 {
     let base = 10
-    let add_base = |x| x + base          // captures `base` by value into a stack env
+    let add_base = |x| x + base          // captures `base` by value into its env
     return add_base(5)                    // 15
 }
 
@@ -585,7 +634,7 @@ a closure `|x| e` coerces to `fn(T) -> U` (its env is the captured set).
 
 ### 4.12 Pipeline
 
-```
+```text
 <pipe_expr> ::= expr '|>' expr
 ```
 
@@ -594,9 +643,15 @@ a closure `|x| e` coerces to `fn(T) -> U` (its env is the captured set).
 R30):
 
 ```wfr
-speak(d)      ≡  d |> speak
-add(v1, v2)   ≡  v1 |> add(_, v2)     // `_` = hole filled by the piped value
-add(v1, v2)   ≡  v1 |> add(v2)        // no hole: piped value is argument 0
+fn speak(d: i32) -> i32 = d
+fn add(v1: i32, v2: i32) -> i32 = v1 + v2
+
+fn pipelineForms(d: i32, v1: i32, v2: i32) -> i32 {
+    let spoken = d |> speak              // speak(d)
+    let with_hole = v1 |> add(_, v2)     // add(v1, v2)
+    let prepended = v1 |> add(v2)        // also add(v1, v2)
+    return spoken + with_hole + prepended
+}
 ```
 
 With a single `_`-hole the piped value replaces the hole; without a hole it prepends as
@@ -609,7 +664,7 @@ chain feeds its success payload into the next stage.
 
 `postfix_expr ::= primary postfix_op*`, and `'?'` is a postfix op:
 
-```
+```text
 expr '?'    -- postfix, tightest binding (with calls/index/field)
 ```
 
@@ -620,9 +675,13 @@ returns early from the enclosing fn or closure (branch-to-return at codegen); on
 error edge is an early unit return. Propagation outside a function or closure is illegal.
 
 ```wfr
-fn load_config() -> Result[Config, String] { ... }
+struct Config { port: i32 }
 
-fn main() -> Result[i32, String] {
+fn load_config() -> Result[Config, String] {
+    return Ok(Config{ .port = 8080 })
+}
+
+fn configured_port() -> Result[i32, String] {
     let cfg = load_config()?     // early-returns Err(String) on failure
     return Ok(cfg.port)
 }
@@ -630,7 +689,7 @@ fn main() -> Result[i32, String] {
 
 ### 4.14 comptime
 
-```
+```text
 <comptime_expr> ::= 'comptime' <expr>
                   | 'comptime' '{' <stmt>* '}'
 <comptime_call> ::= '@' <identifier> ( '(' <arg_list> ')' )?      -- builtin
@@ -656,7 +715,7 @@ Only the selected branch is type-checked and lowered; the other branch is parsed
 contain code that is invalid for the selected configuration. An expression form takes its
 type from the selected branch. No runtime condition or dead-branch code is emitted.
 
-```
+```wfr
 let squares = comptime {
     mut values: [4]i32 = [0, 0, 0, 0]
     mut i: i32 = 0
@@ -685,7 +744,7 @@ expressed through this roster (computed on substituted types, `docs/semantics.md
 
 ### 4.15 region
 
-```
+```text
 <region_expr> ::= 'region' <identifier> (':' <type_repr>)? '{' <stmt>* '}'
 ```
 
@@ -703,7 +762,7 @@ region name identifies the source scope; it is not a runtime value binding.
 
 ### 4.16 move
 
-```
+```text
 move <expr>     -- unary prefix
 ```
 
@@ -718,27 +777,38 @@ or field. Scalar values and shared `&` references retain copy behavior and remai
 Use-after-move and conditionally moved reads are compile-time errors with a note at the
 original move (R64–R64d in `docs/semantics.md`).
 
-```
-let transferred = move original
-let field = move aggregate.field
-aggregate.field = move field
+```wfr
+struct Aggregate { field: i32 }
+
+fn transfer(original: Aggregate) -> i32 {
+    let transferred = move original
+    mut aggregate = Aggregate{ .field = 20 }
+    let field = move aggregate.field
+    aggregate.field = move field
+    return transferred.field + aggregate.field
+}
 ```
 
 ### 4.17 Types
 
-```
+```text
 <type_repr>   ::= <named_type>
                 | <ref_type>
                 | <fn_type>
                 | <array_type>
                 | <slice_type>
-<named_type>  ::= <identifier> ( '[' <type_args> ']' )?      -- incl. generic app
+<named_type>  ::= <identifier> ( '.' <identifier> )? ( '[' <type_args> ']' )? -- incl. module.Type
 <ref_type>    ::= '&' <type_repr>                             -- shared reference
                 | '&mut' <type_repr>                          -- exclusive reference
 <fn_type>     ::= 'fn' '(' <type_list> ')' '->' <type_repr>   -- first-class fn type
 <array_type>  ::= '[' <expr> ']' <type_repr>                  -- non-negative comptime integer
 <slice_type>  ::= '[' ']' <type_repr>
 ```
+
+The built-in source types are `void`, `bool`, `i8`/`i16`/`i32`/`i64`,
+`u8`/`u16`/`u32`/`u64`, `usize`/`isize`, `f32`/`f64`, `char`, and `String`.
+`char` aliases `u8` and `String` aliases `[]u8`. Source-level `f16` is not in the frozen type
+roster; `f16` exists only in the backend IR and its conversion operations.
 
 No lifetime annotations anywhere. References `&T` carry no lifetime
 arguments; the compiler infers region lifetimes.
@@ -750,7 +820,7 @@ aliases (64 bits on all current x86-64 targets).
 
 ### 4.18 Arrays
 
-```
+```text
 <array_literal> ::= '[' ( <expr> (',' <expr>)* ','? )? ']'
 ```
 
@@ -779,7 +849,7 @@ array subscript form.
 
 ### 4.19 Slices
 
-```
+```text
 <slice_expr> ::= <expr> '[' '..' ']'
                | <expr> '[' <expr> '..' <expr> ']'
 ```
@@ -800,12 +870,15 @@ fn sum(values: []i32) -> i32 {
     return total
 }
 
-mut values = [2, 4, 6, 8]
-let all: []i32 = values[..]
-let middle = all[1..3]
-middle[0] = 10
-let length = middle.len  // 2
-let total = sum(middle)  // 16
+fn sliceExample() -> i32 {
+    mut values = [2, 4, 6, 8]
+    let all: []i32 = values[..]
+    let middle = all[1..3]
+    middle[0] = 10
+    let length = middle.len  // 2
+    let total = sum(middle)  // 16
+    return total
+}
 ```
 
 The builtin `.len` field is a read-only integer and cannot be assigned or have
@@ -833,7 +906,7 @@ addresses. The runtime helpers `string_len`, `string_concat`, `string_compare`, 
 
 ### 4.20 unsafe
 
-```
+```text
 <unsafe_block> ::= 'unsafe' '{' <stmt>* '}'
 ```
 
@@ -890,16 +963,27 @@ the compiler deletes the parse/lex support; such sources become parse errors.
 **Method → free fn with explicit receiver.** The old receiver is the first parameter;
 the old call `recv.method(a, b)` becomes `method(recv, a, b)` or `recv |> method(a, b)`.
 
-```wfr
-// Before (removed)
+The removed spelling was:
+
+```text
 struct Vec2 { x: f64; y: f64 }
 fn add(self: &Vec2, other: &Vec2) -> Vec2 { ... }   // inline method
 let v3 = v1.add(&v2)
+```
 
-// After
+The replacement uses ordinary values and free calls:
+
+```wfr
 struct Vec2 { x: f64  y: f64 }
-fn add(v1: Vec2, v2: Vec2) -> Vec2 { return Vec2{ .x = v1.x + v2.x, .y = v1.y + v2.y } }
-let v3 = add(v1, v2)          // or: v1 |> add(v2)
+
+fn add(v1: Vec2, v2: Vec2) -> Vec2 {
+    return Vec2{ .x = v1.x + v2.x, .y = v1.y + v2.y }
+}
+
+fn addExample(v1: Vec2, v2: Vec2) -> Vec2 {
+    let v3 = add(v1, v2)          // or: v1 |> add(v2)
+    return v3
+}
 ```
 
 **Interface → comptime generic constraint.** `interface Speakable` becomes a generic
@@ -907,16 +991,29 @@ let v3 = add(v1, v2)          // or: v1 |> add(v2)
 constraint predicate at comptime (e.g. `comptime` `@hasField`/signature check),
 monomorphized per `T`.
 
-```wfr
-// Before (removed)
+The removed spelling was:
+
+```text
 interface Speakable { fn speak(self: *Self) -> String }
 fn greet(entity: *impl Speakable) -> String { return "says: " + entity.speak() }
+```
 
-// After
+Both the fn-value and generic replacements are explicit:
+
+```wfr
+struct Person { name: String }
+
 fn speak(p: Person) -> String { return "Hi, I'm " + p.name }
-fn greet(speaker: fn(Person) -> String, p: Person) -> String { return "says: " + speaker(p) }
-// dynamic flavor passes the fn value; static flavor uses comptime generics:
-fn greet[T](p: T) -> String { return "says: " + speak(p) }   // speak resolved per T at comptime
+fn greet_with(speaker: fn(Person) -> String, p: Person) -> String {
+    return "says: " + speaker(p)
+}
+fn greet[T](p: T) -> String { return "says: " + speak(p) }
+
+fn greetExample(p: Person) -> String {
+    let dynamic = greet_with(speak, p)
+    let specialized = greet(p)
+    return dynamic + specialized
+}
 ```
 
 **`self` / `Self`:** deleted. Every function's parameters are explicit; there is no
@@ -926,14 +1023,16 @@ implicit receiver binding.
 `fn name_len(a: Animal) -> i32`. No computed-property sugar; users write accessors as
 plain fns (or a pipeline: `animal |> name_len`).
 
-**`&mut self` mutations:** mutation is explicit through `&mut` or `mut` params. A
-mutating fn takes `&mut T`: `fn push(v: &mut Vec2, d: f64) { v.* = ... }`.
+**`&mut self` mutations:** mutation is explicit through `&mut` parameters; ordinary and
+closure parameters themselves are immutable. A mutating fn takes `&mut T`:
+`fn push(v: &mut Vec2, d: f64) { v.* = ... }`.
 
 ## 6. Prelude (surface-level)
 
 The prelude is **compiler-implicit**: no source file, no `import`, no special tokens. The
-names below are predeclared plain identifiers in every module's root scope and **may not
-be redefined or shadowed** (a redefinition error; ADR-0001 §4). The roster is final.
+names below are predeclared reserved identifiers in every module's root scope and **may not
+be redefined or shadowed** (a redefinition error; ADR-0001 §4). Prelude functions are
+call-only compiler builtins, not first-class fn values. The roster is final.
 
 ### 6.1 Composition prelude
 
@@ -947,18 +1046,24 @@ Typing: `id: fn(T) -> T`; `pipe: fn(T, fn(T) -> U) -> U`;
 `compose: fn(fn(B) -> C, fn(A) -> B) -> fn(A) -> C`;
 `curry: fn(fn(A, B) -> R) -> fn(A) -> fn(B) -> R`;
 `uncurry: fn(fn(A) -> fn(B) -> R) -> fn(A, B) -> R`.
-All five are generic functions instantiated by the ordinary generic machinery (R19–R21);
-each lowers through the closure machinery and monomorphizes to direct calls / stack envs
-(zero-cost functional abstractions, `docs/semantics.md` R31).
+These signatures describe polymorphic call forms checked and expanded directly by the
+compiler; they are not source generic declarations and do not enter the ordinary generic
+instance cache. Their expansions use ordinary closure/env lowering, with direct calls when the
+operand targets are statically known and indirect fn-value calls otherwise
+(`docs/semantics.md` R31). `curry` and `uncurry` are exactly binary.
 
 ### 6.2 Runtime prelude
 
 - `print(x: String)` — writes `x` plus a newline to stdout; lowered to a direct extern
   call to `wfr_std_print`, which routes through `wfr_std_write` (`docs/runtime.md`).
   Runtime-only: comptime use is rejected. Formatted or other IO requires explicit extern
-  declarations or future stdlib work (ADR-0001 §2).
+  declarations or follow-on stdlib work (ADR-0001 §2).
+- `assert(condition: bool)` — returns `void` when the condition is true. Outside a source test,
+  false calls `wfr_std_assert`, which writes an assertion diagnostic and exits nonzero. Inside
+  a source test it records that test as failed so the test runner can report it. Runtime-only:
+  comptime use is rejected; use comptime `@assert` for compile-time checks.
 - `string_len(x: String) -> i64` — returns the byte length through `wfr_std_string_len`.
-- `string_concat(a: String, b: String) -> String` — allocates and returns `a ++ b`
+- `string_concat(a: String, b: String) -> String` — allocates and returns `a + b`
   through `wfr_std_string_concat`.
 - `string_compare(a: String, b: String) -> i32` — returns `-1`, `0`, or `1` for
   lexicographic byte order through `wfr_std_string_compare`.
@@ -973,9 +1078,24 @@ each lowers through the closure machinery and monomorphizes to direct calls / st
 
 ### 6.3 Result and Option
 
-```wfr
+Their shapes are equivalent to the following declarations, shown here as a schema rather
+than source to repeat in a program:
+
+```text
 enum Option[T] { Some(T), None }
 enum Result[T, E] { Ok(T), Err(E) }
+```
+
+Ordinary source uses them directly:
+
+```wfr
+fn optionOrDefault(value: Option[i32]) -> i32 {
+    return match value { Some(item) => item, None => 0 }
+}
+
+fn success(value: i32) -> Result[i32, String] {
+    return Ok(value)
+}
 ```
 
 These two generic enums are compiler-implicit and available in every module without an
@@ -995,7 +1115,7 @@ roster is final (ADR-0001 §3).
 
 ## 7. Conformance checklist (grammar coverage for the examples)
 
-The grammar above is the target for every rewritten example:
+The frozen grammar above is the contract for the example programs:
 
 | Example | Constructs exercised |
 |---|---|
@@ -1040,10 +1160,10 @@ The grammar above is the target for every rewritten example:
 3. **Newline sensitivity**: statements end at newline or `;`; parsing continues inside
    brackets. Multi-line fn params, struct fields, and struct-init fields are legal after
    `(`, `[`, `{`.
-4. **`fn` in type vs expr position**: `fn(…)` at a type position is a fn type; at an
-   expression position it is a fn value/anonymous function. Disambiguation is by the
-   surrounding grammar (type annotations, params, return ty, generics) exactly as the
-   parser's `parseTypeRepr`/`parsePrefix` split.
+4. **`fn` in type and value positions**: `fn(…) -> …` is a function type in annotations and
+   supported comptime type contexts, never an anonymous runtime function. Runtime fn values
+   come from non-generic/instantiated function names or `|...|` closures. The parser's type-ref
+   and expression paths diagnose opaque runtime uses rather than eta-expanding them.
 5. **`_` roles**: statement discard (`let _ = f()`), wildcard pattern (`match x { _ => … }`),
    and pipeline hole `_`.
 6. **`?` is strictly postfix**; it cannot be chained after a block. `f()?.g()?` is legal

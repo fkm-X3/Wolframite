@@ -19,6 +19,7 @@ pub const smelt = @import("smeltfile.zig");
 pub const formatter = @import("formatter.zig");
 pub const fmt = @import("formatter.zig");
 pub const coverage = @import("coverage.zig");
+pub const doc_conformance = @import("doc_conformance.zig");
 test {
     _ = @import("diagnostics.zig");
     _ = @import("lexer/lexer.zig");
@@ -40,4 +41,5 @@ test {
     _ = @import("formatter.zig");
     _ = @import("fmt.zig");
     _ = @import("coverage.zig");
+    _ = @import("doc_conformance.zig");
 }

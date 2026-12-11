@@ -317,6 +317,24 @@ test "negative: moved aggregates cannot be read again" {
     , .semantic, "use of moved value 'source'");
 }
 
+test "negative: initialized local let bindings reject reassignment" {
+    try expectNegative(
+        \\fn main() -> i32 { let value = 1; value = 2; return value }
+    , .semantic, "cannot assign to immutable binding 'value'; declare it with 'mut'");
+}
+
+test "negative: delayed let bindings reject a second assignment" {
+    try expectNegative(
+        \\fn main() -> i32 { let value: i32; value = 1; value = 2; return value }
+    , .semantic, "cannot assign to immutable binding 'value'; declare it with 'mut'");
+}
+
+test "negative: local let bindings reject compound assignment" {
+    try expectNegative(
+        \\fn main() -> i32 { let value = 1; value += 1; return value }
+    , .semantic, "cannot assign to immutable binding 'value'; declare it with 'mut'");
+}
+
 test "negative: return types are checked" {
     try expectNegative(
         \\fn main() -> i32 { return true }
