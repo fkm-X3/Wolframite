@@ -235,24 +235,49 @@ fn linkBinaryImpl(
         object_paths.append(gpa, obj_path.?) catch return error.LinkFailed;
     }
 
+    if (!separate_objects) {
+        return linkObjectFile(io, gpa, object_paths.items[0], exe_path, dump_image, target);
+    }
+
     const wfr_std_lib = try findWfrStdLib(io, gpa, target);
     defer gpa.free(wfr_std_lib);
 
     var opts = ferro.defaultLinkOptions(target);
     opts.dump = dump_image;
-    const linked = if (separate_objects)
-        ferro.linkObjects(io, gpa, object_paths.items, wfr_std_lib, exe_path, opts)
-    else
-        ferro.linkObject(io, gpa, object_paths.items[0], wfr_std_lib, exe_path, opts);
-    if (linked) |_| {} else |err| {
-        // Name the underlying Ferro error: "link failed" alone gives the
-        // user nothing to act on (undefined symbol vs. bad object vs. I/O).
-        var buf: [4096]u8 = undefined;
-        var w: std.Io.File.Writer = .init(.stderr(), io, &buf);
-        w.interface.print("ferro link error: {s}\n", .{@errorName(err)}) catch {};
-        w.interface.flush() catch {};
+    ferro.linkObjects(io, gpa, object_paths.items, wfr_std_lib, exe_path, opts) catch |err| {
+        reportFerroError(io, err);
         return error.LinkFailed;
-    }
+    };
+}
+
+/// Link an already-emitted relocatable object with the target runtime. This is
+/// also the final step of the frontend-independent `.wfir` pipeline.
+pub fn linkObjectFile(
+    io: std.Io,
+    gpa: Allocator,
+    obj_path: []const u8,
+    exe_path: []const u8,
+    dump_image: bool,
+    target: ferro.Target,
+) LinkError!void {
+    const wfr_std_lib = try findWfrStdLib(io, gpa, target);
+    defer gpa.free(wfr_std_lib);
+
+    var opts = ferro.defaultLinkOptions(target);
+    opts.dump = dump_image;
+    ferro.linkObject(io, gpa, obj_path, wfr_std_lib, exe_path, opts) catch |err| {
+        reportFerroError(io, err);
+        return error.LinkFailed;
+    };
+}
+
+fn reportFerroError(io: std.Io, err: anyerror) void {
+    // Name the underlying Ferro error: "link failed" alone gives the user
+    // nothing to act on (undefined symbol vs. bad object vs. I/O).
+    var buf: [4096]u8 = undefined;
+    var w: std.Io.File.Writer = .init(.stderr(), io, &buf);
+    w.interface.print("ferro link error: {s}\n", .{@errorName(err)}) catch {};
+    w.interface.flush() catch {};
 }
 
 /// The default object-file extension for a target: `.obj` for Windows

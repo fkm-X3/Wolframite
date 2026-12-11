@@ -1,8 +1,9 @@
 //! ore — the Wolframite package manager.
 //!
 //! A multi-file build tool wrapping the full compiler pipeline (see
-//! `compile.zig`). Builds follow an entry's recursive import graph, link via
-//! Ferro, and execute previously built programs with `run`. Also provides
+//! `compile.zig`) or the frontend-independent `.wfir` reader. Builds follow a
+//! source entry's recursive import graph, link via Ferro, and execute previously
+//! built programs with `run`. Also provides
 //! package scaffolding (`init`), zero-config cross-compilation to a target triple
 //! (`build --target <triple>`, see `docs/cross-compilation.md`), and a
 //! self-update command that installs new ore releases (which bundle the
@@ -21,6 +22,7 @@ const compile_mod = @import("compile.zig");
 const link_mod = @import("link.zig");
 const update_mod = @import("update.zig");
 const disasm_mod = @import("disasm.zig");
+const wfir_mod = @import("wfir.zig");
 
 const replaceExt = link_mod.replaceExt;
 const targetObjectExt = link_mod.targetObjectExt;
@@ -30,6 +32,7 @@ const hostTarget = link_mod.hostTarget;
 // pattern used by compiler/root.zig so that imported modules' tests run.
 test {
     _ = @import("link.zig");
+    _ = @import("wfir.zig");
 }
 
 const diag_mod = @import("compiler").diagnostics;
@@ -248,6 +251,22 @@ fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8) !u8 {
 
     const source_path = (try resolveSource(gpa, io, file)) orelse return 2;
 
+    if (wfir_mod.isWfirPath(source_path)) {
+        if (mode == .ir) {
+            reportErr(io, "error: --ir requires Wolframite source input; '{s}' is already serialized IR\n", .{source_path});
+            return 2;
+        }
+        if (emit_annotated) {
+            reportErr(io, "error: --emit-annotated is not supported for .wfir input\n", .{});
+            return 2;
+        }
+        if (separate_objects) {
+            reportErr(io, "error: --separate-objects is not supported for .wfir input\n", .{});
+            return 2;
+        }
+        return buildWfir(gpa, io, source_path, out_path, emit_bin, dump_image, target, target_given);
+    }
+
     if (emit_annotated) {
         const source = readSource(gpa, io, source_path) orelse return 1;
         var arena = std.heap.ArenaAllocator.init(gpa);
@@ -274,26 +293,7 @@ fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8) !u8 {
             link_mod.linkBinarySeparate(io, gpa, source_path, exe_path, dump_image, false, target)
         else
             link_mod.linkBinary(io, gpa, source_path, exe_path, dump_image, false, target);
-        linked catch |err| switch (err) {
-            link_mod.LinkError.CompileFailed => {
-                reportErr(io, "error: compilation failed\n", .{});
-                return 1;
-            },
-            link_mod.LinkError.LinkFailed => {
-                reportErr(io, "error: link failed (ferro link error)\n", .{});
-                return 1;
-            },
-            link_mod.LinkError.StdLibMissing => {
-                reportErr(io, "error: could not find the Wolframite runtime archive 'wfr_std'\n", .{});
-                if (target != hostTarget()) {
-                    reportErr(io, "       the runtime for the {s} target is not installed\n", .{@tagName(target)});
-                    reportErr(io, "       run 'zig build -Dtarget={s}' from the repository root first\n", .{link_mod.zigTargetName(target)});
-                } else {
-                    reportErr(io, "       run 'zig build' from the repository root first\n", .{});
-                }
-                return 1;
-            },
-        };
+        linked catch |err| return reportLinkError(io, err, target);
         printOut(io, "wrote {s}\n", .{exe_path});
         if (separate_objects) {
             const object_dir = try link_mod.separateObjectDir(gpa, exe_path);
@@ -332,6 +332,105 @@ fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8) !u8 {
             return 0;
         },
     }
+}
+
+/// Assemble one verified `.wfir` module and either write its relocatable object
+/// or link that object with the matching runtime. This path never calls the
+/// Wolframite frontend in `compile.zig`.
+fn buildWfir(
+    gpa: Allocator,
+    io: Io,
+    source_path: []const u8,
+    out_path: ?[]const u8,
+    emit_bin: bool,
+    dump_image: bool,
+    requested_target: @import("Tungsten").ferro.Target,
+    target_given: bool,
+) !u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const arena_alloc = arena.allocator();
+
+    const source = readSource(arena_alloc, io, source_path) orelse return 1;
+    var diagnostic: wfir_mod.Diagnostic = .{};
+    const ctx = wfir_mod.parse(arena_alloc, source, &diagnostic) catch |err| switch (err) {
+        error.MalformedInput, error.VerificationFailed => {
+            reportWfirDiagnostic(io, source_path, &diagnostic);
+            return 1;
+        },
+        else => return err,
+    };
+    defer ctx.deinit();
+
+    const target = ctx.target;
+    if (target_given and requested_target != target) {
+        reportErr(io, "error: requested target '{s}' does not match the .wfir target '{s}'\n", .{
+            @tagName(requested_target),
+            @tagName(target),
+        });
+        reportErr(io, "       the file header selects the calling convention and object format\n", .{});
+        return 2;
+    }
+
+    const obj_bytes = ctx.emitObject() catch |err| {
+        reportErr(io, "error: could not emit an object for '{s}': {s}\n", .{ source_path, @errorName(err) });
+        return 1;
+    };
+
+    if (!emit_bin) {
+        const obj_path = out_path orelse try replaceExt(arena_alloc, source_path, targetObjectExt(target));
+        if ((try writeBinaryFile(io, obj_path, obj_bytes)) != 0) return 1;
+        printOut(io, "wrote {s}\n", .{obj_path});
+        return 0;
+    }
+
+    const exe_path = out_path orelse try defaultBinPath(arena_alloc, source_path);
+    if (out_path == null) {
+        std.Io.Dir.cwd().createDirPath(io, "wfr-bin") catch {};
+    }
+    const obj_path = try replaceExt(arena_alloc, exe_path, targetObjectExt(target));
+    if ((try writeBinaryFile(io, obj_path, obj_bytes)) != 0) return 1;
+
+    link_mod.linkObjectFile(io, gpa, obj_path, exe_path, dump_image, target) catch |err| {
+        return reportLinkError(io, err, target);
+    };
+    printOut(io, "wrote {s}\n", .{exe_path});
+    return 0;
+}
+
+fn reportWfirDiagnostic(io: Io, path: []const u8, diagnostic: *const wfir_mod.Diagnostic) void {
+    if (diagnostic.line != 0) {
+        reportErr(io, "{s}:{d}:{d}: error: wfr_abi {s}: {s}\n", .{
+            path,
+            diagnostic.line,
+            diagnostic.column,
+            @tagName(diagnostic.kind),
+            diagnostic.message,
+        });
+    } else {
+        reportErr(io, "{s}: error: wfr_abi {s}: {s}\n", .{
+            path,
+            @tagName(diagnostic.kind),
+            diagnostic.message,
+        });
+    }
+}
+
+fn reportLinkError(io: Io, err: link_mod.LinkError, target: @import("Tungsten").ferro.Target) u8 {
+    switch (err) {
+        link_mod.LinkError.CompileFailed => reportErr(io, "error: compilation failed\n", .{}),
+        link_mod.LinkError.LinkFailed => reportErr(io, "error: link failed (ferro link error)\n", .{}),
+        link_mod.LinkError.StdLibMissing => {
+            reportErr(io, "error: could not find the Wolframite runtime archive 'wfr_std'\n", .{});
+            if (target != hostTarget()) {
+                reportErr(io, "       the runtime for the {s} target is not installed\n", .{@tagName(target)});
+                reportErr(io, "       run 'zig build -Dtarget={s}' from the repository root first\n", .{link_mod.zigTargetName(target)});
+            } else {
+                reportErr(io, "       run 'zig build' from the repository root first\n", .{});
+            }
+        },
+    }
+    return 1;
 }
 
 test "separate-object validation rejects output bypasses" {
@@ -634,7 +733,7 @@ fn resolveSource(gpa: Allocator, io: Io, file: ?[]const u8) !?[]const u8 {
 
     const manifest_text = std.Io.Dir.cwd().readFileAlloc(io, "ore.toml", gpa, .unlimited) catch {
         reportErr(io, "error: no input file given and no ore.toml found\n", .{});
-        reportErr(io, "hint: run `ore init`, or pass a file: `ore build <file.wfr>`\n", .{});
+        reportErr(io, "hint: run `ore init`, or pass a file: `ore build <file.wfr|file.wfir>`\n", .{});
         return null;
     };
     const manifest = try manifest_mod.Manifest.parse(gpa, manifest_text);
@@ -1011,7 +1110,7 @@ fn printHelp(io: Io) void {
         \\
         \\Commands:
         \\  init [name]      Scaffold a new package (ore.toml + src/main.wfr)
-        \\  build [file]     Compile a .wfr file and link it into an executable via Ferro
+        \\  build [file]     Compile .wfr source or assemble .wfir and link via Ferro
         \\  run [file]       Run a previously built executable (does not compile or link)
         \\  check-codegen <file>
         \\                   Statically verify a Tungsten object file for codegen bugs
@@ -1037,10 +1136,13 @@ fn printBuildHelp(io: Io) void {
         \\  ore build [options] [file]
         \\
         \\Compile a Wolframite entry file and its recursive imports into one
-        \\executable via Ferro. Default output is wfr-bin/<input>.exe.
+        \\executable via Ferro, or assemble a .wfir file without running the
+        \\Wolframite frontend. Default output is wfr-bin/<input>.exe.
         \\Use --separate-objects to emit and link one object per source module.
         \\With --target, the default output is instead a relocatable object
         \\for the target: cross-compiling needs no linker and no runtime.
+        \\A .wfir header selects its own target; --target must match it.
+        \\--ir, --emit-annotated, and --separate-objects require .wfr input.
         \\
         \\When no file is given, the entry from ore.toml is used.
         \\

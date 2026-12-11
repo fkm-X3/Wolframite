@@ -7,9 +7,10 @@ canonical writer for this format.
 
 The recommended file extension is **`.wfir`**.
 
-This document is normative for the textual module format. Object-file layout,
-linker behavior, Wolframite source-level mangling, and runtime symbol contracts
-are specified separately.
+This document is normative for the textual module format and the object/symbol
+boundary consumed by Ferro. The byte-level container layouts are specified by
+`libs/backend/docs/adr/adr_object_format.md`; runtime entry-point behavior and
+caller invariants are specified by `docs/runtime.md`.
 
 ## 1. Version and compatibility
 
@@ -482,3 +483,206 @@ zero line and column because it describes the reconstructed module rather than
 one token. Allocation and object-emission errors retain their normal Zig error
 values. Passing `null` instead of a diagnostic pointer is supported when error
 names alone are sufficient.
+
+## 12. Relocatable object boundary
+
+A verified module is lowered directly to x86-64 machine code and a relocatable
+object; no assembler or external compiler is involved. The `target` header is
+authoritative for both native calling-convention selection and the container
+format:
+
+| Header target | Object format | Conventional extension | Native convention |
+|---|---|---|---|
+| `linux_x86_64` | little-endian ELF64 `ET_REL` | `.o` | System V x86-64 |
+| `windows_x86_64` | little-endian PE/COFF for `IMAGE_FILE_MACHINE_AMD64` | `.obj` | Win64 x86-64 |
+
+Tungsten objects contain `.text` for function machine code, `.data` for strings,
+static data, function arrays, and jump-table data, and a logical `.bss` section
+for zero-filled storage. Symbol and string tables plus per-section relocation
+tables make the objects self-contained inputs to Ferro. ELF uses explicit-addend
+RELA records; COFF stores addends at the relocation site.
+
+Version 1 program objects use these relocation kinds:
+
+| IR/object use | ELF64 | PE/COFF | Value |
+|---|---|---|---|
+| Direct calls and RIP-relative function/global addresses | `R_X86_64_PC32` (2) | `IMAGE_REL_AMD64_REL32` (4) | `S + A - P` |
+| Addresses stored in static data or function arrays | `R_X86_64_64` (1) | `IMAGE_REL_AMD64_ADDR64` (1) | `S + A` |
+
+`S` is the final symbol address, `A` the addend, and `P` the relocation site's
+address. Runtime archives can additionally contain platform-specific TLS
+relocations described by the backend ADRs; a frontend does not emit those for
+ordinary wfr_abi modules.
+
+The object writer preserves declaration order and emits no timestamps or paths.
+Consequently, parsing and re-emitting identical canonical IR produces identical
+object bytes, as required by the round-trip tests.
+
+## 13. Object symbols and entry point
+
+Serialized names map to object symbols as follows:
+
+| Serialized entity | Object symbol |
+|---|---|
+| Function `fn @name` | Defined global function symbol `_name` in `.text` |
+| Global `global @name` | Defined global data symbol `name` in `.data` |
+| Extern `extern name` | Undefined global symbol `name` |
+| `@fnN` in a call, address, or function array | The `_name` symbol of function ordinal `N` |
+
+The function's leading underscore is added by native object emission. Global and
+extern names are emitted exactly as serialized. In particular, `fn @main`
+defines `_main`, while `global @message` defines `message`. The reader and object
+writer do not perform source-level mangling; a frontend must serialize the final
+internal names described in §14.
+
+Ferro's executable entry symbol is `_main`. Linux receives a synthesized `_start`
+stub and Windows a synthesized `main` stub; either stub calls `_main` and uses its
+integer result as the process status. A module intended for direct executable
+linking must therefore define `fn @main`, normally with `.param-count 0` and an
+`i32` result. Unlike ordinary internal functions, the entry function has no
+hidden environment parameter.
+
+## 14. Wolframite source-level names and R22 mangling
+
+These rules belong to the Wolframite frontend side of the boundary. They explain
+how source declarations become the already-final names in a `.wfir` file.
+
+In a single-module compilation, a nongeneric source function retains its source
+name in IR. In a module graph, every module-owned function or global except the
+entry module's `main` receives the deterministic prefix:
+
+```text
+__wfr_m<source-module-id>_<name>
+```
+
+The numeric source-module ID is shared with diagnostics and nominal type
+arguments. Entry `main` remains `main`; native emission subsequently applies the
+object-symbol rules from §13.
+
+A monomorphized R22 function instance first forms:
+
+```text
+<base>__<mangled-arg-0>[_<mangled-arg-1>...]
+```
+
+Type arguments use these stable fragments:
+
+| Argument type | Fragment |
+|---|---|
+| `void` | `void` |
+| `bool` | `b` |
+| `i8`…`i64`, `u8`…`u64`, `f32`, `f64` | The spelled type name |
+| `String`, `[]u8` | `sl_u8` |
+| Another slice `[]T` | `sl_<T>` |
+| Array `[N]T` | `arr_<N>_<T>` |
+| `&T`, `&mut T` | `pt_<T>`, `pm_<T>` |
+| `fn(A, B) -> R` | `fn_<R>__<A>_<B>` |
+| Nominal struct/enum `Name` from module `N` | `m<N>_Name`, followed by `_<arg>` for each applied type argument |
+| Internal closure type | `cl_<n>` |
+
+For example, `first[i32]` has IR name `first__i32` and object symbol
+`_first__i32` in a single-module compilation. If module 2 defines `identity` and
+instantiates it with `Token` from module 1, the IR name is
+`__wfr_m2_identity__m1_Token`; object emission adds its function underscore.
+Instance identity is the frontend's type-argument cache, not this display name,
+but the emitted spelling is deterministic and collision-resistant across modules.
+
+## 15. Calling-convention boundary
+
+The `.param-count` directive and every call's operand list describe the actual
+internal ABI parameters, including hidden parameters. A frontend reconstructing
+Wolframite calls must apply the same rules as the canonical frontend:
+
+- Every ordinary internal function has a leading hidden environment pointer. A
+  direct `call` supplies a null environment; `call_ptr` obtains it from the
+  `fn_value` record. Entry `main` is the exception and has no environment slot.
+- An internal aggregate result larger than 16 bytes adds a hidden caller-owned
+  return-slot pointer immediately after the environment slot, or at parameter
+  zero for `main`. Every return writes the complete value to that slot.
+- A visible aggregate argument of at most 16 bytes expands to one eight-byte
+  argument per eight bytes of storage. A larger aggregate is copied by the
+  caller and passed as one pointer to that independent copy. Slice and
+  `fn_value` descriptors occupy two eight-byte arguments.
+- After this expansion, System V assigns RDI, RSI, RDX, RCX, R8, and R9 before
+  stack arguments. Win64 assigns RCX, RDX, R8, and R9, reserves shadow space,
+  and then uses stack arguments.
+- `extern_call` uses the selected target's native C ABI with only its visible
+  operands. It has no hidden environment and never uses the internal large-
+  aggregate return-slot protocol.
+
+`docs/semantics.md` §3 and §6 give the corresponding source-language layout and
+value-semantics rules. They are part of this boundary for frontends that intend
+to call functions emitted by the Wolframite frontend rather than merely emit
+self-contained scalar IR.
+
+## 16. Runtime symbol resolution and Ferro linking
+
+An `extern_call` emits an undefined symbol with exactly the serialized extern
+name and a PC-relative call relocation. Ferro first satisfies references from
+definitions in the linked program objects, then resolves remaining definitions
+from the target's `wfr_std` static archive. A remaining unresolved symbol is a
+link error, apart from explicitly supported target-OS imports.
+
+The runtime archive names are:
+
+| Target | Runtime archive |
+|---|---|
+| `linux_x86_64` | `libwfr_std.a` (also accepts `wfr_std.a`) |
+| `windows_x86_64` | `wfr_std.lib` |
+
+Ore looks in project-local `zig-out/lib`, then the `lib` directory adjacent to
+its installation's `bin` directory, then `/usr/local/wolframite/lib`. It only
+tries names matching the selected target, so a cross-link cannot accidentally
+consume a wrong-format runtime. `docs/runtime.md` defines the `wfr_std_*`
+signatures, register-level representations, failure behavior, and memory
+invariants. The checked-in fixtures use `extern wfr_std_write`, demonstrating
+that serialized IR can resolve and call the runtime without any Wolframite
+source declaration.
+
+## 17. Frontend-independent ore pipeline
+
+`ore build` selects this pipeline whenever the input path ends in `.wfir`:
+
+```text
+.wfir bytes → Tungsten reader → verify_ir → x86-64 object → Ferro + wfr_std → executable
+```
+
+No `.wfr` file, source manifest entry, lexer, parser, resolver, typechecker, or
+Wolframite lowering pass is needed. From the repository root, the checked-in
+host fixtures can be built and run with:
+
+```sh
+# Linux x86-64
+zig build ore -- build examples/wfr_abi_hello_linux.wfir
+zig build ore -- run examples/wfr_abi_hello_linux.wfir
+
+# Windows x86-64
+zig build ore -- build examples/wfr_abi_hello_windows.wfir
+zig build ore -- run examples/wfr_abi_hello_windows.wfir
+```
+
+Each writes `Hello from wfr_abi!` and exits successfully. `zig build ore`
+installs the host runtime before invoking ore; an independently installed ore
+uses its installed runtime instead.
+
+Object-only assembly uses the same reader and verifier but does not need a
+runtime archive:
+
+```sh
+ore build --obj input.wfir
+# or choose the output path explicitly
+ore build --obj -o output.o input.wfir
+```
+
+The header target controls the default object extension and bytes. An explicit
+`--target` must name the same target as the header; a mismatch is a usage error
+rather than an implicit retarget. As with source builds, supplying `--target`
+selects object-only output unless `--emit-bin` is also present. `--dump-image`
+is available for the Ferro link step.
+
+`--ir`, `--emit-annotated`, and `--separate-objects` are frontend/source-pipeline
+options and are rejected for `.wfir` input. `ore run input.wfir` executes the
+binary previously produced by `ore build input.wfir`; as with source input, it
+does not compile or link and cannot run a foreign-target executable. Syntax and
+verification failures are reported with the input path and the reader's
+one-based line and column when available.

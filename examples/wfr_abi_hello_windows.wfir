@@ -1,0 +1,25 @@
+wfr_abi 1
+target windows_x86_64
+
+type %t0 = i32
+type %t1 = i64
+type %t2 = u64
+type %t3 = u8
+type %t4 = ptr %t3
+
+extern wfr_std_write
+
+global @message = string "Hello from wfr_abi!\n"
+
+fn @main() {
+  .return-type %t0
+  .param-count 0
+  bb0:
+    %0 = global_addr @message : %t4
+    %1 = iconst 1 : %t1
+    %2 = iconst 20 : %t2
+    %3 = extern_call wfr_std_write(%1, %0, %2) : %t1
+    %4 = iconst 0 : %t0
+    ret %4
+}
+
