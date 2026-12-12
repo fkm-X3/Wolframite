@@ -1,0 +1,11 @@
+// wfc — the self-hosted Wolframite compiler.
+//
+// This file is the program root of the Wolframite toolchain: one program is one
+// import tree rooted at its entry directory (docs/syntax.md §4.5), with the
+// pass modules as sibling files and the shared core under lib/. The module map
+// and port conventions live in docs/selfhost-port-notes.md.
+
+fn main() -> i32 {
+    print("wfc: self-hosted Wolframite compiler (driver skeleton)")
+    return 0
+}
